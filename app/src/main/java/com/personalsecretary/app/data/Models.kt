@@ -289,6 +289,10 @@ data class SecretaryProfile(
     val spreadsheetId: String = "",
     val appsScriptUrl: String = "",
     val autoSyncDayBook: Boolean = true,
+    val ssfLoanAnnualRatePct: Double = 4.70,
+    val ssfSavingsReturnRatePct: Double = 3.20,
+    val ssfTargetMonths: Int = 24,
+    val ssfPlannedLumpSum: Double = 0.0,
     val modelPath: String = "",
     val preferGpuBackend: Boolean = true,
     val autoLoadModelOnStart: Boolean = true,
@@ -364,10 +368,50 @@ data class ExecutiveInsight(
     val recommendation: String
 )
 
+data class SsfPayoffScenario(
+    val label: String,
+    val months: Int,
+    val monthlyPayment: Double,
+    val totalFutureInterest: Double,
+    val totalCashOutlay: Double,
+    val interestSavedVs36m: Double,
+    val payoffDateLabel: String,
+    val affordabilityLabel: String
+)
+
+data class SsfLoanPayoffPlan(
+    val annualLoanRatePct: Double,
+    val annualSavingsReturnPct: Double,
+    val netBorrowingSpreadPct: Double,
+    val penalRatePct: Double,
+    val duePrincipal: Double,
+    val currentAccruedInterest: Double,
+    val totalDueNow: Double,
+    val appliedLumpSum: Double,
+    val remainingPrincipalAfterLumpSum: Double,
+    val dailyInterestNow: Double,
+    val dailyInterestAfterLumpSum: Double,
+    val monthlyInterestNow: Double,
+    val nextAshadEndIso: String,
+    val daysToAshadEnd: Int,
+    val monthsToAshadEnd: Int,
+    val projectedInterestByAshadEnd: Double,
+    val monthlyInterestOnlyForAshad: Double,
+    val selectedTargetMonths: Int,
+    val selectedScenario: SsfPayoffScenario,
+    val scenarios: List<SsfPayoffScenario>,
+    val recommendedLumpSum: Double,
+    val recommendedMonthlyPayment: Double,
+    val recommendedMonths: Int,
+    val claraHeadline: String,
+    val claraTips: List<String>
+)
+
 data class ExecutiveSnapshot(
     val debitBalance: Double = 0.0,
     val creditCardBalance: Double = 0.0,
     val ssfSummary: SsfSummary = SsfSummary(),
+    val ssfPayoffPlan: SsfLoanPayoffPlan? = null,
     val earningsTotal: Double = 0.0,
     val earningsMonthLabel: String = "",
     val netWorthEstimate: Double = 0.0,

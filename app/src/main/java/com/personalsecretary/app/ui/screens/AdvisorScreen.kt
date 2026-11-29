@@ -100,7 +100,7 @@ fun AdvisorScreen(
             "Brief my schedule & work today",
             "Full financial & health audit",
             "Where am I leaking money?",
-            "Check my SSF & Credit Card",
+            "Plan my SSF loan payoff",
             "Review my steps & watch health"
         )
     }

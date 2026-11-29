@@ -369,6 +369,14 @@ private fun PersonalSecretaryAppRoot(
                     onUpdateTransaction = { txId, desc, cat ->
                         viewModel.updateTransactionDetails(txId, desc, cat)
                     },
+                    onUpdateSsfPlan = { targetMonths, lumpSum, loanRatePct, savingsRatePct ->
+                        viewModel.updateSsfPlanPreferences(
+                            targetMonths = targetMonths,
+                            lumpSum = lumpSum,
+                            loanRatePct = loanRatePct,
+                            savingsRatePct = savingsRatePct
+                        )
+                    },
                     onAskClaraAboutDailyExpenses = {
                         currentTab = TopDestination.ADVISOR
                         viewModel.sendConsultationMessage(
@@ -379,6 +387,12 @@ private fun PersonalSecretaryAppRoot(
                         currentTab = TopDestination.ADVISOR
                         viewModel.sendConsultationMessage(
                             "Based on my investable cash surplus, open/upcoming Nepal IPOs, and liquid NEPSE secondary share candidates in my dossier, suggest a disciplined investment allocation and also flag any spending leaks or uncategorized items I should fix first."
+                        )
+                    },
+                    onAskClaraAboutSsfLoan = {
+                        currentTab = TopDestination.ADVISOR
+                        viewModel.sendConsultationMessage(
+                            "Build a realistic SSF Special Loan payoff plan for me using my current SSF loan balance, FY 2083/84 interest rate, Ashad-end interest deadline, and available cash surplus. Tell me how much to pay monthly and whether I should put a lump sum now."
                         )
                     },
                     onNavigateToSetup = {

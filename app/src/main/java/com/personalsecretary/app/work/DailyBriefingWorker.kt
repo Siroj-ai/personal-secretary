@@ -154,6 +154,11 @@ class DailyBriefingWorker(
         if (snapshot.budgetUsedPercent >= 85.0 && snapshot.currentMonthExpense > 0.0) {
             parts += "Active month spend is at ${snapshot.budgetUsedPercent.toInt()}% of your ${ExecutiveAnalyticsEngine.formatMoney(cur, profile.monthlySpendBudget)} budget — pause non-essential outflows."
         }
+        snapshot.ssfPayoffPlan?.let { ssfPlan ->
+            if (ssfPlan.daysToAshadEnd <= 60 || ssfPlan.currentAccruedInterest >= 4000.0) {
+                parts += "SSF Loan (${String.format(Locale.US, "%.2f", ssfPlan.annualLoanRatePct)}% p.a.): clear ${ExecutiveAnalyticsEngine.formatMoney(cur, ssfPlan.projectedInterestByAshadEnd)} interest by ${ssfPlan.nextAshadEndIso} (or pay ${ExecutiveAnalyticsEngine.formatMoney(cur, ssfPlan.selectedScenario.monthlyPayment)}/mo to clear in ${ssfPlan.selectedScenario.months}m)."
+            }
+        }
         if (snapshot.uncategorizedRecentCount > 0) {
             val latestUncat = transactions
                 .filter { it.category.equals("Uncategorized", ignoreCase = true) }

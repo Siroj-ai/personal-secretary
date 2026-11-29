@@ -183,6 +183,21 @@ object ExecutiveAnalyticsEngine {
                 )
             }
 
+        val recentPositiveNets = monthlyFlows.takeLast(3).map { (it.income - it.expense).coerceAtLeast(0.0) }
+        val avgMonthlyNetEstimate = if (recentPositiveNets.isNotEmpty()) {
+            recentPositiveNets.average()
+        } else {
+            (last30Income - last30Expense).coerceAtLeast(0.0)
+        }
+        val ssfPayoffPlan = SsfLoanPayoffPlanner.buildPlan(
+            ssf = ssf,
+            profile = profile,
+            investableSurplus = investableSurplus,
+            monthlyNetSurplusEstimate = avgMonthlyNetEstimate,
+            tobaccoAlcohol30d = DayBookParserAndHygiene.round2(tobaccoAlcohol30d),
+            today = today
+        )
+
         // Physical steps summary
         val stepsByDate = steps.associateBy { it.dateIso }
         val recent7d = (6 downTo 0).map { offset ->
@@ -282,6 +297,7 @@ object ExecutiveAnalyticsEngine {
             debitBalance = debitBalance,
             creditCardBalance = creditBalance,
             ssfSummary = ssf,
+            ssfPayoffPlan = ssfPayoffPlan,
             earningsTotal = DayBookParserAndHygiene.round2(earningsTotal),
             earningsMonthLabel = earningsMonthLabel,
             netWorthEstimate = netWorth,
@@ -773,6 +789,15 @@ object ExecutiveAnalyticsEngine {
                     "Net Equity ${formatMoney(c, ssf.netEquity)} (w/ Accrued: ${formatMoney(c, ssf.netEquityWithAccrued)}) | " +
                     "Interest Spread: ${formatSignedMoney(c, ssf.interestSpread)}"
             )
+            snapshot.ssfPayoffPlan?.let { plan ->
+                val scSummary = plan.scenarios.joinToString(" | ") {
+                    "${it.label}: ${formatMoney(c, it.monthlyPayment)}/mo"
+                }
+                sb.appendLine(
+                    "- SSF Loan Payoff Plan (${String.format(Locale.US, "%.2f", plan.annualLoanRatePct)}% loan vs ${String.format(Locale.US, "%.2f", plan.annualSavingsReturnPct)}% savings · Daily interest ${formatMoney(c, plan.dailyInterestNow)}/d · Ashad End ${plan.nextAshadEndIso} [${plan.daysToAshadEnd}d], FY interest due ${formatMoney(c, plan.projectedInterestByAshadEnd)}): " +
+                        "Target ${plan.selectedScenario.months}m = ${formatMoney(c, plan.selectedScenario.monthlyPayment)}/mo (clears ${plan.selectedScenario.payoffDateLabel}) | Options: $scSummary"
+                )
+            }
         }
         if (snapshot.earningsTotal > 0) {
             sb.appendLine("- Extra Earnings (${snapshot.earningsMonthLabel}): ${formatMoney(c, snapshot.earningsTotal)}")
@@ -1031,7 +1056,7 @@ object ExecutiveAnalyticsEngine {
             "yesterday", "today's spend", "spent today", "spend today",
             "ipo", "nepse", "invest", "share", "stock",
             "leak", "category", "spend", "budget", "alcohol", "cigar", "tobacco",
-            "ssf", "credit", "loan", "net worth", "balance",
+            "ssf", "credit", "loan", "payoff", "ashad", "sapati", "net worth", "balance",
             "email", "inbox", "mail", "gmail", "outlook",
             "schedule", "calendar", "meeting", "task", "work", "remind",
             "step", "walk", "physical", "exercise", "calor", "sleep", "heart", "watch"
@@ -1332,19 +1357,35 @@ object ExecutiveAnalyticsEngine {
                 ${if (snapshot.tobaccoAlcohol30d > 0) "Notable discretionary lever: Tobacco & Alcohol is ${formatMoney(c, snapshot.tobaccoAlcohol30d)} over 30 days." else ""}
                 """.trimIndent()
             }
-            q.contains("ssf") || q.contains("credit") || q.contains("loan") || q.contains("net worth") -> {
+            q.contains("ssf") || q.contains("credit") || q.contains("loan") || q.contains("payoff") || q.contains("ashad") || q.contains("sapati") || q.contains("net worth") -> {
                 val ssf = snapshot.ssfSummary
-                """
-                Balance Sheet & SSF Snapshot:
-                • Debit Account: ${formatMoney(c, snapshot.debitBalance)}
-                • Credit Card: ${formatMoney(c, snapshot.creditCardBalance)}
-                • SSF Refundable Savings: ${formatMoney(c, ssf.refundableAmount)} (${ssf.contributedMonths} months)
-                  – Pension: ${formatMoney(c, ssf.pensionAmount)} | Retirement: ${formatMoney(c, ssf.retirementAmount)} | Posted Return: ${formatMoney(c, ssf.interestAmount)}
-                  – FY Accrued Interest: ${formatMoney(c, ssf.accruedInterest)}
-                • SSF Special Loan (Applied Period: ${ssf.loanAppliedPeriod}): Total Due ${formatMoney(c, ssf.totalDueAmount)} (Principal ${formatMoney(c, ssf.duePrincipal)} + Interest ${formatMoney(c, ssf.accountInterest)})
-                • SSF Net Equity: ${formatMoney(c, ssf.netEquity)} (With Accrued: ${formatMoney(c, ssf.netEquityWithAccrued)} | Interest Spread: ${formatSignedMoney(c, ssf.interestSpread)})
-                • Combined Net Estimate: ${formatMoney(c, snapshot.netWorthEstimate)}
-                """.trimIndent()
+                val plan = snapshot.ssfPayoffPlan
+                buildString {
+                    appendLine("Balance Sheet & SSF Special Loan Payoff Plan:")
+                    appendLine("• Debit Account: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Combined Net Estimate: ${formatMoney(c, snapshot.netWorthEstimate)}")
+                    appendLine("• SSF Refundable Savings: ${formatMoney(c, ssf.refundableAmount)} (${ssf.contributedMonths} months · Posted Return ${formatMoney(c, ssf.interestAmount)} · FY Accrued ${formatMoney(c, ssf.accruedInterest)})")
+                    appendLine("• SSF Special Loan (Applied ${ssf.loanAppliedPeriod}x): Total Due ${formatMoney(c, ssf.totalDueAmount)} (Principal ${formatMoney(c, ssf.duePrincipal)} + Accrued Interest ${formatMoney(c, ssf.accountInterest)}) | Net Equity: ${formatMoney(c, ssf.netEquity)}")
+                    if (plan != null) {
+                        appendLine()
+                        appendLine("Official SSF Nepal Rates & Deadline (FY 2083/84):")
+                        appendLine("• Special Loan Rate: ${String.format(Locale.US, "%.2f", plan.annualLoanRatePct)}% p.a. (${formatMoney(c, plan.dailyInterestNow)}/day · ${formatMoney(c, plan.monthlyInterestNow)}/mo) vs. Savings Return ${String.format(Locale.US, "%.2f", plan.annualSavingsReturnPct)}% p.a. (Net Spread ${String.format(Locale.US, "%.2f", plan.netBorrowingSpreadPct)}%)")
+                        appendLine("• Mandatory Ashad-End Interest Clearance (${plan.nextAshadEndIso} · ${plan.daysToAshadEnd} days left): Projected FY interest ${formatMoney(c, plan.projectedInterestByAshadEnd)} (~${formatMoney(c, plan.monthlyInterestOnlyForAshad)}/mo minimum to avoid +${String.format(Locale.US, "%.0f", plan.penalRatePct)}% penal interest)")
+                        if (plan.appliedLumpSum > 0.0) {
+                            appendLine("• Planned Lump Sum: ${formatMoney(c, plan.appliedLumpSum)} -> Remaining Principal ${formatMoney(c, plan.remainingPrincipalAfterLumpSum)} (${formatMoney(c, plan.dailyInterestAfterLumpSum)}/day)")
+                        }
+                        appendLine()
+                        appendLine("Monthly Payment Options to Clear Your SSF Loan:")
+                        plan.scenarios.forEach { sc ->
+                            val savedNote = if (sc.interestSavedVs36m > 50.0) " · saves ${formatMoney(c, sc.interestSavedVs36m)} vs 36m" else ""
+                            appendLine("• ${sc.label} (by ${sc.payoffDateLabel}): ${formatMoney(c, sc.monthlyPayment)}/mo · Est. Interest ${formatMoney(c, sc.totalFutureInterest)} [${sc.affordabilityLabel}]$savedNote")
+                        }
+                        if (plan.claraTips.isNotEmpty()) {
+                            appendLine()
+                            appendLine("Clara's Payoff Recommendations:")
+                            plan.claraTips.take(3).forEach { tip -> appendLine("• $tip") }
+                        }
+                    }
+                }.trim()
             }
             q.contains("email") || q.contains("inbox") || q.contains("mail") || q.contains("gmail") || q.contains("outlook") -> {
                 if (snapshot.recentEmails.isEmpty()) {

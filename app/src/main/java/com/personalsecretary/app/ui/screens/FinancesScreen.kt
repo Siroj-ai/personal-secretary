@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.Add
@@ -55,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,6 +69,8 @@ import com.personalsecretary.app.data.ExecutiveSnapshot
 import com.personalsecretary.app.data.NepalIpoItem
 import com.personalsecretary.app.data.NepseStockPick
 import com.personalsecretary.app.data.SecretaryProfile
+import com.personalsecretary.app.data.SsfLoanPayoffPlan
+import com.personalsecretary.app.data.SsfLoanPayoffPlanner
 import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.data.TransactionRecord
 import com.personalsecretary.app.ui.components.ExecutiveCard
@@ -99,8 +103,10 @@ fun FinancesScreen(
     onRunSmartAlertsNow: () -> Unit,
     onAddTransaction: (description: String, amount: Double, isDebit: Boolean, category: String, pushRemote: Boolean) -> Unit,
     onUpdateTransaction: (txId: String, description: String, category: String) -> Unit,
+    onUpdateSsfPlan: (targetMonths: Int, lumpSum: Double, loanRatePct: Double, savingsRatePct: Double) -> Unit,
     onAskClaraAboutDailyExpenses: () -> Unit,
     onAskClaraAboutInvesting: () -> Unit,
+    onAskClaraAboutSsfLoan: () -> Unit,
     onNavigateToSetup: () -> Unit
 ) {
     val cur = profile.currencySymbol
@@ -356,10 +362,17 @@ fun FinancesScreen(
             }
         }
 
-        // Social Security Fund (SSF) Full Breakdown Card
+        // Social Security Fund (SSF) Full Breakdown & Special Loan Payoff Planner Card
         if (snapshot.ssfSummary.refundableAmount > 0.0 || snapshot.ssfSummary.totalDueAmount > 0.0) {
             item {
-                SsfDetailsCard(ssf = snapshot.ssfSummary, currency = cur)
+                SsfDetailsCard(
+                    ssf = snapshot.ssfSummary,
+                    plan = snapshot.ssfPayoffPlan,
+                    currency = cur,
+                    secretaryName = profile.secretaryName,
+                    onUpdateSsfPlan = onUpdateSsfPlan,
+                    onAskClaraAboutSsfLoan = onAskClaraAboutSsfLoan
+                )
             }
         }
 
@@ -624,7 +637,16 @@ private fun BalanceStatCard(
 }
 
 @Composable
-private fun SsfDetailsCard(ssf: SsfSummary, currency: String) {
+private fun SsfDetailsCard(
+    ssf: SsfSummary,
+    plan: SsfLoanPayoffPlan?,
+    currency: String,
+    secretaryName: String,
+    onUpdateSsfPlan: (targetMonths: Int, lumpSum: Double, loanRatePct: Double, savingsRatePct: Double) -> Unit,
+    onAskClaraAboutSsfLoan: () -> Unit
+) {
+    var showRateEditor by remember { mutableStateOf(false) }
+
     ExecutiveCard(borderColor = AccentGold.copy(alpha = 0.45f)) {
         val loanSubtitle = if (ssf.loanAppliedPeriod > 0) {
             "${ssf.contributedMonths} months contributed · Loan applied ${ssf.loanAppliedPeriod}x"
@@ -677,7 +699,451 @@ private fun SsfDetailsCard(ssf: SsfSummary, currency: String) {
             if (ssf.interestSpread >= 0.0) EmeraldAccent else CoralAccent,
             bold = true
         )
+
+        if (plan != null) {
+            Spacer(Modifier.height(12.dp))
+            HorizontalDivider(color = AccentGold.copy(alpha = 0.35f))
+            Spacer(Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = "SSF SPECIAL LOAN PAYOFF PLANNER",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AccentGold,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "FY 2083/84 · Loan %.2f%% · Savings %.2f%% · Spread %.2f%%",
+                            plan.annualLoanRatePct,
+                            plan.annualSavingsReturnPct,
+                            plan.netBorrowingSpreadPct
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                }
+                TextButton(
+                    onClick = { showRateEditor = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text("Edit Rates", style = MaterialTheme.typography.labelMedium, color = SkyAccent)
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Highlight summary box for selected payoff scenario
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = CardSurfaceElevated,
+                border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "SUGGESTED MONTHLY PAYMENT",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                            Text(
+                                text = "${ExecutiveAnalyticsEngine.formatMoney(currency, plan.selectedScenario.monthlyPayment)}/mo",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = AccentGold,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = "Clears ${plan.selectedScenario.payoffDateLabel}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldAccent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = plan.selectedScenario.affordabilityLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Daily Interest Burn", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            Text(
+                                text = if (plan.appliedLumpSum > 0.0) {
+                                    "${ExecutiveAnalyticsEngine.formatMoney(currency, plan.dailyInterestAfterLumpSum)}/day"
+                                } else {
+                                    "${ExecutiveAnalyticsEngine.formatMoney(currency, plan.dailyInterestNow)}/day"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CoralAccent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (plan.appliedLumpSum > 0.0) {
+                                    "Down from ${ExecutiveAnalyticsEngine.formatMoney(currency, plan.dailyInterestNow)}/d"
+                                } else {
+                                    "~${ExecutiveAnalyticsEngine.formatMoney(currency, plan.monthlyInterestNow)}/mo interest"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
+                            Text("Est. Future Interest", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            Text(
+                                text = ExecutiveAnalyticsEngine.formatMoney(currency, plan.selectedScenario.totalFutureInterest),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (plan.selectedScenario.interestSavedVs36m >= 100.0) {
+                                    "Saves ${ExecutiveAnalyticsEngine.formatMoney(currency, plan.selectedScenario.interestSavedVs36m)} vs 36m"
+                                } else {
+                                    "${plan.selectedScenario.months}-month schedule"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (plan.selectedScenario.interestSavedVs36m >= 100.0) EmeraldAccent else TextMuted
+                            )
+                        }
+                    }
+
+                    // Mandatory Ashad-end annual interest deadline callout
+                    val ashadUrgent = plan.daysToAshadEnd <= 60
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (ashadUrgent) CoralAccent.copy(alpha = 0.14f) else AccentGold.copy(alpha = 0.10f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (ashadUrgent) CoralAccent.copy(alpha = 0.45f) else AccentGold.copy(alpha = 0.30f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(8.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = if (ashadUrgent) CoralAccent else AccentGold,
+                                modifier = Modifier.size(16.dp).padding(top = 1.dp)
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Ashad End (%s · %dd left): Clear ~%s FY interest (~%s/mo min) to avoid +%.0f%% penal rate (%.2f%%).",
+                                    plan.nextAshadEndIso,
+                                    plan.daysToAshadEnd,
+                                    ExecutiveAnalyticsEngine.formatMoney(currency, plan.projectedInterestByAshadEnd),
+                                    ExecutiveAnalyticsEngine.formatMoney(currency, plan.monthlyInterestOnlyForAshad),
+                                    plan.penalRatePct,
+                                    plan.annualLoanRatePct + plan.penalRatePct
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "TARGET PAYOFF HORIZON",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                plan.scenarios.forEach { sc ->
+                    FilterChip(
+                        selected = sc.months == plan.selectedTargetMonths,
+                        onClick = {
+                            onUpdateSsfPlan(
+                                sc.months,
+                                plan.appliedLumpSum,
+                                plan.annualLoanRatePct,
+                                plan.annualSavingsReturnPct
+                            )
+                        },
+                        label = { Text(sc.label, maxLines = 1, softWrap = false) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "OPTIONAL LUMP-SUM NOW (0% PREPAYMENT FEE)",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(4.dp))
+            val lumpPresets = remember(plan.totalDueNow, plan.appliedLumpSum) {
+                val base = mutableListOf(0.0, 25_000.0, 50_000.0, 100_000.0)
+                    .filter { it == 0.0 || it <= plan.totalDueNow }
+                    .toMutableList()
+                if (plan.appliedLumpSum > 0.0 && base.none { kotlin.math.abs(it - plan.appliedLumpSum) < 1.0 }) {
+                    base.add(plan.appliedLumpSum)
+                }
+                base.sorted()
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                lumpPresets.forEach { amt ->
+                    val label = if (amt <= 0.0) {
+                        "None"
+                    } else {
+                        "$currency ${compactAmountLabel(amt)}"
+                    }
+                    FilterChip(
+                        selected = kotlin.math.abs(plan.appliedLumpSum - amt) < 1.0,
+                        onClick = {
+                            onUpdateSsfPlan(
+                                plan.selectedTargetMonths,
+                                amt,
+                                plan.annualLoanRatePct,
+                                plan.annualSavingsReturnPct
+                            )
+                        },
+                        label = { Text(label, maxLines = 1, softWrap = false) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "MONTHLY PAYMENT OPTIONS",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(4.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                plan.scenarios.forEach { sc ->
+                    val isSelected = sc.months == plan.selectedTargetMonths
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isSelected) AccentGold.copy(alpha = 0.12f) else CardSurfaceElevated.copy(alpha = 0.45f))
+                            .clickable {
+                                onUpdateSsfPlan(
+                                    sc.months,
+                                    plan.appliedLumpSum,
+                                    plan.annualLoanRatePct,
+                                    plan.annualSavingsReturnPct
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "${sc.label} · Clears ${sc.payoffDateLabel}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isSelected) AccentGold else TextPrimary,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (sc.interestSavedVs36m >= 100.0) {
+                                    "Interest ${ExecutiveAnalyticsEngine.formatMoney(currency, sc.totalFutureInterest)} · Saves ${ExecutiveAnalyticsEngine.formatMoney(currency, sc.interestSavedVs36m)}"
+                                } else {
+                                    "Interest ${ExecutiveAnalyticsEngine.formatMoney(currency, sc.totalFutureInterest)} · ${sc.affordabilityLabel}"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (sc.interestSavedVs36m >= 100.0) EmeraldAccent else TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "${ExecutiveAnalyticsEngine.formatMoney(currency, sc.monthlyPayment)}/mo",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isSelected) AccentGold else TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            if (plan.claraHeadline.isNotBlank() || plan.claraTips.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "${secretaryName.uppercase(Locale.US)}'S PAYOFF COACHING",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AccentGold,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (plan.claraHeadline.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = plan.claraHeadline,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    plan.claraTips.take(3).forEach { tip ->
+                        Text(
+                            text = "• $tip",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = onAskClaraAboutSsfLoan,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Ask $secretaryName for SSF Payoff Plan",
+                    maxLines = 1,
+                    softWrap = false,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
+
+    if (showRateEditor && plan != null) {
+        EditSsfRatesDialog(
+            currentLoanRatePct = plan.annualLoanRatePct,
+            currentSavingsRatePct = plan.annualSavingsReturnPct,
+            onDismiss = { showRateEditor = false },
+            onSave = { newLoanRate, newSavingsRate ->
+                showRateEditor = false
+                onUpdateSsfPlan(
+                    plan.selectedTargetMonths,
+                    plan.appliedLumpSum,
+                    newLoanRate,
+                    newSavingsRate
+                )
+            }
+        )
+    }
+}
+
+@Composable
+private fun EditSsfRatesDialog(
+    currentLoanRatePct: Double,
+    currentSavingsRatePct: Double,
+    onDismiss: () -> Unit,
+    onSave: (loanRatePct: Double, savingsRatePct: Double) -> Unit
+) {
+    var loanRateText by remember(currentLoanRatePct) {
+        mutableStateOf(String.format(Locale.US, "%.2f", currentLoanRatePct))
+    }
+    var savingsRateText by remember(currentSavingsRatePct) {
+        mutableStateOf(String.format(Locale.US, "%.2f", currentSavingsRatePct))
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurfaceElevated,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("SSF Nepal Interest Rates", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Official FY 2083/84 SSF Nepal rates: Special Loan 4.70% p.a., Old-Age Retirement Savings 3.20% p.a. Update here if SSF revises rates next fiscal year.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                OutlinedTextField(
+                    value = loanRateText,
+                    onValueChange = { loanRateText = it },
+                    label = { Text("Special Loan Rate (% p.a.)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = savingsRateText,
+                    onValueChange = { savingsRateText = it },
+                    label = { Text("SSF Savings Return (% p.a.)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                TextButton(
+                    onClick = {
+                        loanRateText = String.format(Locale.US, "%.2f", SsfLoanPayoffPlanner.DEFAULT_LOAN_RATE_PCT)
+                        savingsRateText = String.format(Locale.US, "%.2f", SsfLoanPayoffPlanner.DEFAULT_SAVINGS_RETURN_PCT)
+                    },
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Text("Reset to FY 2083/84 Official (4.70% / 3.20%)", color = AccentGold)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val loanR = loanRateText.trim().toDoubleOrNull()?.coerceIn(0.5, 25.0)
+                        ?: SsfLoanPayoffPlanner.DEFAULT_LOAN_RATE_PCT
+                    val savR = savingsRateText.trim().toDoubleOrNull()?.coerceIn(0.0, 20.0)
+                        ?: SsfLoanPayoffPlanner.DEFAULT_SAVINGS_RETURN_PCT
+                    onSave(loanR, savR)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg)
+            ) {
+                Text("Save Rates", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        }
+    )
 }
 
 @Composable

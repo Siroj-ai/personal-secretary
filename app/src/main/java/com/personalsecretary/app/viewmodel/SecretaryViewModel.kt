@@ -772,6 +772,24 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun updateSsfPlanPreferences(
+        targetMonths: Int,
+        lumpSum: Double,
+        loanRatePct: Double,
+        savingsRatePct: Double
+    ) {
+        val current = _uiState.value.profile
+        val updated = current.copy(
+            ssfTargetMonths = targetMonths.coerceIn(1, 60),
+            ssfPlannedLumpSum = lumpSum.coerceAtLeast(0.0),
+            ssfLoanAnnualRatePct = loanRatePct.coerceIn(0.5, 25.0),
+            ssfSavingsReturnRatePct = savingsRatePct.coerceIn(0.0, 20.0)
+        )
+        _uiState.update { it.copy(profile = updated) }
+        recomputeSnapshot()
+        viewModelScope.launch { database.saveProfile(updated) }
+    }
+
     fun toggleVideoMute() {
         val current = _uiState.value.profile
         updateProfile(current.copy(videoMuted = !current.videoMuted))
