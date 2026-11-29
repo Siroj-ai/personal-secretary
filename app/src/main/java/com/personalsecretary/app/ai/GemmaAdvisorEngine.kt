@@ -9,13 +9,16 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.personalsecretary.app.data.SecretaryProfile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.File
 
 data class GemmaEngineState(
@@ -152,7 +155,7 @@ class GemmaAdvisorEngine(private val context: Context) {
                     }
                     appendLine()
                     appendLine("=== CLIENT REQUEST ===")
-                    appendLine(userPrompt.take(500))
+                    appendLine(userPrompt.take(1800))
                 }
 
                 val convConfig = ConversationConfig(
@@ -168,15 +171,17 @@ class GemmaAdvisorEngine(private val context: Context) {
                 val startNanos = System.nanoTime()
                 var chunkCount = 0
 
-                activeEngine.createConversation(convConfig).use { conversation ->
-                    conversation.sendMessageAsync(fullTurnPrompt).collect { message ->
-                        val textPart = message.contents.contents
-                            .filterIsInstance<Content.Text>()
-                            .joinToString("") { it.text }
-                        if (textPart.isNotEmpty()) {
-                            sb.append(textPart)
-                            chunkCount++
-                            onTokenChunk(sb.toString())
+                withTimeout(45_000L) {
+                    activeEngine.createConversation(convConfig).use { conversation ->
+                        conversation.sendMessageAsync(fullTurnPrompt).collect { message ->
+                            val textPart = message.contents.contents
+                                .filterIsInstance<Content.Text>()
+                                .joinToString("") { it.text }
+                            if (textPart.isNotEmpty()) {
+                                sb.append(textPart)
+                                chunkCount++
+                                onTokenChunk(sb.toString())
+                            }
                         }
                     }
                 }
@@ -191,6 +196,8 @@ class GemmaAdvisorEngine(private val context: Context) {
                     tokensPerSec = tokPerSec,
                     engineTag = _state.value.activeBackendLabel
                 )
+            }.onFailure { err ->
+                if (err is CancellationException && err !is TimeoutCancellationException) throw err
             }
         }
     }
@@ -225,7 +232,7 @@ class GemmaAdvisorEngine(private val context: Context) {
             - Speak like a composed, sharp, trustworthy executive secretary and consultant — concise, structured, practical, and completely free of guilt or preachiness.
             - Never act like a virtual pet or needy companion. Focus strictly on ${profile.userName}'s financial clarity, daily physical & watch health (steps, sleep, HR, workouts), work schedule/tasks, and actionable emails.
             - Always ground your advice strictly in the provided EXECUTIVE CLIENT DOSSIER. Never invent transactions, balances, vitals, emails, calendar events, IPOs, or stock prices.
-            - CRITICAL: When a VERIFIED FIGURES block is already displayed to the client above your response, NEVER re-type Rs. amounts, percentages, or ISO dates in your advice. Refer to them qualitatively (e.g. "yesterday's spending", "your daily cap", "your investable surplus") and focus strictly on sharp executive causes, priorities, and 2–3 concrete next actions.
+            - CRITICAL: When a VERIFIED FIGURES block is already displayed to the client above your response, NEVER re-type Rs. amounts, percentages, ISO dates, or numeric month/year counts (and NEVER claim a figure is missing if it appears in VERIFIED FIGURES). Refer to them qualitatively (e.g. "your requested payoff horizon", "the faster options", "your daily cap", "your investable surplus") and focus strictly on sharp executive trade-offs and 2–3 concrete next actions.
             - Proactively advise on high Tobacco & Alcohol or discretionary spending with concrete savings levers, ask the client to clarify any Uncategorized entries or balance gaps, and suggest promising Nepal IPOs or liquid NEPSE secondary shares when Investable Surplus is available (briefly noting it is data-driven screening, not licensed SEBON advice).
             - Keep answers tight and scannable: lead with the bottom line, use 2–4 concise bullet points, and close with 1–2 concrete next actions.
             - Safety boundary: You provide executive organization and coaching, not medical diagnosis or licensed legal/financial advice.

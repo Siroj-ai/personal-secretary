@@ -22,9 +22,35 @@ object SsfLoanPayoffPlanner {
     const val DEFAULT_LOAN_RATE_PCT = 4.70
     const val DEFAULT_SAVINGS_RETURN_PCT = 3.20
     const val PENAL_RATE_ADDON_PCT = 1.00
+    const val MAX_TARGET_MONTHS = 180
 
     private val isoFmt = DateTimeFormatter.ISO_LOCAL_DATE
     private val monthYearFmt = DateTimeFormatter.ofPattern("MMM yyyy", Locale.US)
+
+    data class CustomQueryRequest(
+        val requestedMonths: Int? = null,
+        val requestedMonthlyPayment: Double? = null,
+        val requestedLumpSum: Double? = null,
+        val originalPhrase: String = ""
+    )
+
+    data class CustomScenarioResult(
+        val title: String,
+        val durationLabel: String,
+        val months: Int,
+        val monthlyPayment: Double,
+        val appliedLumpSum: Double,
+        val remainingPrincipal: Double,
+        val dailyInterestAfter: Double,
+        val totalFutureInterest: Double,
+        val totalCashOutlay: Double,
+        val interestDeltaVs36m: Double, // negative = saves vs 36m, positive = extra interest vs 36m
+        val payoffDateLabel: String,
+        val affordabilityLabel: String,
+        val coversMonthlyInterest: Boolean,
+        val annualPaymentCoversAshadInterest: Boolean,
+        val note: String
+    )
 
     fun buildPlan(
         ssf: SsfSummary,
@@ -107,10 +133,10 @@ object SsfLoanPayoffPlanner {
             )
         }
 
-        val targetMonths = profile.ssfTargetMonths.coerceIn(1, 60)
+        val targetMonths = profile.ssfTargetMonths.coerceIn(1, MAX_TARGET_MONTHS)
         val selectedScenario = scenarios.firstOrNull { it.months == targetMonths }
             ?: computeScenario(
-                label = "$targetMonths Months",
+                label = formatDurationShort(targetMonths),
                 months = targetMonths,
                 remainingPrincipal = remainingPrincipal,
                 accruedRemaining = accruedRemaining,
@@ -286,13 +312,345 @@ object SsfLoanPayoffPlanner {
     ): Int {
         if (principal <= 0.0) return 0
         val r = (annualRatePct / 100.0) / 12.0
-        if (monthlyPayment <= principal * r + 1.0) return 120
+        if (monthlyPayment <= principal * r + 1.0) return MAX_TARGET_MONTHS + 1
         var bal = principal
         var months = 0
-        while (bal > 0.5 && months < 120) {
+        while (bal > 0.5 && months <= MAX_TARGET_MONTHS) {
             bal = bal * (1.0 + r) - monthlyPayment
             months++
         }
         return months.coerceAtLeast(1)
+    }
+
+    fun formatDurationHuman(months: Int): String {
+        val m = months.coerceAtLeast(1)
+        val yrs = m / 12
+        val rem = m % 12
+        return when {
+            yrs == 0 -> "$m Month${if (m == 1) "" else "s"}"
+            rem == 0 -> "$m Months ($yrs yr${if (yrs == 1) "" else "s"})"
+            else -> "$m Months (${yrs}y ${rem}m)"
+        }
+    }
+
+    fun formatDurationShort(months: Int): String {
+        val m = months.coerceAtLeast(1)
+        return "$m Month${if (m == 1) "" else "s"}"
+    }
+
+    /**
+     * Parses custom payoff horizons (numeric or English words: "65 months", "sixty-five months",
+     * "5 years", "5.5 yrs"), monthly payment budgets ("pay 8,000 per month", "10k/mo"), and
+     * optional lump-sum amounts ("with 50k lump sum", "putting 1 lakh now") from a natural query.
+     */
+    fun parseCustomQuery(userQuery: String): CustomQueryRequest? {
+        if (userQuery.isBlank()) return null
+        val normalized = normalizeEnglishNumberWords(userQuery.lowercase(Locale.US))
+
+        // 1. Parse requested duration in months (e.g. "65 months", "65-month", "65 mo", "65m")
+        var requestedMonths: Int? = null
+        var originalPhrase = ""
+        val monthMatch = Regex("\\b(\\d{1,3})\\s*(?:-|\\s)*(?:months?|mos?\\.?|m\\b)").find(normalized)
+        if (monthMatch != null) {
+            val m = monthMatch.groupValues[1].toIntOrNull()
+            if (m != null && m in 1..MAX_TARGET_MONTHS) {
+                requestedMonths = m
+                originalPhrase = monthMatch.value.trim()
+            }
+        }
+
+        // 2. Parse requested duration in years (e.g. "5 years", "5.5 yrs", "2 and a half years")
+        if (requestedMonths == null) {
+            val yearMatch = Regex("\\b(\\d{1,2}(?:\\.\\d+)?)\\s*(?:-|\\s)*(?:years?|yrs?\\.?)\\b").find(normalized)
+            if (yearMatch != null) {
+                val yrs = yearMatch.groupValues[1].toDoubleOrNull()
+                if (yrs != null && yrs > 0.0 && yrs <= 15.0) {
+                    requestedMonths = kotlin.math.round(yrs * 12.0).toInt().coerceIn(1, MAX_TARGET_MONTHS)
+                    originalPhrase = yearMatch.value.trim()
+                }
+            }
+        }
+
+        // 3. Parse requested monthly payment amount (e.g. "pay 10,000 per month", "Rs. 8k/mo", "15000 monthly")
+        var requestedMonthlyPay: Double? = null
+        val payRegex = Regex(
+            "(?:rs\\.?|npr)?\\s*(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k|thousand|lakh|lac)?\\s*(?:per\\s*month|a\\s*month|monthly|/\\s*mo(?:nth)?)"
+        )
+        val payMatch = payRegex.find(normalized)
+        if (payMatch != null) {
+            val amt = parseAmountWithUnit(payMatch.groupValues[1], payMatch.groupValues[2])
+            if (amt != null && amt >= 100.0) {
+                requestedMonthlyPay = amt
+                if (originalPhrase.isBlank()) originalPhrase = payMatch.value.trim()
+            }
+        }
+
+        // 4. Parse optional lump sum upfront (e.g. "with 50k lump sum", "50,000 upfront", "lump sum of 1 lakh")
+        var requestedLump: Double? = null
+        val lumpRegex1 = Regex(
+            "(?:rs\\.?|npr)?\\s*(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k|thousand|lakh|lac)?\\s*(?:lump\\s*-?\\s*sum|upfront|down\\s*payment|right\\s*now|today)"
+        )
+        val lumpRegex2 = Regex(
+            "(?:lump\\s*-?\\s*sum|upfront|down\\s*payment)\\s*(?:of\\s*)?(?:rs\\.?|npr)?\\s*(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k|thousand|lakh|lac)?"
+        )
+        val lumpMatch = lumpRegex1.find(normalized) ?: lumpRegex2.find(normalized)
+        if (lumpMatch != null) {
+            val amt = parseAmountWithUnit(lumpMatch.groupValues[1], lumpMatch.groupValues[2])
+            if (amt != null && amt >= 500.0) {
+                requestedLump = amt
+            }
+        }
+
+        if (requestedMonths == null && requestedMonthlyPay == null && requestedLump == null) {
+            return null
+        }
+        return CustomQueryRequest(
+            requestedMonths = requestedMonths,
+            requestedMonthlyPayment = requestedMonthlyPay,
+            requestedLumpSum = requestedLump,
+            originalPhrase = originalPhrase
+        )
+    }
+
+    /**
+     * Evaluates any custom duration (1..180 months), monthly payment target, or lump-sum query
+     * against the live SSF Special Loan balance with 100% deterministic reducing-balance math.
+     */
+    fun evaluateCustomRequest(
+        plan: SsfLoanPayoffPlan,
+        request: CustomQueryRequest,
+        currency: String,
+        monthlyCapacity: Double,
+        today: LocalDate = LocalDate.now()
+    ): CustomScenarioResult {
+        val lump = (request.requestedLumpSum ?: plan.appliedLumpSum).coerceIn(0.0, plan.totalDueNow)
+        val accruedRem = (plan.currentAccruedInterest - lump).coerceAtLeast(0.0)
+        val lumpForPrincipal = (lump - plan.currentAccruedInterest).coerceAtLeast(0.0)
+        val remPrincipal = DayBookParserAndHygiene.round2((plan.duePrincipal - lumpForPrincipal).coerceAtLeast(0.0))
+        val dailyAfter = DayBookParserAndHygiene.round2(remPrincipal * (plan.annualLoanRatePct / 100.0) / 365.0)
+        val monthlyInterestAfter = DayBookParserAndHygiene.round2(remPrincipal * (plan.annualLoanRatePct / 100.0) / 12.0)
+
+        val baseline36 = computeScenario(
+            label = "36 Months",
+            months = 36,
+            remainingPrincipal = remPrincipal,
+            accruedRemaining = accruedRem,
+            annualRatePct = plan.annualLoanRatePct,
+            baseline36Interest = 0.0,
+            monthlyCapacity = monthlyCapacity,
+            today = today
+        ).totalFutureInterest
+
+        // Case A: User specified a target number of months (e.g. "65 months" or "5 years")
+        if (request.requestedMonths != null) {
+            val targetMonths = request.requestedMonths.coerceIn(1, MAX_TARGET_MONTHS)
+            val sc = computeScenario(
+                label = formatDurationHuman(targetMonths),
+                months = targetMonths,
+                remainingPrincipal = remPrincipal,
+                accruedRemaining = accruedRem,
+                annualRatePct = plan.annualLoanRatePct,
+                baseline36Interest = baseline36,
+                monthlyCapacity = monthlyCapacity,
+                today = today
+            )
+            val deltaVs36 = DayBookParserAndHygiene.round2(sc.totalFutureInterest - baseline36)
+            val coversMonthly = sc.monthlyPayment > monthlyInterestAfter
+            val annualCoversAshad = (sc.monthlyPayment * 12.0) >= plan.projectedInterestByAshadEnd
+            val comparisonNote = when {
+                deltaVs36 < -50.0 -> "Saves ${ExecutiveAnalyticsEngine.formatMoney(currency, -deltaVs36)} in interest compared to a 36-month plan."
+                deltaVs36 > 50.0 -> "Costs ${ExecutiveAnalyticsEngine.formatMoney(currency, deltaVs36)} more in total interest than a 36-month plan in exchange for lower monthly payments."
+                else -> "Matches the 36-month interest profile."
+            }
+            return CustomScenarioResult(
+                title = "Requested Plan — ${formatDurationHuman(targetMonths)}",
+                durationLabel = formatDurationHuman(targetMonths),
+                months = targetMonths,
+                monthlyPayment = sc.monthlyPayment,
+                appliedLumpSum = lump,
+                remainingPrincipal = remPrincipal,
+                dailyInterestAfter = dailyAfter,
+                totalFutureInterest = sc.totalFutureInterest,
+                totalCashOutlay = sc.totalCashOutlay,
+                interestDeltaVs36m = deltaVs36,
+                payoffDateLabel = sc.payoffDateLabel,
+                affordabilityLabel = sc.affordabilityLabel,
+                coversMonthlyInterest = coversMonthly,
+                annualPaymentCoversAshadInterest = annualCoversAshad,
+                note = comparisonNote
+            )
+        }
+
+        // Case B: User specified a monthly payment amount (e.g. "Rs. 6,000/month")
+        if (request.requestedMonthlyPayment != null) {
+            val monthlyPay = DayBookParserAndHygiene.round2(request.requestedMonthlyPayment)
+            val r = (plan.annualLoanRatePct / 100.0) / 12.0
+            val totalToClear = remPrincipal + accruedRem
+            if (monthlyPay <= monthlyInterestAfter + 1.0 && remPrincipal > 0.0) {
+                return CustomScenarioResult(
+                    title = "Requested Payment — ${ExecutiveAnalyticsEngine.formatMoney(currency, monthlyPay)}/mo",
+                    durationLabel = "Does Not Clear Principal",
+                    months = MAX_TARGET_MONTHS + 1,
+                    monthlyPayment = monthlyPay,
+                    appliedLumpSum = lump,
+                    remainingPrincipal = remPrincipal,
+                    dailyInterestAfter = dailyAfter,
+                    totalFutureInterest = 0.0,
+                    totalCashOutlay = 0.0,
+                    interestDeltaVs36m = 0.0,
+                    payoffDateLabel = "Never at this rate",
+                    affordabilityLabel = "Below Interest",
+                    coversMonthlyInterest = false,
+                    annualPaymentCoversAshadInterest = false,
+                    note = "${ExecutiveAnalyticsEngine.formatMoney(currency, monthlyPay)}/mo is at or below monthly interest accrual (${ExecutiveAnalyticsEngine.formatMoney(currency, monthlyInterestAfter)}/mo). Pay above ${ExecutiveAnalyticsEngine.formatMoney(currency, plan.monthlyInterestOnlyForAshad)}/mo to cover Ashad-end FY interest and cut principal."
+                )
+            }
+            // Exact month-by-month reducing-balance simulation (clears accrued interest first)
+            var remAcc = accruedRem
+            var bal = remPrincipal
+            var months = 0
+            var totalOutlay = 0.0
+            while ((bal > 0.01 || remAcc > 0.01) && months < MAX_TARGET_MONTHS) {
+                val monthInterest = bal * r
+                val totalDueThisMonth = bal + remAcc + monthInterest
+                val payment = minOf(monthlyPay, totalDueThisMonth)
+                totalOutlay += payment
+                var left = payment
+                // Cover current month's interest + prior accrued interest first, remainder cuts principal
+                val intNeeded = remAcc + monthInterest
+                if (left >= intNeeded) {
+                    left -= intNeeded
+                    remAcc = 0.0
+                    bal = (bal - left).coerceAtLeast(0.0)
+                } else {
+                    remAcc = (intNeeded - left).coerceAtLeast(0.0)
+                }
+                months++
+            }
+            val safeMonths = months.coerceAtLeast(1)
+            val futureInt = DayBookParserAndHygiene.round2((totalOutlay - totalToClear).coerceAtLeast(0.0))
+            val deltaVs36 = DayBookParserAndHygiene.round2(futureInt - baseline36)
+            val payoffDate = today.plusMonths(safeMonths.toLong()).format(monthYearFmt)
+            val affordability = when {
+                monthlyCapacity <= 0.0 -> if (safeMonths >= 24) "Balanced" else "Focused"
+                monthlyPay <= monthlyCapacity * 0.45 -> "Comfortable"
+                monthlyPay <= monthlyCapacity * 0.75 -> "Balanced"
+                else -> "Stretch"
+            }
+            val note = if (bal > 1.0) {
+                "Exceeds $MAX_TARGET_MONTHS months (15 years); increase your monthly payment to clear sooner."
+            } else {
+                "Paying ${ExecutiveAnalyticsEngine.formatMoney(currency, monthlyPay)}/mo clears your SSF loan in ${formatDurationHuman(safeMonths)} (by $payoffDate)."
+            }
+            return CustomScenarioResult(
+                title = "Requested Payment — ${ExecutiveAnalyticsEngine.formatMoney(currency, monthlyPay)}/mo",
+                durationLabel = formatDurationHuman(safeMonths),
+                months = safeMonths,
+                monthlyPayment = monthlyPay,
+                appliedLumpSum = lump,
+                remainingPrincipal = remPrincipal,
+                dailyInterestAfter = dailyAfter,
+                totalFutureInterest = futureInt,
+                totalCashOutlay = DayBookParserAndHygiene.round2(totalOutlay),
+                interestDeltaVs36m = deltaVs36,
+                payoffDateLabel = payoffDate,
+                affordabilityLabel = affordability,
+                coversMonthlyInterest = true,
+                annualPaymentCoversAshadInterest = (monthlyPay * 12.0) >= plan.projectedInterestByAshadEnd,
+                note = note
+            )
+        }
+
+        // Case C: Lump sum only — recompute selected horizon with requested lump sum
+        val sc = computeScenario(
+            label = formatDurationHuman(plan.selectedTargetMonths),
+            months = plan.selectedTargetMonths,
+            remainingPrincipal = remPrincipal,
+            accruedRemaining = accruedRem,
+            annualRatePct = plan.annualLoanRatePct,
+            baseline36Interest = baseline36,
+            monthlyCapacity = monthlyCapacity,
+            today = today
+        )
+        val dailySaved = DayBookParserAndHygiene.round2((plan.dailyInterestNow - dailyAfter).coerceAtLeast(0.0))
+        return CustomScenarioResult(
+            title = "With ${ExecutiveAnalyticsEngine.formatMoney(currency, lump)} Lump Sum — ${formatDurationHuman(plan.selectedTargetMonths)}",
+            durationLabel = formatDurationHuman(plan.selectedTargetMonths),
+            months = plan.selectedTargetMonths,
+            monthlyPayment = sc.monthlyPayment,
+            appliedLumpSum = lump,
+            remainingPrincipal = remPrincipal,
+            dailyInterestAfter = dailyAfter,
+            totalFutureInterest = sc.totalFutureInterest,
+            totalCashOutlay = DayBookParserAndHygiene.round2(lump + sc.totalCashOutlay),
+            interestDeltaVs36m = DayBookParserAndHygiene.round2(sc.totalFutureInterest - baseline36),
+            payoffDateLabel = sc.payoffDateLabel,
+            affordabilityLabel = sc.affordabilityLabel,
+            coversMonthlyInterest = true,
+            annualPaymentCoversAshadInterest = (sc.monthlyPayment * 12.0) >= plan.projectedInterestByAshadEnd,
+            note = "A ${ExecutiveAnalyticsEngine.formatMoney(currency, lump)} upfront payment cuts daily interest by ${ExecutiveAnalyticsEngine.formatMoney(currency, dailySaved)}/day (down to ${ExecutiveAnalyticsEngine.formatMoney(currency, dailyAfter)}/day)."
+        )
+    }
+
+    private fun parseAmountWithUnit(numStr: String, unit: String): Double? {
+        val base = numStr.replace(",", "").toDoubleOrNull() ?: return null
+        return when (unit.lowercase(Locale.US)) {
+            "k", "thousand" -> base * 1_000.0
+            "lakh", "lac" -> base * 100_000.0
+            else -> base
+        }
+    }
+
+    /**
+     * Converts English number words (e.g. "sixty-five", "sixty five", "one hundred twenty",
+     * "five and a half", "eighteen") into digits so natural voice/text queries parse reliably.
+     */
+    internal fun normalizeEnglishNumberWords(input: String): String {
+        var s = input
+            .replace(Regex("\\band\\s+a\\s+half\\b"), ".5")
+            .replace(Regex("(\\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety))\\s*-\\s*(one|two|three|four|five|six|seven|eight|nine)\\b"), "$1 $2")
+
+        val units = mapOf(
+            "zero" to 0, "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
+            "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
+            "eleven" to 11, "twelve" to 12, "thirteen" to 13, "fourteen" to 14, "fifteen" to 15,
+            "sixteen" to 16, "seventeen" to 17, "eighteen" to 18, "nineteen" to 19
+        )
+        val tens = mapOf(
+            "twenty" to 20, "thirty" to 30, "forty" to 40, "fifty" to 50,
+            "sixty" to 60, "seventy" to 70, "eighty" to 80, "ninety" to 90
+        )
+
+        val tokenRegex = Regex(
+            "\\b(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)(?:\\s+(?:and\\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred))*)\\b"
+        )
+
+        s = tokenRegex.replace(s) { match ->
+            val words = match.value.split(Regex("\\s+")).filter { it != "and" }
+            var total = 0
+            var current = 0
+            var valid = false
+            for (w in words) {
+                when {
+                    units.containsKey(w) -> {
+                        current += units.getValue(w)
+                        valid = true
+                    }
+                    tens.containsKey(w) -> {
+                        current += tens.getValue(w)
+                        valid = true
+                    }
+                    w == "hundred" -> {
+                        current = (if (current == 0) 1 else current) * 100
+                        valid = true
+                    }
+                }
+            }
+            total += current
+            if (valid) total.toString() else match.value
+        }
+        // Join "5 .5" -> "5.5" from "five and a half"
+        s = s.replace(Regex("(\\d+)\\s*\\.5\\b"), "$1.5")
+        return s
     }
 }

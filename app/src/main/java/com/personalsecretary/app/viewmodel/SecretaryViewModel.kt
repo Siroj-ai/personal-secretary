@@ -29,6 +29,7 @@ import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SecretaryTask
 import com.personalsecretary.app.data.SecretaryVideoSlot
+import com.personalsecretary.app.data.SsfLoanPayoffPlanner
 import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.data.StepSource
 import com.personalsecretary.app.data.TaskCategory
@@ -46,6 +47,7 @@ import com.personalsecretary.app.schedule.TaskReminderScheduler
 import com.personalsecretary.app.update.OtaUpdateManager
 import com.personalsecretary.app.update.OtaUpdateState
 import com.personalsecretary.app.work.DailyBriefingWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -780,7 +782,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         val current = _uiState.value.profile
         val updated = current.copy(
-            ssfTargetMonths = targetMonths.coerceIn(1, 60),
+            ssfTargetMonths = targetMonths.coerceIn(1, SsfLoanPayoffPlanner.MAX_TARGET_MONTHS),
             ssfPlannedLumpSum = lumpSum.coerceAtLeast(0.0),
             ssfLoanAnnualRatePct = loanRatePct.coerceIn(0.5, 25.0),
             ssfSavingsReturnRatePct = savingsRatePct.coerceIn(0.0, 20.0)
@@ -1004,97 +1006,142 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             val st = _uiState.value
-            if (st.engineState.isReady) {
-                val verifiedFacts = ExecutiveAnalyticsEngine.buildVerifiedFactsBlock(
-                    userQuery = trimmed,
-                    snapshot = st.snapshot,
-                    profile = st.profile,
-                    transactions = st.transactions
-                )
-                val verifiedHeader = "**Verified Figures**\n$verifiedFacts\n\n**${st.profile.secretaryName}'s Advice**\n"
-                _uiState.update { it.copy(streamingReply = verifiedHeader) }
+            val recentContextHint = updatedHistory.dropLast(1).takeLast(3).joinToString(" ") { m ->
+                m.content.take(260)
+            }
+            val verifiedFacts = ExecutiveAnalyticsEngine.buildVerifiedFactsBlock(
+                userQuery = trimmed,
+                snapshot = st.snapshot,
+                profile = st.profile,
+                transactions = st.transactions,
+                recentContextHint = recentContextHint
+            )
+            try {
+                if (st.engineState.isReady) {
+                    val verifiedHeader = "**Verified Figures**\n$verifiedFacts\n\n**${st.profile.secretaryName}'s Advice**\n"
+                    _uiState.update { it.copy(streamingReply = verifiedHeader) }
 
-                val dossier = ExecutiveAnalyticsEngine.buildGemmaDossier(
-                    snapshot = st.snapshot,
-                    profile = st.profile,
-                    recentTransactions = st.transactions,
-                    userQuery = trimmed
-                )
-                val recentTurns = updatedHistory.dropLast(1).takeLast(3).joinToString("\n") { m ->
-                    "${if (m.role == ChatRole.USER) "Client" else st.profile.secretaryName}: ${m.content.take(180)}"
-                }
-                val referenceCorpus = "$verifiedFacts\n$dossier"
-                val groundedPrompt = buildString {
-                    appendLine("Client question: $trimmed")
-                    appendLine()
-                    appendLine("IMPORTANT: The exact VERIFIED FIGURES block below is ALREADY shown to the client right above your reply. Do NOT write Rs. amounts, percentages, or ISO dates in your reply — refer to them naturally and provide ONLY 2–4 crisp qualitative executive insights and concrete next actions:")
-                    appendLine(verifiedFacts.take(900))
-                }
-                val result = gemmaEngine.generateConsultation(
-                    profile = st.profile,
-                    dossierContext = dossier,
-                    recentHistorySummary = recentTurns,
-                    userPrompt = groundedPrompt,
-                    onTokenChunk = { partial ->
-                        val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(partial, referenceCorpus)
-                        _uiState.update {
-                            it.copy(
-                                isThinkingChat = cleaned.isBlank(),
-                                streamingReply = verifiedHeader + cleaned
+                    val dossier = ExecutiveAnalyticsEngine.buildGemmaDossier(
+                        snapshot = st.snapshot,
+                        profile = st.profile,
+                        recentTransactions = st.transactions,
+                        userQuery = trimmed,
+                        recentContextHint = recentContextHint
+                    )
+                    val recentTurns = updatedHistory.dropLast(1).takeLast(3).joinToString("\n") { m ->
+                        "${if (m.role == ChatRole.USER) "Client" else st.profile.secretaryName}: ${m.content.take(180)}"
+                    }
+                    val referenceCorpus = "$verifiedFacts\n$dossier"
+                    val isCustomSsfPlan = ExecutiveAnalyticsEngine.isSsfLoanQuery(trimmed, recentContextHint, st.snapshot) &&
+                        SsfLoanPayoffPlanner.parseCustomQuery(trimmed) != null
+                    val groundedPrompt = buildString {
+                        appendLine("Client question: $trimmed")
+                        appendLine()
+                        if (isCustomSsfPlan) {
+                            appendLine("IMPORTANT: The client's EXACT custom SSF payoff plan (monthly payment, payoff date, interest, and Ashad-end check) is ALREADY calculated and displayed at the top of VERIFIED FIGURES below. NEVER say the plan is missing or ask to confirm before calculating. Do NOT write Rs. amounts, percentages, ISO dates, or numeric month/year counts in your reply — give 2–3 crisp qualitative executive takeaways on cash-flow ease vs. extra cumulative interest and concrete next actions:")
+                        } else {
+                            appendLine("IMPORTANT: The exact VERIFIED FIGURES block below is ALREADY shown to the client right above your reply. Do NOT write Rs. amounts, percentages, ISO dates, or numeric month/year counts in your reply — refer to them naturally and provide ONLY 2–4 crisp qualitative executive insights and concrete next actions:")
+                        }
+                        appendLine(verifiedFacts.take(1250))
+                    }
+                    val result = gemmaEngine.generateConsultation(
+                        profile = st.profile,
+                        dossierContext = dossier,
+                        recentHistorySummary = recentTurns,
+                        userPrompt = groundedPrompt,
+                        onTokenChunk = { partial ->
+                            val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(partial, referenceCorpus)
+                            _uiState.update {
+                                it.copy(
+                                    isThinkingChat = cleaned.isBlank(),
+                                    streamingReply = verifiedHeader + cleaned
+                                )
+                            }
+                        }
+                    )
+
+                    val assistantMsg = result.fold(
+                        onSuccess = { out ->
+                            val cleanedAdvice = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(out.text, referenceCorpus).trim()
+                            ChatMessage(
+                                id = "a_${UUID.randomUUID().toString().take(8)}",
+                                role = ChatRole.ASSISTANT,
+                                content = "$verifiedHeader$cleanedAdvice",
+                                engineTag = "${out.engineTag} · Verified",
+                                tokensPerSec = out.tokensPerSec
+                            )
+                        },
+                        onFailure = { err ->
+                            ChatMessage(
+                                id = "a_${UUID.randomUUID().toString().take(8)}",
+                                role = ChatRole.ASSISTANT,
+                                content = "$verifiedFacts\n\n(Gemma runtime note: ${err.localizedMessage})",
+                                engineTag = "Verified Deterministic"
                             )
                         }
-                    }
-                )
-
-                val assistantMsg = result.fold(
-                    onSuccess = { out ->
-                        val cleanedAdvice = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(out.text, referenceCorpus).trim()
-                        ChatMessage(
-                            id = "a_${UUID.randomUUID().toString().take(8)}",
-                            role = ChatRole.ASSISTANT,
-                            content = "$verifiedHeader$cleanedAdvice",
-                            engineTag = "${out.engineTag} · Verified",
-                            tokensPerSec = out.tokensPerSec
-                        )
-                    },
-                    onFailure = { err ->
-                        ChatMessage(
-                            id = "a_${UUID.randomUUID().toString().take(8)}",
-                            role = ChatRole.ASSISTANT,
-                            content = "$verifiedFacts\n\n(Gemma runtime note: ${err.localizedMessage})",
-                            engineTag = "Verified Deterministic"
-                        )
-                    }
-                )
-
-                database.saveChatMessage(assistantMsg)
-                _uiState.update {
-                    it.copy(
-                        chatMessages = it.chatMessages + assistantMsg,
-                        isGeneratingChat = false,
-                        isThinkingChat = false,
-                        streamingReply = ""
                     )
+
+                    database.saveChatMessage(assistantMsg)
+                    _uiState.update {
+                        it.copy(
+                            chatMessages = it.chatMessages + assistantMsg,
+                            isGeneratingChat = false,
+                            isThinkingChat = false,
+                            streamingReply = ""
+                        )
+                    }
+                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(assistantMsg.content)
+                } else {
+                    val replyText = ExecutiveAnalyticsEngine.buildDeterministicReply(
+                        userQuery = trimmed,
+                        snapshot = st.snapshot,
+                        profile = st.profile,
+                        transactions = st.transactions,
+                        recentContextHint = recentContextHint
+                    )
+                    val assistantMsg = ChatMessage(
+                        id = "a_${UUID.randomUUID().toString().take(8)}",
+                        role = ChatRole.ASSISTANT,
+                        content = replyText,
+                        engineTag = "Deterministic Consultant"
+                    )
+                    database.saveChatMessage(assistantMsg)
+                    _uiState.update {
+                        it.copy(
+                            chatMessages = it.chatMessages + assistantMsg,
+                            isGeneratingChat = false,
+                            isThinkingChat = false,
+                            streamingReply = ""
+                        )
+                    }
+                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(replyText)
                 }
-                if (_uiState.value.profile.voiceBriefingEnabled) speakText(assistantMsg.content)
-            } else {
-                val replyText = ExecutiveAnalyticsEngine.buildDeterministicReply(trimmed, st.snapshot, st.profile, st.transactions)
-                val assistantMsg = ChatMessage(
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val fallbackMsg = ChatMessage(
                     id = "a_${UUID.randomUUID().toString().take(8)}",
                     role = ChatRole.ASSISTANT,
-                    content = replyText,
-                    engineTag = "Deterministic Consultant"
+                    content = "$verifiedFacts\n\n(Recovered via Verified Deterministic Engine: ${t.localizedMessage ?: "temporary runtime error"})",
+                    engineTag = "Verified Deterministic"
                 )
-                database.saveChatMessage(assistantMsg)
+                runCatching { database.saveChatMessage(fallbackMsg) }
                 _uiState.update {
                     it.copy(
-                        chatMessages = it.chatMessages + assistantMsg,
+                        chatMessages = it.chatMessages + fallbackMsg,
                         isGeneratingChat = false,
                         isThinkingChat = false,
                         streamingReply = ""
                     )
                 }
-                if (_uiState.value.profile.voiceBriefingEnabled) speakText(replyText)
+            } finally {
+                _uiState.update {
+                    if (it.isGeneratingChat || it.isThinkingChat || it.streamingReply.isNotEmpty()) {
+                        it.copy(isGeneratingChat = false, isThinkingChat = false, streamingReply = "")
+                    } else {
+                        it
+                    }
+                }
             }
         }
     }

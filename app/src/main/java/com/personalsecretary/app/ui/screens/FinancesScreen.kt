@@ -646,6 +646,7 @@ private fun SsfDetailsCard(
     onAskClaraAboutSsfLoan: () -> Unit
 ) {
     var showRateEditor by remember { mutableStateOf(false) }
+    var showCustomMonthsDialog by remember { mutableStateOf(false) }
 
     ExecutiveCard(borderColor = AccentGold.copy(alpha = 0.45f)) {
         val loanSubtitle = if (ssf.loanAppliedPeriod > 0) {
@@ -899,6 +900,18 @@ private fun SsfDetailsCard(
                         label = { Text(sc.label, maxLines = 1, softWrap = false) }
                     )
                 }
+                val isCustomHorizon = plan.scenarios.none { it.months == plan.selectedTargetMonths }
+                FilterChip(
+                    selected = isCustomHorizon,
+                    onClick = { showCustomMonthsDialog = true },
+                    label = {
+                        Text(
+                            text = if (isCustomHorizon) "${plan.selectedTargetMonths}m Custom" else "Custom...",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                )
             }
 
             Spacer(Modifier.height(8.dp))
@@ -1068,6 +1081,73 @@ private fun SsfDetailsCard(
             }
         )
     }
+
+    if (showCustomMonthsDialog && plan != null) {
+        CustomSsfMonthsDialog(
+            currentMonths = plan.selectedTargetMonths,
+            onDismiss = { showCustomMonthsDialog = false },
+            onSave = { customMonths ->
+                showCustomMonthsDialog = false
+                onUpdateSsfPlan(
+                    customMonths,
+                    plan.appliedLumpSum,
+                    plan.annualLoanRatePct,
+                    plan.annualSavingsReturnPct
+                )
+            }
+        )
+    }
+}
+
+@Composable
+private fun CustomSsfMonthsDialog(
+    currentMonths: Int,
+    onDismiss: () -> Unit,
+    onSave: (months: Int) -> Unit
+) {
+    var monthsText by remember(currentMonths) { mutableStateOf(currentMonths.toString()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurfaceElevated,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("Custom Payoff Horizon", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter any payoff duration between 1 and ${SsfLoanPayoffPlanner.MAX_TARGET_MONTHS} months (e.g. 48, 60, or 65 months).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                OutlinedTextField(
+                    value = monthsText,
+                    onValueChange = { txt -> monthsText = txt.filter { it.isDigit() }.take(3) },
+                    label = { Text("Target Months (1–${SsfLoanPayoffPlanner.MAX_TARGET_MONTHS})") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val m = monthsText.trim().toIntOrNull()?.coerceIn(1, SsfLoanPayoffPlanner.MAX_TARGET_MONTHS)
+                        ?: currentMonths
+                    onSave(m)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg)
+            ) {
+                Text("Apply", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        }
+    )
 }
 
 @Composable

@@ -107,10 +107,19 @@ fun AdvisorScreen(
 
     val isKeyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-    LaunchedEffect(messages.size, streamingReply.length, isKeyboardOpen) {
-        val total = messages.size + if (streamingReply.isNotEmpty()) 1 else 0
-        if (total > 0) {
-            listState.animateScrollToItem(total - 1)
+    LaunchedEffect(messages.size, isGenerating, isKeyboardOpen) {
+        val lastIdx = listState.layoutInfo.totalItemsCount - 1
+        if (lastIdx >= 0) {
+            listState.animateScrollToItem(lastIdx)
+        }
+    }
+
+    LaunchedEffect(streamingReply.length) {
+        if (streamingReply.isNotEmpty()) {
+            val lastIdx = listState.layoutInfo.totalItemsCount - 1
+            if (lastIdx >= 0) {
+                listState.scrollToItem(lastIdx)
+            }
         }
     }
 
@@ -292,6 +301,10 @@ fun AdvisorScreen(
                         }
                     }
                 }
+            }
+
+            item(key = "bottom_anchor") {
+                Spacer(Modifier.height(2.dp))
             }
         }
 

@@ -758,6 +758,7 @@ object ExecutiveAnalyticsEngine {
         profile: SecretaryProfile,
         recentTransactions: List<TransactionRecord>,
         userQuery: String = "",
+        recentContextHint: String = "",
         today: LocalDate = LocalDate.now()
     ): String {
         val c = profile.currencySymbol
@@ -797,6 +798,21 @@ object ExecutiveAnalyticsEngine {
                     "- SSF Loan Payoff Plan (${String.format(Locale.US, "%.2f", plan.annualLoanRatePct)}% loan vs ${String.format(Locale.US, "%.2f", plan.annualSavingsReturnPct)}% savings · Daily interest ${formatMoney(c, plan.dailyInterestNow)}/d · Ashad End ${plan.nextAshadEndIso} [${plan.daysToAshadEnd}d], FY interest due ${formatMoney(c, plan.projectedInterestByAshadEnd)}): " +
                         "Target ${plan.selectedScenario.months}m = ${formatMoney(c, plan.selectedScenario.monthlyPayment)}/mo (clears ${plan.selectedScenario.payoffDateLabel}) | Options: $scSummary"
                 )
+                if (isSsfLoanQuery(userQuery, recentContextHint, snapshot)) {
+                    SsfLoanPayoffPlanner.parseCustomQuery(userQuery)?.let { req ->
+                        val capacity = (snapshot.last30DaysIncome - snapshot.last30DaysExpense).coerceAtLeast(0.0)
+                        val custom = SsfLoanPayoffPlanner.evaluateCustomRequest(
+                            plan = plan,
+                            request = req,
+                            currency = c,
+                            monthlyCapacity = capacity,
+                            today = today
+                        )
+                        sb.appendLine(
+                            "- CLIENT REQUESTED CUSTOM SSF PLAN (${custom.durationLabel}): Monthly ${formatMoney(c, custom.monthlyPayment)}/mo | Clears ${custom.payoffDateLabel} | Future Interest ${formatMoney(c, custom.totalFutureInterest)} | Total Outlay ${formatMoney(c, custom.totalCashOutlay)} | Affordability: ${custom.affordabilityLabel} | ${custom.note}"
+                        )
+                    }
+                }
             }
         }
         if (snapshot.earningsTotal > 0) {
@@ -1038,6 +1054,31 @@ object ExecutiveAnalyticsEngine {
         return sb.toString().trim()
     }
 
+    fun isSsfLoanQuery(
+        userQuery: String,
+        recentContextHint: String = "",
+        snapshot: ExecutiveSnapshot = ExecutiveSnapshot()
+    ): Boolean {
+        val q = userQuery.lowercase(Locale.US)
+        val directKeywords = listOf(
+            "ssf", "loan", "payoff", "pay off", "ashad", "sapati",
+            "emi", "installment", "repay", "repayment", "amortiz", "lump sum", "lump-sum"
+        )
+        if (directKeywords.any { q.contains(it) }) return true
+
+        val hasCustomHorizon = SsfLoanPayoffPlanner.parseCustomQuery(userQuery) != null
+        if (hasCustomHorizon && snapshot.ssfPayoffPlan != null) {
+            val nonSsfOverride = listOf("spend", "spent", "expense", "step", "walk", "ipo", "nepse", "email", "inbox", "calendar", "meeting").any { q.contains(it) }
+            if (!nonSsfOverride) {
+                val ctx = recentContextHint.lowercase(Locale.US)
+                val contextIsSsf = listOf("ssf", "loan", "payoff", "ashad", "sapati").any { ctx.contains(it) }
+                val querySoundsLikePayoff = listOf("plan", "clear", "monthly", "per month", "/mo").any { q.contains(it) }
+                if (contextIsSsf || querySoundsLikePayoff) return true
+            }
+        }
+        return false
+    }
+
     /**
      * Produces a 100% deterministic, exact-figures summary directly from SQLite/live data
      * to display above Gemma 4's qualitative advice so financial amounts & dates are never garbled.
@@ -1047,11 +1088,12 @@ object ExecutiveAnalyticsEngine {
         snapshot: ExecutiveSnapshot,
         profile: SecretaryProfile,
         transactions: List<TransactionRecord>,
+        recentContextHint: String = "",
         today: LocalDate = LocalDate.now()
     ): String {
         val q = userQuery.lowercase(Locale.US)
         val c = profile.currencySymbol
-        val matchesSpecificDomain = listOf(
+        val matchesSpecificDomain = isSsfLoanQuery(userQuery, recentContextHint, snapshot) || listOf(
             "daily expense", "daily spend", "day by day", "daily plan",
             "yesterday", "today's spend", "spent today", "spend today",
             "ipo", "nepse", "invest", "share", "stock",
@@ -1068,6 +1110,7 @@ object ExecutiveAnalyticsEngine {
                 snapshot = snapshot,
                 profile = profile,
                 transactions = transactions,
+                recentContextHint = recentContextHint,
                 today = today
             )
         }
@@ -1159,6 +1202,61 @@ object ExecutiveAnalyticsEngine {
         out = out.replace(Regex("(\\d[\\d,]*)\\.000+\\b"), "$1.00")
         // Fix stuttered 4+ repeated leading digits before % (e.g. 44445.2% -> 445.2%)
         out = out.replace(Regex("\\b(\\d)\\1{3,}(\\d(?:\\.\\d+)?%)"), "$1$1$2")
+
+        // 4. Fix GPU FP16 duration/horizon token glitches (e.g. "6month" -> "6-month",
+        //    "605-month" -> "65-month", "124-year" -> "24-month", "24-year" -> "24-month")
+        out = out.replace(Regex("\\b(\\d{1,3})(month|months|year|years)\\b", RegexOption.IGNORE_CASE), "$1-$2")
+        if (referenceText.isNotBlank()) {
+            val knownMonthCounts = Regex("\\b(\\d{1,3})(?:\\s*-?\\s*months?|m\\b)", RegexOption.IGNORE_CASE)
+                .findAll(referenceText)
+                .mapNotNull { it.groupValues[1].toIntOrNull() }
+                .filter { it in 1..180 }
+                .distinct()
+                .toList()
+            val knownYearCounts = Regex("\\b(\\d{1,2})\\s*(?:years?|yrs?\\b)", RegexOption.IGNORE_CASE)
+                .findAll(referenceText)
+                .mapNotNull { it.groupValues[1].toIntOrNull() }
+                .distinct()
+                .toSet()
+
+            if (knownMonthCounts.isNotEmpty()) {
+                // Repair absurd stuttered month counts like "605-month" -> "65-month"
+                out = Regex("\\b(\\d{3,4})(\\s*-?\\s*months?\\b)", RegexOption.IGNORE_CASE).replace(out) { m ->
+                    val rawDigits = m.groupValues[1]
+                    val suffix = m.groupValues[2]
+                    val rawInt = rawDigits.toIntOrNull() ?: return@replace m.value
+                    if (rawInt in knownMonthCounts) return@replace m.value
+                    val matched = knownMonthCounts.firstOrNull { known ->
+                        val ks = known.toString()
+                        ks.length >= 2 && isSubsequence(ks, rawDigits) && rawDigits.first() == ks.first() && rawDigits.last() == ks.last()
+                    }
+                    if (matched != null) "$matched$suffix" else m.value
+                }
+
+                // Repair absurd stuttered year counts like "124-year" or "24-year" when 24 Months is in referenceText
+                out = Regex("\\b(\\d{2,4})(\\s*-?\\s*)(years?\\b)", RegexOption.IGNORE_CASE).replace(out) { m ->
+                    val rawDigits = m.groupValues[1]
+                    val sep = m.groupValues[2]
+                    val rawInt = rawDigits.toIntOrNull() ?: return@replace m.value
+                    if (rawInt in knownYearCounts) return@replace m.value
+                    val directMonth = knownMonthCounts.firstOrNull { it == rawInt && rawInt >= 12 }
+                    if (directMonth != null) {
+                        val unit = if (m.groupValues[3].endsWith("s", ignoreCase = true)) "months" else "month"
+                        return@replace "$directMonth$sep$unit"
+                    }
+                    val suffixMonth = knownMonthCounts.firstOrNull { known ->
+                        val ks = known.toString()
+                        known >= 12 && rawDigits.endsWith(ks) && rawDigits.length == ks.length + 1
+                    }
+                    if (suffixMonth != null) {
+                        val unit = if (m.groupValues[3].endsWith("s", ignoreCase = true)) "months" else "month"
+                        "$suffixMonth$sep$unit"
+                    } else {
+                        m.value
+                    }
+                }
+            }
+        }
         return out
     }
 
@@ -1265,11 +1363,77 @@ object ExecutiveAnalyticsEngine {
         snapshot: ExecutiveSnapshot,
         profile: SecretaryProfile,
         transactions: List<TransactionRecord> = emptyList(),
+        recentContextHint: String = "",
         today: LocalDate = LocalDate.now()
     ): String {
         val q = userQuery.lowercase(Locale.US)
         val c = profile.currencySymbol
+        val ssfMatch = isSsfLoanQuery(userQuery, recentContextHint, snapshot)
         return when {
+            ssfMatch -> {
+                val ssf = snapshot.ssfSummary
+                val plan = snapshot.ssfPayoffPlan
+                val customReq = SsfLoanPayoffPlanner.parseCustomQuery(userQuery)
+                val monthlyCapacity = (snapshot.last30DaysIncome - snapshot.last30DaysExpense).coerceAtLeast(0.0)
+                val customResult = if (plan != null && customReq != null) {
+                    SsfLoanPayoffPlanner.evaluateCustomRequest(
+                        plan = plan,
+                        request = customReq,
+                        currency = c,
+                        monthlyCapacity = monthlyCapacity,
+                        today = today
+                    )
+                } else null
+
+                buildString {
+                    if (customResult != null) {
+                        appendLine("${customResult.title}:")
+                        if (!customResult.coversMonthlyInterest) {
+                            appendLine("• Monthly Payment: ${formatMoney(c, customResult.monthlyPayment)}/mo [Below Monthly Interest]")
+                            appendLine("• Guidance: ${customResult.note}")
+                        } else {
+                            appendLine("• Required Monthly Payment: ${formatMoney(c, customResult.monthlyPayment)}/mo [${customResult.affordabilityLabel}]")
+                            appendLine("• Payoff Target: ${customResult.durationLabel} · Clears by ${customResult.payoffDateLabel}")
+                            appendLine("• Est. Future Interest: ${formatMoney(c, customResult.totalFutureInterest)} · Total Outlay: ${formatMoney(c, customResult.totalCashOutlay)}")
+                            if (customResult.appliedLumpSum > 0.0) {
+                                appendLine("• Lump Sum Applied: ${formatMoney(c, customResult.appliedLumpSum)} -> Remaining Principal ${formatMoney(c, customResult.remainingPrincipal)} (${formatMoney(c, customResult.dailyInterestAfter)}/day)")
+                            }
+                            appendLine("• Comparison: ${customResult.note}")
+                            val ashadNote = if (customResult.annualPaymentCoversAshadInterest) {
+                                "Your annual payments (${formatMoney(c, customResult.monthlyPayment * 12.0)}/yr) easily cover SSF's mandatory Ashad-end FY interest clearance."
+                            } else {
+                                "Ensure at least ${formatMoney(c, plan?.projectedInterestByAshadEnd ?: 0.0)} FY interest is cleared before Ashad end (${plan?.nextAshadEndIso ?: "July 15"}) to avoid +1% penal interest."
+                            }
+                            appendLine("• Ashad-End Check: $ashadNote")
+                        }
+                        appendLine()
+                    }
+                    appendLine("Balance Sheet & SSF Special Loan Payoff Plan:")
+                    appendLine("• Debit Account: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Combined Net Estimate: ${formatMoney(c, snapshot.netWorthEstimate)}")
+                    appendLine("• SSF Refundable Savings: ${formatMoney(c, ssf.refundableAmount)} (${ssf.contributedMonths} months · Posted Return ${formatMoney(c, ssf.interestAmount)} · FY Accrued ${formatMoney(c, ssf.accruedInterest)})")
+                    appendLine("• SSF Special Loan (Applied ${ssf.loanAppliedPeriod}x): Total Due ${formatMoney(c, ssf.totalDueAmount)} (Principal ${formatMoney(c, ssf.duePrincipal)} + Accrued Interest ${formatMoney(c, ssf.accountInterest)}) | Net Equity: ${formatMoney(c, ssf.netEquity)}")
+                    if (plan != null) {
+                        appendLine()
+                        appendLine("Official SSF Nepal Rates & Deadline (FY 2083/84):")
+                        appendLine("• Special Loan Rate: ${String.format(Locale.US, "%.2f", plan.annualLoanRatePct)}% p.a. (${formatMoney(c, plan.dailyInterestNow)}/day · ${formatMoney(c, plan.monthlyInterestNow)}/mo) vs. Savings Return ${String.format(Locale.US, "%.2f", plan.annualSavingsReturnPct)}% p.a. (Net Spread ${String.format(Locale.US, "%.2f", plan.netBorrowingSpreadPct)}%)")
+                        appendLine("• Mandatory Ashad-End Interest Clearance (${plan.nextAshadEndIso} · ${plan.daysToAshadEnd} days left): Projected FY interest ${formatMoney(c, plan.projectedInterestByAshadEnd)} (~${formatMoney(c, plan.monthlyInterestOnlyForAshad)}/mo minimum to avoid +${String.format(Locale.US, "%.0f", plan.penalRatePct)}% penal interest)")
+                        if (plan.appliedLumpSum > 0.0 && customResult == null) {
+                            appendLine("• Planned Lump Sum: ${formatMoney(c, plan.appliedLumpSum)} -> Remaining Principal ${formatMoney(c, plan.remainingPrincipalAfterLumpSum)} (${formatMoney(c, plan.dailyInterestAfterLumpSum)}/day)")
+                        }
+                        appendLine()
+                        appendLine("Standard Payoff Benchmarks:")
+                        plan.scenarios.forEach { sc ->
+                            val savedNote = if (sc.interestSavedVs36m > 50.0) " · saves ${formatMoney(c, sc.interestSavedVs36m)} vs 36m" else ""
+                            appendLine("• ${sc.label} (by ${sc.payoffDateLabel}): ${formatMoney(c, sc.monthlyPayment)}/mo · Est. Interest ${formatMoney(c, sc.totalFutureInterest)} [${sc.affordabilityLabel}]$savedNote")
+                        }
+                        if (plan.claraTips.isNotEmpty() && customResult == null) {
+                            appendLine()
+                            appendLine("Clara's Payoff Recommendations:")
+                            plan.claraTips.take(3).forEach { tip -> appendLine("• $tip") }
+                        }
+                    }
+                }.trim()
+            }
             q.contains("daily expense") || q.contains("daily spend") || q.contains("day by day") || q.contains("daily plan") -> {
                 val recent7 = snapshot.dailyExpenses14d.takeLast(7).reversed()
                 val dayLines = recent7.joinToString("\n") { d ->
@@ -1357,33 +1521,13 @@ object ExecutiveAnalyticsEngine {
                 ${if (snapshot.tobaccoAlcohol30d > 0) "Notable discretionary lever: Tobacco & Alcohol is ${formatMoney(c, snapshot.tobaccoAlcohol30d)} over 30 days." else ""}
                 """.trimIndent()
             }
-            q.contains("ssf") || q.contains("credit") || q.contains("loan") || q.contains("payoff") || q.contains("ashad") || q.contains("sapati") || q.contains("net worth") -> {
+            q.contains("credit") || q.contains("net worth") -> {
                 val ssf = snapshot.ssfSummary
-                val plan = snapshot.ssfPayoffPlan
                 buildString {
-                    appendLine("Balance Sheet & SSF Special Loan Payoff Plan:")
+                    appendLine("Balance Sheet & Net Position:")
                     appendLine("• Debit Account: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Combined Net Estimate: ${formatMoney(c, snapshot.netWorthEstimate)}")
-                    appendLine("• SSF Refundable Savings: ${formatMoney(c, ssf.refundableAmount)} (${ssf.contributedMonths} months · Posted Return ${formatMoney(c, ssf.interestAmount)} · FY Accrued ${formatMoney(c, ssf.accruedInterest)})")
-                    appendLine("• SSF Special Loan (Applied ${ssf.loanAppliedPeriod}x): Total Due ${formatMoney(c, ssf.totalDueAmount)} (Principal ${formatMoney(c, ssf.duePrincipal)} + Accrued Interest ${formatMoney(c, ssf.accountInterest)}) | Net Equity: ${formatMoney(c, ssf.netEquity)}")
-                    if (plan != null) {
-                        appendLine()
-                        appendLine("Official SSF Nepal Rates & Deadline (FY 2083/84):")
-                        appendLine("• Special Loan Rate: ${String.format(Locale.US, "%.2f", plan.annualLoanRatePct)}% p.a. (${formatMoney(c, plan.dailyInterestNow)}/day · ${formatMoney(c, plan.monthlyInterestNow)}/mo) vs. Savings Return ${String.format(Locale.US, "%.2f", plan.annualSavingsReturnPct)}% p.a. (Net Spread ${String.format(Locale.US, "%.2f", plan.netBorrowingSpreadPct)}%)")
-                        appendLine("• Mandatory Ashad-End Interest Clearance (${plan.nextAshadEndIso} · ${plan.daysToAshadEnd} days left): Projected FY interest ${formatMoney(c, plan.projectedInterestByAshadEnd)} (~${formatMoney(c, plan.monthlyInterestOnlyForAshad)}/mo minimum to avoid +${String.format(Locale.US, "%.0f", plan.penalRatePct)}% penal interest)")
-                        if (plan.appliedLumpSum > 0.0) {
-                            appendLine("• Planned Lump Sum: ${formatMoney(c, plan.appliedLumpSum)} -> Remaining Principal ${formatMoney(c, plan.remainingPrincipalAfterLumpSum)} (${formatMoney(c, plan.dailyInterestAfterLumpSum)}/day)")
-                        }
-                        appendLine()
-                        appendLine("Monthly Payment Options to Clear Your SSF Loan:")
-                        plan.scenarios.forEach { sc ->
-                            val savedNote = if (sc.interestSavedVs36m > 50.0) " · saves ${formatMoney(c, sc.interestSavedVs36m)} vs 36m" else ""
-                            appendLine("• ${sc.label} (by ${sc.payoffDateLabel}): ${formatMoney(c, sc.monthlyPayment)}/mo · Est. Interest ${formatMoney(c, sc.totalFutureInterest)} [${sc.affordabilityLabel}]$savedNote")
-                        }
-                        if (plan.claraTips.isNotEmpty()) {
-                            appendLine()
-                            appendLine("Clara's Payoff Recommendations:")
-                            plan.claraTips.take(3).forEach { tip -> appendLine("• $tip") }
-                        }
+                    if (ssf.refundableAmount > 0.0) {
+                        appendLine("• SSF Net Equity: ${formatMoney(c, ssf.netEquity)} (Saved ${formatMoney(c, ssf.refundableAmount)} − Loan ${formatMoney(c, ssf.totalDueAmount)})")
                     }
                 }.trim()
             }
