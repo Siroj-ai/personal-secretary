@@ -279,6 +279,7 @@ private fun GoogleFlowVideoSurface(
         factory = { ctx ->
             PlayerView(ctx).apply {
                 useController = false
+                setKeepContentOnPlayerReset(true)
                 resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,

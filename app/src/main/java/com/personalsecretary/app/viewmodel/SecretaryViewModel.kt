@@ -77,6 +77,7 @@ data class SecretaryUiState(
     val chatMessages: List<ChatMessage> = emptyList(),
     val streamingReply: String = "",
     val isGeneratingChat: Boolean = false,
+    val isThinkingChat: Boolean = false,
     val briefingText: String = "",
     val isGeneratingBriefing: Boolean = false,
     val isSyncingFinances: Boolean = false,
@@ -94,7 +95,7 @@ data class SecretaryUiState(
     val activeVideoSlot: SecretaryVideoSlot
         get() = when {
             voiceState.isSpeaking -> SecretaryVideoSlot.SPEAKING
-            (isGeneratingChat && streamingReply.isEmpty()) || isGeneratingBriefing -> SecretaryVideoSlot.THINKING
+            isThinkingChat || isGeneratingBriefing -> SecretaryVideoSlot.THINKING
             isGeneratingChat && streamingReply.isNotEmpty() -> SecretaryVideoSlot.SPEAKING
             (snapshot.overdueTasksCount > 0 || snapshot.urgentEmailsCount > 0) &&
                 videoSlots.containsKey(SecretaryVideoSlot.ALERT.slotKey) -> SecretaryVideoSlot.ALERT
@@ -979,6 +980,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     chatMessages = updatedHistory,
                     isGeneratingChat = true,
+                    isThinkingChat = true,
                     streamingReply = ""
                 )
             }
@@ -1017,7 +1019,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     userPrompt = groundedPrompt,
                     onTokenChunk = { partial ->
                         val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(partial, referenceCorpus)
-                        _uiState.update { it.copy(streamingReply = verifiedHeader + cleaned) }
+                        _uiState.update {
+                            it.copy(
+                                isThinkingChat = cleaned.isBlank(),
+                                streamingReply = verifiedHeader + cleaned
+                            )
+                        }
                     }
                 )
 
@@ -1047,6 +1054,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     it.copy(
                         chatMessages = it.chatMessages + assistantMsg,
                         isGeneratingChat = false,
+                        isThinkingChat = false,
                         streamingReply = ""
                     )
                 }
@@ -1064,6 +1072,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     it.copy(
                         chatMessages = it.chatMessages + assistantMsg,
                         isGeneratingChat = false,
+                        isThinkingChat = false,
                         streamingReply = ""
                     )
                 }
@@ -1090,12 +1099,13 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     it.copy(
                         chatMessages = it.chatMessages + partialMsg,
                         isGeneratingChat = false,
+                        isThinkingChat = false,
                         streamingReply = ""
                     )
                 }
             }
         } else {
-            _uiState.update { it.copy(isGeneratingChat = false, streamingReply = "") }
+            _uiState.update { it.copy(isGeneratingChat = false, isThinkingChat = false, streamingReply = "") }
         }
     }
 

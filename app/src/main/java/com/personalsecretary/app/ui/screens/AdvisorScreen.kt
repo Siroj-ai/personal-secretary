@@ -165,7 +165,7 @@ fun AdvisorScreen(
                 videoPath = resolvedVideoPath,
                 statusBadge = when {
                     isSpeakingVoice -> "Speaking Live"
-                    isGenerating && streamingReply.isEmpty() -> "Reviewing Dossier..."
+                    activeVideoSlot == SecretaryVideoSlot.THINKING -> "Reviewing Dossier..."
                     isGenerating -> "Briefing Live"
                     else -> engineStatusLabel
                 },
