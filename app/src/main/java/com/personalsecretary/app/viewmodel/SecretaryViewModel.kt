@@ -1123,7 +1123,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         recentHistorySummary = recentTurns,
                         userPrompt = groundedPrompt,
                         onTokenChunk = { partial ->
-                            val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(partial, referenceCorpus)
+                            val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                raw = partial,
+                                referenceText = referenceCorpus,
+                                strictReferenceGrounding = true,
+                                isStreamingPartial = true
+                            )
                             _uiState.update {
                                 it.copy(
                                     isThinkingChat = cleaned.isBlank(),
@@ -1135,7 +1140,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
 
                     val assistantMsg = result.fold(
                         onSuccess = { out ->
-                            val cleanedAdvice = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(out.text, referenceCorpus).trim()
+                            val cleanedAdvice = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                raw = out.text,
+                                referenceText = referenceCorpus,
+                                strictReferenceGrounding = true,
+                                isStreamingPartial = false
+                            ).trim()
                             ChatMessage(
                                 id = "a_${UUID.randomUUID().toString().take(8)}",
                                 role = ChatRole.ASSISTANT,

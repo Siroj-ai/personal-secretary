@@ -197,4 +197,22 @@ class LedgerQueryAndBulkSplitTest {
         assertFalse("Should fix 300-day: $cleaned", cleaned.contains("300-day"))
         assertTrue("Expected 30-day in: $cleaned", cleaned.contains("30-day"))
     }
+
+    @Test
+    fun strictReferenceGroundingBlocksHallucinatedOrMergedAmountsWhileKeepingVerifiedFigures() {
+        val reference = "Exact Total: Rs. 1,500.00 across 2 entries | 2026 YTD: Rs. 650.00 | Daily Cap: Rs. 1,166.67"
+        val hallucinated = "Your spending last year was Rs. 123,3900.00 across 111 entries, and your YTD is Rs. 650.00 (unverified Rs. 99,888.00) while daily cap is Rs. 1,1666.7."
+        val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+            raw = hallucinated,
+            referenceText = reference,
+            strictReferenceGrounding = true,
+            isStreamingPartial = false
+        )
+        assertFalse("Should block Rs. 123,3900.00: $cleaned", cleaned.contains("123,3900"))
+        assertFalse("Should block hallucinated 111 entries clause: $cleaned", cleaned.contains("111 entries"))
+        assertFalse("Should block fabricated Rs. 99,888.00: $cleaned", cleaned.contains("99,888"))
+        assertTrue("Should keep verified Rs. 650.00: $cleaned", cleaned.contains("Rs. 650.00"))
+        assertTrue("Should snap FP16 stutter 1,1666.7 -> Rs. 1,166.67: $cleaned", cleaned.contains("Rs. 1,166.67"))
+        assertTrue("Should phrase cleanly with verified figure reference: $cleaned", cleaned.contains("the verified figure above"))
+    }
 }

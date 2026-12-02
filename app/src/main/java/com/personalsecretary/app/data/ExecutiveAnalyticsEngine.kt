@@ -787,8 +787,7 @@ object ExecutiveAnalyticsEngine {
             LedgerQueryEngine.tryAnswerQuery(userQuery, recentTransactions, c, today)?.let { lq ->
                 sb.appendLine(
                     "- EXACT LEDGER QUERY MATCH (${lq.subjectLabel} · ${lq.periodLabel}): Total ${formatMoney(c, lq.totalAmount)} across ${lq.entryCount} entries" +
-                        (lq.coverageNote?.let { " | $it" }.orEmpty()) +
-                        (lq.comparisonNote?.let { " | $it" }.orEmpty())
+                        (lq.coverageNote?.let { " | $it" }.orEmpty())
                 )
             }
         }
@@ -1154,9 +1153,15 @@ object ExecutiveAnalyticsEngine {
     /**
      * Repairs quantized GPU FP16 digit-token stutters (e.g. "Rs. 1,7300.00" -> "Rs. 1,730.00",
      * "Rs.1,1666.7" -> "Rs. 1,166.67", "2026-1111-25" -> "2026-11-25", "Rs. 0.000.00" -> "Rs. 0.00")
-     * using both reference-grounded amount snapping and structural grammar fixes.
+     * using reference-grounded amount snapping, structural grammar fixes, and optional strict
+     * grounding that blocks any fabricated/merged Rs. figure not present in Verified Figures/dossier.
      */
-    fun sanitizeGemmaNumericGlitches(raw: String, referenceText: String = ""): String {
+    fun sanitizeGemmaNumericGlitches(
+        raw: String,
+        referenceText: String = "",
+        strictReferenceGrounding: Boolean = false,
+        isStreamingPartial: Boolean = false
+    ): String {
         if (raw.isBlank()) return raw
         var out = raw
 
@@ -1167,25 +1172,40 @@ object ExecutiveAnalyticsEngine {
         out = out.replace(Regex("\\b(20\\d{2})-122+-(0?\\d|[12]\\d|3[01])\\b"), "$1-12-$2")
         out = out.replace(Regex("\\b(20\\d{2})-00+(\\d)-(0?\\d|[12]\\d|3[01])\\b"), "$1-0$2-$3")
 
-        // 2. Context-aware & structural fix for Rs. currency tokens
+        // 2. Context-aware, strict reference-grounded & structural fix for Rs. currency tokens
         val amountRegex = Regex("Rs\\.\\s*([\\d,]+(?:\\.\\d+)*)")
         val knownAmounts = if (referenceText.isNotBlank()) {
             amountRegex.findAll(referenceText).map { it.groupValues[1] }.distinct().toList()
         } else {
             emptyList()
         }
+        val knownNumericValues = knownAmounts.mapNotNull { amtStr ->
+            amtStr.replace(",", "").toDoubleOrNull()?.let { DayBookParserAndHygiene.round2(it) to amtStr }
+        }.toMap()
         val knownBySig = knownAmounts.groupBy { digitSignature(it) }
         val knownByIntSig = knownAmounts.groupBy { digitSignature(it.substringBefore(".")) }
+        val unverifiedPlaceholder = "__UNVERIFIED_RS__"
 
         out = amountRegex.replace(out) { m ->
             val rawNum = m.groupValues[1]
-            // Already an exact verified amount from reference text
+            // Avoid touching an incomplete trailing Rs. token mid-stream
+            if (isStreamingPartial && m.range.last >= out.length - 1) {
+                return@replace m.value
+            }
+
+            // (a) Already an exact verified amount from reference text (string or exact numeric value)
             if (rawNum in knownAmounts) {
                 return@replace "Rs. $rawNum"
             }
+            val parsedVal = if (rawNum.count { it == '.' } <= 1) {
+                rawNum.replace(",", "").toDoubleOrNull()?.let { DayBookParserAndHygiene.round2(it) }
+            } else null
+            if (parsedVal != null && knownNumericValues.containsKey(parsedVal)) {
+                return@replace "Rs. ${knownNumericValues.getValue(parsedVal)}"
+            }
 
             // Detect malformed FP16 GPU digit stutters:
-            // - 4+ digits after any comma (e.g. 1,7300.00 or 1,1666.7 or 1,0000.00)
+            // - 4+ digits after any comma (e.g. 1,7300.00 or 1,1666.7 or 555,4400.00)
             // - 4+ digits before a comma (e.g. 1000,1839.898)
             // - double decimal point (e.g. 930.0.000 or 0.000.00 or 145,108.4.47)
             // - 1 or 3+ digits after decimal point (e.g. 1,166.7 or 930.000)
@@ -1196,7 +1216,7 @@ object ExecutiveAnalyticsEngine {
                 rawNum.contains(Regex("\\.\\d$"))
 
             if (isMalformed) {
-                // (a) Try exact collapsed-digit signature match against verified reference amounts
+                // Try unambiguous collapsed-digit signature match against verified reference amounts
                 val sig = digitSignature(rawNum)
                 val sigMatches = knownBySig[sig].orEmpty()
                 if (sigMatches.size == 1) {
@@ -1207,15 +1227,33 @@ object ExecutiveAnalyticsEngine {
                 if (intMatches.size == 1) {
                     return@replace "Rs. ${intMatches.first()}"
                 }
-                // Try best close match in knownAmounts when comma-group is malformed
                 val bestKnown = findClosestReferenceAmount(rawNum, knownAmounts)
                 if (bestKnown != null) {
                     return@replace "Rs. $bestKnown"
                 }
-                // (b) Structural fallback when reference doesn't contain this exact figure
+                if (strictReferenceGrounding && knownAmounts.isNotEmpty()) {
+                    return@replace unverifiedPlaceholder
+                }
                 return@replace "Rs. ${repairMalformedAmountStructurally(rawNum)}"
             }
+
+            // (b) Well-formatted but fabricated/merged Rs. figure not present in Verified Figures/dossier
+            if (strictReferenceGrounding && knownAmounts.isNotEmpty()) {
+                return@replace unverifiedPlaceholder
+            }
             m.value
+        }
+
+        // Cleanly phrase any blocked unverified Rs. figures so prose reads naturally without contradicting Verified Figures
+        if (out.contains(unverifiedPlaceholder)) {
+            // Strip parenthetical unverified amounts like "(Rs. 99,888.00)"
+            out = out.replace(Regex("\\s*\\(\\s*$unverifiedPlaceholder\\s*\\)"), "")
+            // Collapse "of __UNVERIFIED_RS__" or "was __UNVERIFIED_RS__ across 111 entries" cleanly
+            out = out.replace(Regex("$unverifiedPlaceholder\\s+across\\s+\\d+\\s+entries", RegexOption.IGNORE_CASE), "the verified figure above")
+            out = out.replace(Regex("\\bof\\s+$unverifiedPlaceholder\\b", RegexOption.IGNORE_CASE), "shown in the verified figures above")
+            out = out.replace(unverifiedPlaceholder, "the verified figure above")
+            // Prevent doubled phrasing like "was the verified figure above" followed by extra spaces
+            out = out.replace(Regex(" {2,}"), " ")
         }
 
         // 3. Generic double-decimal & 3-zero decimal cleanup outside Rs. tokens
