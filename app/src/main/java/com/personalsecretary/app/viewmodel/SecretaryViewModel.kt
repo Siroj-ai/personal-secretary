@@ -1113,8 +1113,23 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         userQuery = trimmed,
                         recentContextHint = recentContextHint
                     )
+                    val adviceMarker = "**${st.profile.secretaryName}'s Advice**"
                     val recentTurns = updatedHistory.dropLast(1).takeLast(3).joinToString("\n") { m ->
-                        "${if (m.role == ChatRole.USER) "Client" else st.profile.secretaryName}: ${m.content.take(180)}"
+                        val speaker = if (m.role == ChatRole.USER) "Client" else st.profile.secretaryName
+                        val snippet = if (m.role == ChatRole.ASSISTANT) {
+                            val adviceOnly = if (m.content.contains(adviceMarker)) {
+                                m.content.substringAfter(adviceMarker).trim()
+                            } else {
+                                m.content.trim()
+                            }
+                            adviceOnly
+                                .replace(Regex("\\s+"), " ")
+                                .take(160)
+                                .let { s -> if (s.length == 160) s.substringBeforeLast(" ", s) else s }
+                        } else {
+                            m.content.trim().take(160)
+                        }
+                        "$speaker: $snippet"
                     }
                     val referenceCorpus = "$verifiedFacts\n$dossier"
                     val isCustomSsfPlan = ExecutiveAnalyticsEngine.isSsfLoanQuery(trimmed, recentContextHint, st.snapshot) &&

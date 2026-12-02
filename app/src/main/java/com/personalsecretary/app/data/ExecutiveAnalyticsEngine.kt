@@ -1165,12 +1165,76 @@ object ExecutiveAnalyticsEngine {
         if (raw.isBlank()) return raw
         var out = raw
 
-        // 1. Fix stuttered ISO dates & stuttered 5-digit years like 202026, 12026, 12025
+        // 0. Strip redundant echoed "Verified Figures" header/preamble if Gemma mimics prior turn format
+        if (strictReferenceGrounding) {
+            val echoedHeader = Regex(
+                "^\\s*(?:\\*\\*)?Verified\\s+Figures(?:\\*\\*)?\\s*\\n[\\s\\S]*?(?=\\n\\s*(?:\\*\\*)?(?:Executive\\s+Summary|Bottom\\s+Line|Clara's\\s+Advice|Key\\s+Takeaways|Next\\s+Actions|Summary|Takeaways)(?:\\*\\*)?\\b)",
+                RegexOption.IGNORE_CASE
+            )
+            out = out.replace(echoedHeader, "").trimStart()
+        }
+
+        // 1. Fix stuttered/dropped-digit ISO dates & years (e.g. "since203-7-18" -> "since 2023-07-18",
+        //    "2026-1111-25" -> "2026-11-25", "202026" -> "2026", "12026" -> "2026")
         out = out.replace(Regex("\\b202026\\b"), "2026")
         out = out.replace(Regex("\\b\\d(202[0-9])\\b"), "$1")
         out = out.replace(Regex("\\b(20\\d{2})-111+-(0?\\d|[12]\\d|3[01])\\b"), "$1-11-$2")
         out = out.replace(Regex("\\b(20\\d{2})-122+-(0?\\d|[12]\\d|3[01])\\b"), "$1-12-$2")
         out = out.replace(Regex("\\b(20\\d{2})-00+(\\d)-(0?\\d|[12]\\d|3[01])\\b"), "$1-0$2-$3")
+
+        val isoDateRegex = Regex("\\b(20\\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])\\b")
+        val knownIsoDates = if (referenceText.isNotBlank()) {
+            isoDateRegex.findAll(referenceText).map { it.value }.distinct().toList()
+        } else {
+            emptyList()
+        }
+        // Repair glued/dropped-digit/unpadded dates like "since203-7-18", "203-07-18", "2023-7-18"
+        val looseDateRegex = Regex("([A-Za-z]+)?(\\d{2,6})-(\\d{1,4})-(\\d{1,3})\\b")
+        out = looseDateRegex.replace(out) { m ->
+            val wordPrefix = m.groupValues[1]
+            val yRaw = m.groupValues[2]
+            val mRaw = m.groupValues[3]
+            val dRaw = m.groupValues[4]
+            val sepPrefix = if (wordPrefix.isNotEmpty()) "$wordPrefix " else ""
+
+            val exactCandidate = "$yRaw-$mRaw-$dRaw"
+            if (exactCandidate in knownIsoDates) {
+                return@replace "$sepPrefix$exactCandidate"
+            }
+
+            // Normalize month & day (collapse stuttered digits like 111 -> 11, 007 -> 07, pad 7 -> 07)
+            val mNormInt = collapseDatePartToInt(mRaw, 1, 12)
+            val dNormInt = collapseDatePartToInt(dRaw, 1, 31)
+            if (mNormInt != null && dNormInt != null) {
+                val mPad = String.format(Locale.US, "%02d", mNormInt)
+                val dPad = String.format(Locale.US, "%02d", dNormInt)
+                // First try exact (MM, dd) + year subsequence match against knownIsoDates in referenceText
+                val snapped = knownIsoDates.firstOrNull { known ->
+                    val ky = known.substring(0, 4)
+                    val km = known.substring(5, 7)
+                    val kd = known.substring(8, 10)
+                    km == mPad && kd == dPad && (
+                        ky == yRaw ||
+                            isSubsequence(yRaw, ky) ||
+                            isSubsequence(ky, yRaw) ||
+                            levenshteinSmall(yRaw, ky) <= 1
+                        )
+                }
+                if (snapped != null) {
+                    return@replace "$sepPrefix$snapped"
+                }
+                // Structural repair when year is already valid 20xx or unambiguous 3-digit "20X" (e.g. 203 -> 2023)
+                val fixedYear = when {
+                    yRaw.length == 4 && yRaw.startsWith("20") -> yRaw
+                    yRaw.length == 3 && yRaw.startsWith("20") -> "202${yRaw[2]}"
+                    else -> null
+                }
+                if (fixedYear != null) {
+                    return@replace "$sepPrefix$fixedYear-$mPad-$dPad"
+                }
+            }
+            m.value
+        }
 
         // 2. Context-aware, strict reference-grounded & structural fix for Rs. currency tokens
         val amountRegex = Regex("Rs\\.\\s*([\\d,]+(?:\\.\\d+)*)")
@@ -1328,6 +1392,16 @@ object ExecutiveAnalyticsEngine {
             }
         }
         return out
+    }
+
+    private fun collapseDatePartToInt(rawDigits: String, minVal: Int, maxVal: Int): Int? {
+        val direct = rawDigits.toIntOrNull()
+        if (direct != null && direct in minVal..maxVal) return direct
+        val collapsed = digitSignature(rawDigits).toIntOrNull()
+        if (collapsed != null && collapsed in minVal..maxVal) return collapsed
+        val tail2 = rawDigits.takeLast(2).toIntOrNull()
+        if (tail2 != null && tail2 in minVal..maxVal) return tail2
+        return null
     }
 
     private fun digitSignature(numStr: String): String {

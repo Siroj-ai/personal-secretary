@@ -215,4 +215,27 @@ class LedgerQueryAndBulkSplitTest {
         assertTrue("Should snap FP16 stutter 1,1666.7 -> Rs. 1,166.67: $cleaned", cleaned.contains("Rs. 1,166.67"))
         assertTrue("Should phrase cleanly with verified figure reference: $cleaned", cleaned.contains("the verified figure above"))
     }
+
+    @Test
+    fun repairsGluedAndDroppedDigitIsoDatesAndStripsEchoedVerifiedHeader() {
+        val reference = "Ledger Query — Salary & Income (All Time (since 2023-07-18)): Exact Total: Rs. 500,000.00"
+        val garbled = """
+            Verified Figures
+            • Ledger Query — Salary & Income (All Time (since203-7-18)):
+            • Data: Your synced Day Boo
+
+            Executive Summary
+            • Your income tracked since203-7-18 shows steady inflows.
+        """.trimIndent()
+        val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+            raw = garbled,
+            referenceText = reference,
+            strictReferenceGrounding = true,
+            isStreamingPartial = false
+        )
+        assertFalse("Should strip echoed Verified Figures block: $cleaned", cleaned.contains("Your synced Day Boo"))
+        assertFalse("Should fix since203-7-18: $cleaned", cleaned.contains("since203-7-18"))
+        assertTrue("Should snap to 'since 2023-07-18': $cleaned", cleaned.contains("since 2023-07-18"))
+        assertTrue("Should keep Executive Summary: $cleaned", cleaned.contains("Executive Summary"))
+    }
 }
