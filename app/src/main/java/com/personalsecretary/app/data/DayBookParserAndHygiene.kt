@@ -19,7 +19,8 @@ data class ParsedDayBookBundle(
     val ssfSummary: SsfSummary,
     val earnings: List<EarningEntry>,
     val abbreviations: List<AbbreviationRule>,
-    val hygieneReport: FinancialHygieneReport
+    val hygieneReport: FinancialHygieneReport,
+    val hasSplitItemsTab: Boolean = false
 )
 
 object DayBookParserAndHygiene {
@@ -103,6 +104,8 @@ object DayBookParserAndHygiene {
         val rawCredit = extractRows(dataObj["Credit Card"])
         val rawSsf = extractRows(dataObj["Social Security Fund"])
         val rawEarnings = extractRows(dataObj["Earnings vs Salary"])
+        val hasSplitItemsTab = dataObj.containsKey("Split Items")
+        val rawSplitItems = extractRows(dataObj["Split Items"])
 
         return buildBundle(
             rawDebitRows = rawDebit,
@@ -110,7 +113,9 @@ object DayBookParserAndHygiene {
             rawSsfRows = rawSsf,
             rawEarningsRows = rawEarnings,
             abbreviations = abbreviations,
-            syncedLabel = syncedLabel
+            syncedLabel = syncedLabel,
+            rawSplitItemRows = rawSplitItems,
+            hasSplitItemsTab = hasSplitItemsTab
         )
     }
 
@@ -136,12 +141,15 @@ object DayBookParserAndHygiene {
         rawSsfRows: List<List<String>>,
         rawEarningsRows: List<List<String>>,
         abbreviations: List<AbbreviationRule>,
-        syncedLabel: String
+        syncedLabel: String,
+        rawSplitItemRows: List<List<String>> = emptyList(),
+        hasSplitItemsTab: Boolean = false
     ): ParsedDayBookBundle {
         val activeAbbrev = abbreviations.ifEmpty { defaultAbbreviations() }
+        val splitsByUniqueId = parseSplitItemsSheet(rawSplitItemRows)
 
         val (debitTxns, rawDebitCount, duplicatesRemoved, autoCategorizedCount, anomalies) =
-            cleanAndDeduplicateRows(rawDebitRows, AccountType.DEBIT, activeAbbrev)
+            cleanAndDeduplicateRows(rawDebitRows, AccountType.DEBIT, activeAbbrev, splitsByUniqueId)
 
         val (creditTxns, _, _, _, _) =
             cleanAndDeduplicateRows(rawCreditRows, AccountType.CREDIT, activeAbbrev)
@@ -164,8 +172,39 @@ object DayBookParserAndHygiene {
             ssfSummary = ssf,
             earnings = earnings,
             abbreviations = activeAbbrev,
-            hygieneReport = hygiene
+            hygieneReport = hygiene,
+            hasSplitItemsTab = hasSplitItemsTab
         )
+    }
+
+    /**
+     * Parses rows from the Google Sheets 'Split Items' tab:
+     * [Unique ID, Transaction Date, Original Description, Original Debit, Item Description, Item Amount, Category, Split Total, Variance / Status]
+     */
+    fun parseSplitItemsSheet(rows: List<List<String>>): Map<String, List<TransactionSplitItem>> {
+        if (rows.isEmpty()) return emptyMap()
+        val grouped = LinkedHashMap<String, MutableList<TransactionSplitItem>>()
+        for (row in rows) {
+            if (row.size < 6) continue
+            val uid = row[0].trim()
+            if (uid.isEmpty() || uid.equals("Unique ID", ignoreCase = true)) continue
+            val itemAmount = parseMoney(row.getOrNull(5))
+            if (itemAmount <= 0.0) continue
+            val rawLabel = row.getOrNull(4)?.trim().orEmpty()
+                .replace("Cigarrette", "Cigarette", ignoreCase = true)
+            val rawCat = row.getOrNull(6)?.trim().orEmpty()
+                .replace("Cigarrette", "Cigarette", ignoreCase = true)
+                .ifBlank { "Other" }
+            val key = uid.uppercase(Locale.US)
+            grouped.getOrPut(key) { mutableListOf() }.add(
+                TransactionSplitItem(
+                    label = rawLabel.ifBlank { rawCat },
+                    category = rawCat,
+                    amount = round2(itemAmount)
+                )
+            )
+        }
+        return grouped
     }
 
     private data class CleanedAccountResult(
@@ -179,7 +218,8 @@ object DayBookParserAndHygiene {
     private fun cleanAndDeduplicateRows(
         rows: List<List<String>>,
         accountType: AccountType,
-        abbreviations: List<AbbreviationRule>
+        abbreviations: List<AbbreviationRule>,
+        splitsByUniqueId: Map<String, List<TransactionSplitItem>> = emptyMap()
     ): CleanedAccountResult {
         if (rows.isEmpty()) {
             return CleanedAccountResult(emptyList(), 0, 0, 0, emptyList())
@@ -203,6 +243,11 @@ object DayBookParserAndHygiene {
             val credit = parseMoney(row[3])
             val balance = parseMoney(row[4])
             val sheetCat = if (row.size >= 6) row[5].trim() else ""
+            val sheetUniqueId = if (accountType == AccountType.DEBIT && row.size >= 7) {
+                row[6].trim().uppercase(Locale.US)
+            } else {
+                ""
+            }
 
             val hasDateOrOpening = rawDate.isNotEmpty() || desc.contains("Opening Balance", ignoreCase = true)
             if (!hasDateOrOpening && debit == 0.0 && credit == 0.0) continue
@@ -219,7 +264,9 @@ object DayBookParserAndHygiene {
                 "${accountType.name}|$dateIso|${desc.lowercase(Locale.US)}|${toCents(debit)}|${toCents(credit)}|${toCents(balance)}"
             }
 
-            val (baseRawDesc, parsedSplits) = extractSplitsFromDescription(desc)
+            val (baseRawDesc, descSplits) = extractSplitsFromDescription(desc)
+            val sheetTabSplits = if (sheetUniqueId.isNotEmpty()) splitsByUniqueId[sheetUniqueId].orEmpty() else emptyList()
+            val parsedSplits = sheetTabSplits.ifEmpty { descSplits }
             val normalizedDesc = normalizeDescription(baseRawDesc, abbreviations)
             val inferred = inferCategory(normalizedDesc, debit, credit)
             val (resolvedCategory, wasAutoCat) = when {
@@ -339,8 +386,10 @@ object DayBookParserAndHygiene {
 
     val SHEET_CATEGORIES = listOf(
         "Food & Dining",
-        "Tobacco & Alcohol",
         "Groceries",
+        "Alcohol",
+        "Cigarette",
+        "Tobacco & Alcohol",
         "Personal & Lifestyle",
         "Healthcare",
         "Transportation",

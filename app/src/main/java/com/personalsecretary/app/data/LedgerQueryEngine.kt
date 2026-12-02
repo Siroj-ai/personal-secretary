@@ -95,14 +95,17 @@ object LedgerQueryEngine {
     )
 
     private val alcoholKeywords = listOf(
-        "alcohol", "beer", "wine", "rum", "khukuri", "whisky", "whiskey", "vodka",
-        "liquor", "raksi", "tuborg", "carlsberg", "gorkha", "barahsinghe", "gin",
-        "tequila", "brandy", "old durbar", "ruslan", "signature", "8848", "drinks", "pub", "bar"
+        "alcohol", "beer", "wine", "rum", "khukuri", "mustang", "soju", "blue diamond",
+        "whisky", "whiskey", "vodka", "liquor", "raksi", "tuborg", "carlsberg",
+        "gorkha", "barahsinghe", "gin", "tequila", "brandy", "old durbar", "ruslan",
+        "signature", "8848", "drinks", "pub", "bar"
     )
 
     private val categorySynonyms: Map<String, List<String>> = mapOf(
         "Food & Dining" to listOf("food & dining", "food and dining", "food", "dining", "restaurant", "restaurants", "meals"),
         "Groceries" to listOf("groceries", "grocery", "supermarket", "kirana", "vegetables"),
+        "Alcohol" to listOf("alcohol"),
+        "Cigarette" to listOf("cigarette", "cigarettes"),
         "Transportation" to listOf("transportation", "transport", "fuel", "petrol", "diesel", "taxi", "pathao", "indrive"),
         "Healthcare" to listOf("healthcare", "medical", "medicine", "pharmacy", "hospital", "doctor", "clinic"),
         "Utilities & Subscriptions" to listOf("utilities", "utility", "subscriptions", "subscription", "electricity", "internet", "wifi", "recharge"),
@@ -185,18 +188,18 @@ object LedgerQueryEngine {
         val targetMode: TargetFilter = when {
             mentionsCig && mentionsAlc -> TargetFilter.CategoryOrKeywords(
                 label = "Cigarettes & Alcohol (Tobacco & Alcohol)",
-                categoryName = "Tobacco & Alcohol",
+                categoryNames = listOf("Tobacco & Alcohol", "Alcohol", "Cigarette"),
                 keywords = cigaretteKeywords + alcoholKeywords
             )
             mentionsCig -> TargetFilter.KeywordSubfilter(
                 label = "Cigarettes / Tobacco",
                 keywords = cigaretteKeywords,
-                preferredCategory = "Tobacco & Alcohol"
+                exactCategories = listOf("Cigarette")
             )
             mentionsAlc -> TargetFilter.KeywordSubfilter(
                 label = "Alcohol",
                 keywords = alcoholKeywords,
-                preferredCategory = "Tobacco & Alcohol"
+                exactCategories = listOf("Alcohol")
             )
             else -> {
                 val matchedCat = matchExplicitCategory(q)
@@ -316,8 +319,8 @@ object LedgerQueryEngine {
     }
 
     private sealed class TargetFilter(val label: String) {
-        class CategoryOrKeywords(label: String, val categoryName: String, val keywords: List<String>) : TargetFilter(label)
-        class KeywordSubfilter(label: String, val keywords: List<String>, val preferredCategory: String) : TargetFilter(label)
+        class CategoryOrKeywords(label: String, val categoryNames: List<String>, val keywords: List<String>) : TargetFilter(label)
+        class KeywordSubfilter(label: String, val keywords: List<String>, val exactCategories: List<String>) : TargetFilter(label)
         class CategoryOnly(label: String, val categoryName: String) : TargetFilter(label)
         class ItemKeywords(label: String, val keywords: List<String>) : TargetFilter(label)
         class AllInPeriod(label: String) : TargetFilter(label)
@@ -350,16 +353,14 @@ object LedgerQueryEngine {
             } else {
                 if (tx.debit <= 0.0) continue
                 if (tx.hasSplits) {
-                    // Inspect each itemized split breakdown entry individually for exact bulk accuracy!
+                    // Inspect each itemized split entry on its OWN label & category so sibling items
+                    // inside the same bulk receipt (e.g. Rum + Cigarette) never bleed into each other.
                     for (part in tx.effectiveDebitParts()) {
-                        val combinedLabel = listOf(part.label, tx.normalizedDescription)
-                            .filter { it.isNotBlank() }
-                            .distinct()
-                            .joinToString(" · ")
-                        if (matchesFilter(part.label, combinedLabel, part.category, filter)) {
+                        val itemText = part.label.ifBlank { tx.normalizedDescription }
+                        if (matchesFilter(itemText, itemText, part.category, filter)) {
                             out += MatchedEntry(
                                 dateIso = tx.dateIso,
-                                label = part.label.ifBlank { tx.normalizedDescription },
+                                label = itemText,
                                 category = part.category,
                                 amount = part.amount,
                                 isCreditCard = isCc,
@@ -395,11 +396,12 @@ object LedgerQueryEngine {
             is TargetFilter.AllInPeriod -> true
             is TargetFilter.CategoryOnly -> category.equals(filter.categoryName, ignoreCase = true)
             is TargetFilter.CategoryOrKeywords -> {
-                category.equals(filter.categoryName, ignoreCase = true) ||
+                filter.categoryNames.any { category.equals(it, ignoreCase = true) } ||
                     filter.keywords.any { containsWordOrStem(text, it) }
             }
             is TargetFilter.KeywordSubfilter -> {
-                filter.keywords.any { containsWordOrStem(text, it) }
+                filter.exactCategories.any { category.equals(it, ignoreCase = true) } ||
+                    filter.keywords.any { containsWordOrStem(text, it) }
             }
             is TargetFilter.ItemKeywords -> {
                 // Match ALL extracted item keywords (or phrase) in description/split label

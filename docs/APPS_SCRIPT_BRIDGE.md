@@ -12,13 +12,18 @@ function doGet(e) {
     "Credit Card",
     "Social Security Fund",
     "Earnings vs Salary",
-    "Abbreviations"
+    "Abbreviations",
+    "Split Items"
   ];
   const data = {};
   sheets.forEach((name) => {
     const sh = ss.getSheetByName(name);
     if (sh) {
-      data[name] = sh.getDataRange().getDisplayValues();
+      let rows = sh.getDataRange().getDisplayValues();
+      if (name === "Split Items") {
+        rows = rows.filter((r, idx) => idx === 0 || String(r[0] || "").trim() !== "");
+      }
+      data[name] = rows;
     }
   });
   return ContentService.createTextOutput(JSON.stringify({ ok: true, data }))
@@ -57,6 +62,7 @@ function doPost(e) {
   }
 
   const usesSpillCat = hasSpillCategoryFormula(sh);
+  const hasSplits = Array.isArray(payload.splits) && payload.splits.length > 0;
   if (usesSpillCat) {
     sh.appendRow([
       payload.date || "",
@@ -65,8 +71,14 @@ function doPost(e) {
       payload.credit != null ? payload.credit : "",
       payload.balance != null ? payload.balance : ""
     ]);
-    if (payload.category) {
-      sh.getRange(sh.getLastRow(), 8).setValue(String(payload.category).trim());
+    const newRowNum = sh.getLastRow();
+    if (hasSplits) {
+      SpreadsheetApp.flush();
+      const uniqueId = String(sh.getRange(newRowNum, 7).getDisplayValue() || "").trim()
+        || ("TXN-" + String(newRowNum - 1).padStart(4, "0"));
+      syncSplitItemsForUniqueId(ss, uniqueId, payload.splits);
+    } else if (payload.category) {
+      sh.getRange(newRowNum, 8).setValue(String(payload.category).trim());
     }
   } else {
     sh.appendRow([
@@ -88,6 +100,53 @@ function hasSpillCategoryFormula(sh) {
   return /^=\s*(MAP|ARRAYFORMULA)\b/i.test(f2);
 }
 
+// Formula-safe Split Items sync: rewrites only Col A and Cols E:G so Row 2 ARRAYFORMULAs in B/C/D/H/I stay intact.
+function syncSplitItemsForUniqueId(ss, uniqueId, splits) {
+  const splitSheet = ss.getSheetByName("Split Items");
+  if (!splitSheet || !uniqueId) return 0;
+  const cleanId = String(uniqueId).trim();
+  if (!cleanId) return 0;
+
+  const cleanSplits = Array.isArray(splits)
+    ? splits
+        .map((s) => ({
+          label: String((s && s.label) || "").trim(),
+          category: String((s && s.category) || "Other").trim() || "Other",
+          amount: Number((s && s.amount) || 0)
+        }))
+        .filter((s) => s.amount > 0)
+    : [];
+
+  const lastRow = Math.max(splitSheet.getLastRow(), 2);
+  const readCount = Math.max(lastRow - 1, 1);
+  const colA = splitSheet.getRange(2, 1, readCount, 1).getValues();
+  const colEFG = splitSheet.getRange(2, 5, readCount, 3).getValues();
+
+  const keptA = [];
+  const keptEFG = [];
+  for (let i = 0; i < readCount; i++) {
+    const rowId = String(colA[i][0] || "").trim();
+    if (!rowId || rowId === cleanId) continue;
+    keptA.push([rowId]);
+    keptEFG.push([colEFG[i][0], colEFG[i][1], colEFG[i][2]]);
+  }
+
+  cleanSplits.forEach((s) => {
+    keptA.push([cleanId]);
+    keptEFG.push([s.label || s.category, s.amount, s.category]);
+  });
+
+  const writeCount = Math.max(readCount, keptA.length, 1);
+  while (keptA.length < writeCount) {
+    keptA.push([""]);
+    keptEFG.push(["", "", ""]);
+  }
+
+  splitSheet.getRange(2, 1, writeCount, 1).setValues(keptA);
+  splitSheet.getRange(2, 5, writeCount, 3).setValues(keptEFG);
+  return cleanSplits.length;
+}
+
 function updateTransaction(payload) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName(payload.sheetName || "Debit Card");
@@ -103,6 +162,8 @@ function updateTransaction(payload) {
   const newCat = String(payload.newCategory || "").trim();
   const tz = Session.getScriptTimeZone();
   const usesSpillCat = hasSpillCategoryFormula(sh);
+  const syncSplits = Boolean(payload.syncSplits) || (Array.isArray(payload.splits) && payload.splits.length > 0);
+  const hasSplits = Array.isArray(payload.splits) && payload.splits.length > 0;
 
   const numCols = Math.max(sh.getLastColumn(), 6);
   const values = sh.getRange(2, 1, lastRow - 1, numCols).getValues();
@@ -130,7 +191,18 @@ function updateTransaction(payload) {
     ) {
       const sheetRowNum = i + 2;
       if (newDesc) sh.getRange(sheetRowNum, 2).setValue(newDesc);
-      if (newCat) sh.getRange(sheetRowNum, usesSpillCat ? 8 : 6).setValue(newCat);
+      if (usesSpillCat && syncSplits) {
+        const uniqueId = String(sh.getRange(sheetRowNum, 7).getDisplayValue() || "").trim()
+          || ("TXN-" + String(sheetRowNum - 1).padStart(4, "0"));
+        syncSplitItemsForUniqueId(ss, uniqueId, hasSplits ? payload.splits : []);
+        if (hasSplits) {
+          sh.getRange(sheetRowNum, 8).clearContent();
+        } else if (newCat) {
+          sh.getRange(sheetRowNum, 8).setValue(newCat);
+        }
+      } else if (newCat) {
+        sh.getRange(sheetRowNum, usesSpillCat ? 8 : 6).setValue(newCat);
+      }
       updatedCount++;
     }
   }

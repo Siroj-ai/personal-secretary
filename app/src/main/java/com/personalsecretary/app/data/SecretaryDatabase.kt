@@ -200,7 +200,8 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         ssf: SsfSummary,
         earnings: List<EarningEntry>,
         abbreviations: List<AbbreviationRule>,
-        hygiene: FinancialHygieneReport
+        hygiene: FinancialHygieneReport,
+        hasSplitItemsTab: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val db = writableDatabase
         db.beginTransaction()
@@ -219,10 +220,11 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             db.delete("transactions", null, null)
             transactions.forEachIndexed { index, tx ->
                 val fp = tx.fingerprintKey()
-                val effectiveSplits = if (tx.splits.isNotEmpty()) {
-                    tx.splits
-                } else {
-                    savedSplitsByFp[fp].orEmpty()
+                val effectiveSplits = when {
+                    tx.splits.isNotEmpty() -> tx.splits
+                    // When Google Sheets 'Split Items' tab is present, it is the single source of truth for Debit Card splits
+                    hasSplitItemsTab && tx.accountType == AccountType.DEBIT -> emptyList()
+                    else -> savedSplitsByFp[fp].orEmpty()
                 }
                 val splitsJsonStr = encodeSplitsJson(effectiveSplits)
                 if (effectiveSplits.isNotEmpty()) {
@@ -232,6 +234,8 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                         put("updated_at", System.currentTimeMillis())
                     }
                     db.insertWithOnConflict("transaction_splits", null, scv, SQLiteDatabase.CONFLICT_REPLACE)
+                } else if (hasSplitItemsTab && tx.accountType == AccountType.DEBIT) {
+                    db.delete("transaction_splits", "tx_fingerprint = ?", arrayOf(fp))
                 }
                 val cv = ContentValues().apply {
                     put("id", tx.id)

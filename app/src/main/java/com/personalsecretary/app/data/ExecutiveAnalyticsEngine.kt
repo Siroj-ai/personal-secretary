@@ -1148,7 +1148,9 @@ object ExecutiveAnalyticsEngine {
     }
 
     private fun isTobaccoOrAlcoholCategory(category: String): Boolean =
-        category.contains("Tobacco", ignoreCase = true) || category.contains("Alcohol", ignoreCase = true)
+        category.contains("Tobacco", ignoreCase = true) ||
+            category.contains("Alcohol", ignoreCase = true) ||
+            category.contains("Cigarette", ignoreCase = true)
 
     /**
      * Repairs quantized GPU FP16 digit-token stutters (e.g. "Rs. 1,7300.00" -> "Rs. 1,730.00",

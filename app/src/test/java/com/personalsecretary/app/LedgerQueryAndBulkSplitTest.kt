@@ -238,4 +238,88 @@ class LedgerQueryAndBulkSplitTest {
         assertTrue("Should snap to 'since 2023-07-18': $cleaned", cleaned.contains("since 2023-07-18"))
         assertTrue("Should keep Executive Summary: $cleaned", cleaned.contains("Executive Summary"))
     }
+
+    @Test
+    fun parsesSplitItemsTabByUniqueIdWithZeroCrossItemBleedAndCigaretteCategoryMatching() {
+        val sampleBootstrapJson = """
+            {
+              "ok": true,
+              "data": {
+                "Debit Card": [
+                  ["2026-11-20", "Sample Mart Rum + Cigarette Pack", 700, "", 50000, "Split", "TXN-0001", ""],
+                  ["2026-11-22", "ACCOUNTFT:Bank Ref 9999", 450, "", 49550, "Cigarette", "TXN-0002", "Cigarette"],
+                  ["2026-11-25", "Eggs & Beverage Combo", 800, "", 48750, "Split", "TXN-0003", ""]
+                ],
+                "Credit Card": [],
+                "Social Security Fund": [],
+                "Earnings vs Salary": [],
+                "Abbreviations": [],
+                "Split Items": [
+                  ["TXN-0001", "2026-11-20", "Sample Mart Rum + Cigarette Pack", 700, "Rum Bottle", 550, "Alcohol", 700, "Balanced"],
+                  ["TXN-0001", "2026-11-20", "Sample Mart Rum + Cigarette Pack", 700, "Cigarette Pack", 150, "Cigarette", 700, "Balanced"],
+                  ["TXN-0003", "2026-11-25", "Eggs & Beverage Combo", 800, "Eggs Crate", 500, "Groceries", 800, "Balanced"],
+                  ["TXN-0003", "2026-11-25", "Eggs & Beverage Combo", 800, "Mustang Drink", 300, "Alcohol", 800, "Balanced"]
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val bundle = DayBookParserAndHygiene.parseAppsScriptBootstrapJson(sampleBootstrapJson, "Split Tab Test")
+        assertTrue("Expected hasSplitItemsTab=true", bundle.hasSplitItemsTab)
+        assertEquals(3, bundle.transactions.size)
+        assertEquals(2, bundle.transactions[0].splits.size)
+        assertEquals(0, bundle.transactions[1].splits.size)
+        assertEquals(2, bundle.transactions[2].splits.size)
+
+        // 1. Cigarettes-only query: must include TXN-0001 cigarette split (150) + TXN-0002 manual Cigarette override (450) = 600,
+        //    and must NOT falsely pull in Rum Bottle (550) from TXN-0001's parent description!
+        val cigRes = LedgerQueryEngine.tryAnswerQuery(
+            userQuery = "how much did I spend on cigarettes in November?",
+            transactions = bundle.transactions,
+            currency = "Rs.",
+            today = today
+        )
+        assertNotNull(cigRes)
+        assertEquals(600.0, cigRes!!.totalAmount, 0.01)
+        assertEquals(2, cigRes.entryCount)
+
+        // 2. Alcohol-only query: must include Rum Bottle (550) + Mustang Drink (300) = 850, NOT Cigarette Pack (150)!
+        val alcRes = LedgerQueryEngine.tryAnswerQuery(
+            userQuery = "how much did I spend on alcohol in November?",
+            transactions = bundle.transactions,
+            currency = "Rs.",
+            today = today
+        )
+        assertNotNull(alcRes)
+        assertEquals(850.0, alcRes!!.totalAmount, 0.01)
+        assertEquals(2, alcRes.entryCount)
+
+        // 3. Combined cigarettes and alcohol query: 550 + 150 + 450 + 300 = 1450 across 4 entries
+        val bothRes = LedgerQueryEngine.tryAnswerQuery(
+            userQuery = "how much did I spend on cigarettes and alcohol in November?",
+            transactions = bundle.transactions,
+            currency = "Rs.",
+            today = today
+        )
+        assertNotNull(bothRes)
+        assertEquals(1_450.0, bothRes!!.totalAmount, 0.01)
+        assertEquals(4, bothRes.entryCount)
+
+        // 4. Analytics snapshot allocates split categories cleanly with zero "Split" bucket and full Tobacco/Alcohol/Cigarette tracking
+        val snap = ExecutiveAnalyticsEngine.computeSnapshot(
+            transactions = bundle.transactions,
+            ssf = SsfSummary(),
+            earnings = emptyList(),
+            hygiene = bundle.hygieneReport,
+            steps = emptyList(),
+            hourlyStepsByDate = emptyMap(),
+            profile = SecretaryProfile(),
+            today = today
+        )
+        assertEquals(1_450.0, snap.tobaccoAlcohol30d, 0.01)
+        assertFalse("Split label should not appear as a spending category bucket", snap.topCategories30d.any { it.category == "Split" })
+        assertEquals(850.0, snap.topCategories30d.first { it.category == "Alcohol" }.amount, 0.01)
+        assertEquals(600.0, snap.topCategories30d.first { it.category == "Cigarette" }.amount, 0.01)
+        assertEquals(500.0, snap.topCategories30d.first { it.category == "Groceries" }.amount, 0.01)
+    }
 }

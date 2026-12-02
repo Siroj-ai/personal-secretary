@@ -574,6 +574,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 .maxByOrNull { (_, list) -> list.sumOf { it.amount } }
                 ?.key
             val cleanCat = when {
+                validSplits.isNotEmpty() && existing?.accountType == AccountType.DEBIT -> "Split"
                 newCategory.trim().isNotBlank() &&
                     !newCategory.equals("Uncategorized", ignoreCase = true) -> newCategory.trim()
                 dominantSplitCat != null -> dominantSplitCat
@@ -604,8 +605,13 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             recomputeSnapshot()
 
             if (existing != null && scriptUrl.startsWith("https://")) {
-                val sheetName = if (existing.accountType == AccountType.CREDIT) "Credit Card" else "Debit Card"
-                val remoteDesc = DayBookParserAndHygiene.encodeSplitDescription(cleanDesc, validSplits)
+                val isDebitSheet = existing.accountType == AccountType.DEBIT
+                val sheetName = if (isDebitSheet) "Debit Card" else "Credit Card"
+                val remoteDesc = if (isDebitSheet) {
+                    cleanDesc
+                } else {
+                    DayBookParserAndHygiene.encodeSplitDescription(cleanDesc, validSplits)
+                }
                 val res = syncClient.postTransactionUpdateToAppsScript(
                     rawUrl = scriptUrl,
                     sheetName = sheetName,
@@ -614,7 +620,9 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     credit = existing.credit,
                     balance = existing.balance,
                     newDescription = remoteDesc,
-                    newCategory = cleanCat
+                    newCategory = if (isDebitSheet && validSplits.isNotEmpty()) "" else cleanCat,
+                    splits = if (isDebitSheet) validSplits else emptyList(),
+                    syncSplits = isDebitSheet
                 )
                 res.onSuccess { msg ->
                     _uiState.update { it.copy(statusToast = "$msg ('$cleanCat'$splitSuffix).") }
@@ -669,7 +677,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     ssf = bundle.ssfSummary,
                     earnings = bundle.earnings,
                     abbreviations = bundle.abbreviations,
-                    hygiene = bundle.hygieneReport
+                    hygiene = bundle.hygieneReport,
+                    hasSplitItemsTab = bundle.hasSplitItemsTab
                 )
                 val mergedTransactions = database.loadTransactions()
                 lastDayBookSyncMillis = System.currentTimeMillis()
@@ -716,7 +725,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     ssf = bundle.ssfSummary,
                     earnings = bundle.earnings,
                     abbreviations = bundle.abbreviations,
-                    hygiene = bundle.hygieneReport
+                    hygiene = bundle.hygieneReport,
+                    hasSplitItemsTab = bundle.hasSplitItemsTab
                 )
                 val mergedTransactions = database.loadTransactions()
                 ssfCache = bundle.ssfSummary
@@ -766,8 +776,14 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 .groupBy { it.category.ifBlank { "Other" } }
                 .maxByOrNull { (_, list) -> list.sumOf { it.amount } }
                 ?.key
-            val resolvedCat = category.ifBlank {
-                dominantSplitCat ?: DayBookParserAndHygiene.inferCategory(normalized, if (isDebit) amount else 0.0, if (!isDebit) amount else 0.0)
+            val resolvedCat = when {
+                validSplits.isNotEmpty() -> "Split"
+                category.isNotBlank() -> category
+                else -> dominantSplitCat ?: DayBookParserAndHygiene.inferCategory(
+                    normalized,
+                    if (isDebit) amount else 0.0,
+                    if (!isDebit) amount else 0.0
+                )
             }
 
             val record = TransactionRecord(
@@ -792,17 +808,17 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
 
             val scriptUrl = _uiState.value.profile.appsScriptUrl
             if (pushRemote && scriptUrl.startsWith("https://")) {
-                val remoteDesc = DayBookParserAndHygiene.encodeSplitDescription(cleanBaseDesc, validSplits)
                 val res = syncClient.postTransactionToAppsScript(
                     rawUrl = scriptUrl,
                     sheetName = "Debit Card",
                     dateDisplay = sheetDate,
-                    description = remoteDesc,
+                    description = cleanBaseDesc,
                     amount = amount,
                     isDebit = isDebit,
                     newBalance = nextBal,
-                    category = resolvedCat,
-                    requestId = txId
+                    category = if (validSplits.isNotEmpty()) "" else resolvedCat,
+                    requestId = txId,
+                    splits = validSplits
                 )
                 res.onSuccess {
                     _uiState.update { it.copy(statusToast = "Saved locally and pushed to Day Book$splitMsg.") }

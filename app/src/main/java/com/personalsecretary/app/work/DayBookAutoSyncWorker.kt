@@ -73,7 +73,8 @@ class DayBookAutoSyncWorker(
                 ssf = bundle.ssfSummary,
                 earnings = bundle.earnings,
                 abbreviations = bundle.abbreviations,
-                hygiene = bundle.hygieneReport
+                hygiene = bundle.hygieneReport,
+                hasSplitItemsTab = bundle.hasSplitItemsTab
             )
             return true
         }

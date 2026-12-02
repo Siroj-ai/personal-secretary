@@ -135,7 +135,10 @@ fun FinancesScreen(
         val merged = LinkedHashSet<String>()
         merged.addAll(fromSheet)
         merged.addAll(DayBookParserAndHygiene.SHEET_CATEGORIES)
-        merged.filterNot { it.equals("Uncategorized", ignoreCase = true) }
+        merged.filterNot {
+            it.equals("Uncategorized", ignoreCase = true) ||
+                it.equals("Split", ignoreCase = true)
+        }
     }
 
     val filteredTxns = remember(transactions, searchQuery, filterMode, selectedCategory) {
@@ -1731,7 +1734,7 @@ private fun ClarifyTransactionDialog(
                 if (hasAppsScript) {
                     Text(
                         text = if (splitMode && splits.isNotEmpty()) {
-                            "Syncs split breakdown tag & dominant Category to Google Sheets without altering bank balance."
+                            "Syncs split items directly to your 'Split Items' tab in Google Sheets without altering bank balance."
                         } else {
                             "Syncs description & Category directly to Google Sheets."
                         },

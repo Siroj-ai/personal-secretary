@@ -58,9 +58,17 @@ data class TransactionRecord(
         val allocated = cleanSplits.sumOf { it.amount }
         val remainder = DayBookParserAndHygiene.round2(debit - allocated)
         return if (remainder >= 0.01) {
+            val remainderCategory = if (category.isBlank() || category.equals("Split", ignoreCase = true)) {
+                cleanSplits
+                    .groupBy { it.category.ifBlank { "Other" } }
+                    .maxByOrNull { (_, items) -> items.sumOf { it.amount } }
+                    ?.key ?: "Other"
+            } else {
+                category
+            }
             cleanSplits + TransactionSplitItem(
                 label = "${normalizedDescription.ifBlank { description }.ifBlank { "Bulk purchase" }} (remainder)",
-                category = category.ifBlank { "Other" },
+                category = remainderCategory,
                 amount = remainder
             )
         } else {

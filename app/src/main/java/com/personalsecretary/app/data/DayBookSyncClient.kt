@@ -28,7 +28,8 @@ private data class AddTxRequestBody(
     val credit: Double? = null,
     val balance: Double,
     val category: String = "",
-    val clientRequestId: String = ""
+    val clientRequestId: String = "",
+    val splits: List<TransactionSplitItem> = emptyList()
 )
 
 @Serializable
@@ -40,7 +41,9 @@ private data class UpdateTxRequestBody(
     val credit: Double,
     val balance: Double,
     val newDescription: String,
-    val newCategory: String
+    val newCategory: String,
+    val splits: List<TransactionSplitItem> = emptyList(),
+    val syncSplits: Boolean = false
 )
 
 class DayBookSyncClient {
@@ -115,7 +118,8 @@ class DayBookSyncClient {
         isDebit: Boolean,
         newBalance: Double,
         category: String,
-        requestId: String
+        requestId: String,
+        splits: List<TransactionSplitItem> = emptyList()
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawUrl.trim()
@@ -128,7 +132,8 @@ class DayBookSyncClient {
                 credit = if (!isDebit) amount else null,
                 balance = newBalance,
                 category = category,
-                clientRequestId = requestId
+                clientRequestId = requestId,
+                splits = splits.filter { it.amount > 0.0 }
             )
             val body = json.encodeToString(payload)
                 .toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -151,7 +156,9 @@ class DayBookSyncClient {
         credit: Double,
         balance: Double,
         newDescription: String,
-        newCategory: String
+        newCategory: String,
+        splits: List<TransactionSplitItem> = emptyList(),
+        syncSplits: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawUrl.trim()
@@ -163,7 +170,9 @@ class DayBookSyncClient {
                 credit = credit,
                 balance = balance,
                 newDescription = newDescription,
-                newCategory = newCategory
+                newCategory = newCategory,
+                splits = splits.filter { it.amount > 0.0 },
+                syncSplits = syncSplits
             )
             val body = json.encodeToString(payload)
                 .toRequestBody("application/json; charset=utf-8".toMediaType())
