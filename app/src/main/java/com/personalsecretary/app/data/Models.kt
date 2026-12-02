@@ -300,7 +300,7 @@ enum class SecretaryVideoSlot(
     IDLE("idle", "At Desk (Ambient)", "Default executive presence on Briefing & Consultation screens"),
     THINKING("thinking", "Reviewing Dossier", "Plays while Gemma 4 E4B analyzes your finances and activity"),
     SPEAKING("speaking", "Delivering Briefing", "Plays while streaming consultation advice or voice briefing"),
-    ALERT("alert", "Executive Alert", "Optional state when a budget or balance alert is active")
+    ALERT("alert", "Executive Alert", "Plays when overdue tasks, urgent emails, budget overrun, daily spend spike, balance gap, or SSF Ashad deadline alerts are active")
 }
 
 @Serializable

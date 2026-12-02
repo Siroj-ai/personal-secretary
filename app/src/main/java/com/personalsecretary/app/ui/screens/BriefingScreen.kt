@@ -72,6 +72,7 @@ fun BriefingScreen(
     snapshot: ExecutiveSnapshot,
     profile: SecretaryProfile,
     activeVideoSlot: SecretaryVideoSlot,
+    activeAlertReason: String?,
     videoSlots: Map<String, String>,
     engineStatusLabel: String,
     briefingText: String,
@@ -185,7 +186,12 @@ fun BriefingScreen(
                     secretaryName = profile.secretaryName,
                     activeSlot = activeVideoSlot,
                     videoPath = resolvedVideoPath,
-                    statusBadge = if (isSpeakingVoice) "Speaking Live" else engineStatusLabel,
+                    statusBadge = when {
+                        isSpeakingVoice -> "Speaking Live"
+                        activeVideoSlot == SecretaryVideoSlot.THINKING -> "Reviewing Dossier..."
+                        activeVideoSlot == SecretaryVideoSlot.ALERT -> activeAlertReason ?: "Executive Alert"
+                        else -> engineStatusLabel
+                    },
                     isMuted = profile.videoMuted,
                     onToggleMute = onToggleMute,
                     height = 196.dp

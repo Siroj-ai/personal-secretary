@@ -96,12 +96,32 @@ data class SecretaryUiState(
     val otaState: OtaUpdateState = OtaUpdateState(),
     val statusToast: String? = null
 ) {
+    val activeAlertReason: String?
+        get() {
+            val ssfDays = snapshot.ssfPayoffPlan?.daysToAshadEnd
+            return when {
+                snapshot.overdueTasksCount > 0 ->
+                    "${snapshot.overdueTasksCount} Overdue Task${if (snapshot.overdueTasksCount == 1) "" else "s"}"
+                snapshot.urgentEmailsCount > 0 ->
+                    "${snapshot.urgentEmailsCount} Urgent Email${if (snapshot.urgentEmailsCount == 1) "" else "s"}"
+                ssfDays != null && ssfDays <= 30 ->
+                    "SSF Ashad End (${ssfDays}d)"
+                snapshot.budgetUsedPercent >= 100.0 ->
+                    "Budget Alert (${snapshot.budgetUsedPercent.toInt()}%)"
+                snapshot.dailyBudgetAllowance > 0.0 && snapshot.todaySpend > snapshot.dailyBudgetAllowance * 1.25 ->
+                    "Daily Spend Alert"
+                snapshot.hygieneReport.balanceAnomalies.isNotEmpty() ->
+                    "Balance Gap Alert"
+                else -> null
+            }
+        }
+
     val activeVideoSlot: SecretaryVideoSlot
         get() = when {
             voiceState.isSpeaking -> SecretaryVideoSlot.SPEAKING
             isThinkingChat || isGeneratingBriefing -> SecretaryVideoSlot.THINKING
             isGeneratingChat && streamingReply.isNotEmpty() -> SecretaryVideoSlot.SPEAKING
-            (snapshot.overdueTasksCount > 0 || snapshot.urgentEmailsCount > 0) &&
+            activeAlertReason != null &&
                 videoSlots.containsKey(SecretaryVideoSlot.ALERT.slotKey) -> SecretaryVideoSlot.ALERT
             else -> SecretaryVideoSlot.IDLE
         }

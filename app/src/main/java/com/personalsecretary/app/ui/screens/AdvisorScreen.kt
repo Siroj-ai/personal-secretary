@@ -78,6 +78,7 @@ fun AdvisorScreen(
     isGemmaReady: Boolean,
     isSpeakingVoice: Boolean,
     activeVideoSlot: SecretaryVideoSlot,
+    activeAlertReason: String?,
     videoSlots: Map<String, String>,
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
@@ -176,6 +177,7 @@ fun AdvisorScreen(
                     isSpeakingVoice -> "Speaking Live"
                     activeVideoSlot == SecretaryVideoSlot.THINKING -> "Reviewing Dossier..."
                     isGenerating -> "Briefing Live"
+                    activeVideoSlot == SecretaryVideoSlot.ALERT -> activeAlertReason ?: "Executive Alert"
                     else -> engineStatusLabel
                 },
                 isMuted = profile.videoMuted,

@@ -133,7 +133,10 @@ fun SecretaryPresenceBanner(
             Surface(
                 color = ObsidianBg.copy(alpha = 0.78f),
                 shape = RoundedCornerShape(50),
-                border = androidx.compose.foundation.BorderStroke(1.dp, AccentGold.copy(alpha = 0.45f))
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (activeSlot == SecretaryVideoSlot.ALERT) Color(0xFFF87171).copy(alpha = 0.7f) else AccentGold.copy(alpha = 0.45f)
+                )
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
