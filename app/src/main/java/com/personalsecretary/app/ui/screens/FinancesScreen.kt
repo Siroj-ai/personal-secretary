@@ -23,10 +23,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -38,6 +40,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -73,6 +76,7 @@ import com.personalsecretary.app.data.SsfLoanPayoffPlan
 import com.personalsecretary.app.data.SsfLoanPayoffPlanner
 import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.data.TransactionRecord
+import com.personalsecretary.app.data.TransactionSplitItem
 import com.personalsecretary.app.ui.components.ExecutiveCard
 import com.personalsecretary.app.ui.components.MonthlyCashFlowChart
 import com.personalsecretary.app.ui.components.SectionHeader
@@ -101,8 +105,8 @@ fun FinancesScreen(
     onSyncNow: () -> Unit,
     onRefreshMarket: () -> Unit,
     onRunSmartAlertsNow: () -> Unit,
-    onAddTransaction: (description: String, amount: Double, isDebit: Boolean, category: String, pushRemote: Boolean) -> Unit,
-    onUpdateTransaction: (txId: String, description: String, category: String) -> Unit,
+    onAddTransaction: (description: String, amount: Double, isDebit: Boolean, category: String, pushRemote: Boolean, splits: List<TransactionSplitItem>) -> Unit,
+    onUpdateTransaction: (txId: String, description: String, category: String, splits: List<TransactionSplitItem>) -> Unit,
     onUpdateSsfPlan: (targetMonths: Int, lumpSum: Double, loanRatePct: Double, savingsRatePct: Double) -> Unit,
     onAskClaraAboutDailyExpenses: () -> Unit,
     onAskClaraAboutInvesting: () -> Unit,
@@ -151,13 +155,16 @@ fun FinancesScreen(
                     "ANOMALY" -> tx.isBalanceAnomaly
                     else -> true
                 }
-                val matchesCat = selectedCategory == null || tx.category.equals(selectedCategory, ignoreCase = true)
+                val matchesCat = selectedCategory == null || tx.matchesCategory(selectedCategory!!)
                 val q = searchQuery.trim()
                 val matchesSearch = q.isEmpty() ||
                     tx.normalizedDescription.contains(q, ignoreCase = true) ||
                     tx.description.contains(q, ignoreCase = true) ||
                     tx.category.contains(q, ignoreCase = true) ||
-                    tx.dateIso.contains(q, ignoreCase = true)
+                    tx.dateIso.contains(q, ignoreCase = true) ||
+                    tx.splits.any { s ->
+                        s.label.contains(q, ignoreCase = true) || s.category.contains(q, ignoreCase = true)
+                    }
                 matchesMode && matchesCat && matchesSearch
             }
             .take(150)
@@ -594,12 +601,13 @@ fun FinancesScreen(
 
     if (showAddDialog) {
         AddTransactionDialog(
+            currency = cur,
             hasAppsScript = profile.appsScriptUrl.startsWith("https://"),
             availableCategories = sheetCategories,
             onDismiss = { showAddDialog = false },
-            onSubmit = { desc, amt, isDebit, cat, pushRemote ->
+            onSubmit = { desc, amt, isDebit, cat, pushRemote, splits ->
                 showAddDialog = false
-                onAddTransaction(desc, amt, isDebit, cat, pushRemote)
+                onAddTransaction(desc, amt, isDebit, cat, pushRemote, splits)
             }
         )
     }
@@ -611,9 +619,9 @@ fun FinancesScreen(
             hasAppsScript = profile.appsScriptUrl.startsWith("https://"),
             availableCategories = sheetCategories,
             onDismiss = { editingTx = null },
-            onSave = { newDesc, newCat ->
+            onSave = { newDesc, newCat, splits ->
                 editingTx = null
-                onUpdateTransaction(target.id, newDesc, newCat)
+                onUpdateTransaction(target.id, newDesc, newCat, splits)
             }
         )
     }
@@ -1565,12 +1573,25 @@ private fun TransactionRowCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${tx.dateIso} · ${tx.category}${if (isUncat) " · Tap to label" else if (tx.autoCategorized) " (auto)" else ""}${if (tx.accountType == AccountType.CREDIT) " · CC" else ""}",
+                    text = "${tx.dateIso} · ${if (tx.hasSplits) "Split (${tx.splits.size} items)" else tx.category}${if (isUncat && !tx.hasSplits) " · Tap to label" else if (tx.autoCategorized && !tx.hasSplits) " (auto)" else ""}${if (tx.accountType == AccountType.CREDIT) " · CC" else ""}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isUncat) AccentGold else TextMuted,
+                    color = if (tx.hasSplits || isUncat) AccentGold else TextMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (tx.hasSplits) {
+                    val breakdownSummary = tx.splits.joinToString(" · ") { part ->
+                        val name = part.label.ifBlank { part.category }
+                        "$name ${ExecutiveAnalyticsEngine.formatMoney(currency, part.amount)}"
+                    }
+                    Text(
+                        text = breakdownSummary,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SkyAccent,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 if (tx.isBalanceAnomaly) {
                     Text(
                         text = "Balance gap: ${ExecutiveAnalyticsEngine.formatSignedMoney(currency, tx.balanceDiff)}",
@@ -1598,24 +1619,35 @@ private fun ClarifyTransactionDialog(
     hasAppsScript: Boolean,
     availableCategories: List<String>,
     onDismiss: () -> Unit,
-    onSave: (description: String, category: String) -> Unit
+    onSave: (description: String, category: String, splits: List<TransactionSplitItem>) -> Unit
 ) {
     var desc by remember(tx.id) { mutableStateOf(tx.normalizedDescription.ifBlank { tx.description }) }
     var category by remember(tx.id) { mutableStateOf(tx.category) }
+    var splitMode by remember(tx.id) { mutableStateOf(tx.hasSplits) }
+    var splits by remember(tx.id) { mutableStateOf(tx.splits) }
     val categories = remember(availableCategories) {
         availableCategories.ifEmpty { DayBookParserAndHygiene.SHEET_CATEGORIES }
     }
-    val amtLabel = if (tx.debit > 0.0) {
+    val isDebit = tx.debit > 0.0
+    val totalAmount = if (isDebit) tx.debit else tx.credit
+    val amtLabel = if (isDebit) {
         "-${ExecutiveAnalyticsEngine.formatMoney(currency, tx.debit)}"
     } else {
         "+${ExecutiveAnalyticsEngine.formatMoney(currency, tx.credit)}"
     }
+    val allocated = splits.sumOf { it.amount }
+    val overAllocated = splitMode && isDebit && allocated > totalAmount + 0.01
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Clarify Transaction") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = "${tx.dateIso} · $amtLabel",
                     style = MaterialTheme.typography.labelMedium,
@@ -1628,30 +1660,81 @@ private fun ClarifyTransactionDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = category,
-                    onValueChange = { category = it },
-                    label = { Text("Google Sheets Category") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    categories.forEach { cat ->
+                if (isDebit) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         FilterChip(
-                            selected = category.equals(cat, ignoreCase = true),
-                            onClick = { category = cat },
-                            label = { Text(cat, maxLines = 1, softWrap = false) }
+                            selected = !splitMode,
+                            onClick = { splitMode = false },
+                            label = { Text("Single", maxLines = 1, softWrap = false) }
+                        )
+                        FilterChip(
+                            selected = splitMode,
+                            onClick = { splitMode = true },
+                            label = {
+                                Text(
+                                    text = if (splits.isNotEmpty()) "Bulk Split (${splits.size})" else "Bulk Split",
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         )
                     }
                 }
+
+                if (!splitMode || !isDebit) {
+                    OutlinedTextField(
+                        value = category,
+                        onValueChange = { category = it },
+                        label = { Text("Google Sheets Category") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        categories.forEach { cat ->
+                            FilterChip(
+                                selected = category.equals(cat, ignoreCase = true),
+                                onClick = { category = cat },
+                                label = { Text(cat, maxLines = 1, softWrap = false) }
+                            )
+                        }
+                    }
+                } else {
+                    BulkSplitBreakdownEditor(
+                        totalAmount = totalAmount,
+                        currency = currency,
+                        fallbackCategory = category.ifBlank { "Other" },
+                        categories = categories,
+                        splits = splits,
+                        onSplitsChange = { updated ->
+                            splits = updated
+                            val dominant = updated
+                                .groupBy { it.category }
+                                .maxByOrNull { (_, items) -> items.sumOf { it.amount } }
+                                ?.key
+                            if (dominant != null && (category.isBlank() || category.equals("Uncategorized", ignoreCase = true) || category.equals("Other", ignoreCase = true))) {
+                                category = dominant
+                            }
+                        }
+                    )
+                }
+
                 if (hasAppsScript) {
                     Text(
-                        text = "Syncs description & Category directly to Google Sheets.",
+                        text = if (splitMode && splits.isNotEmpty()) {
+                            "Syncs split breakdown tag & dominant Category to Google Sheets without altering bank balance."
+                        } else {
+                            "Syncs description & Category directly to Google Sheets."
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = EmeraldAccent
                     )
@@ -1660,7 +1743,24 @@ private fun ClarifyTransactionDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(desc.trim().ifBlank { tx.normalizedDescription }, category.trim().ifBlank { "Other" }) }
+                enabled = !overAllocated,
+                onClick = {
+                    val effectiveSplits = if (splitMode && isDebit) splits.filter { it.amount > 0.0 } else emptyList()
+                    val dominantCat = effectiveSplits
+                        .groupBy { it.category }
+                        .maxByOrNull { (_, items) -> items.sumOf { it.amount } }
+                        ?.key
+                    val finalCat = when {
+                        effectiveSplits.isNotEmpty() &&
+                            (category.isBlank() || category.equals("Uncategorized", ignoreCase = true)) -> dominantCat ?: "Other"
+                        else -> category.trim().ifBlank { dominantCat ?: "Other" }
+                    }
+                    onSave(
+                        desc.trim().ifBlank { tx.normalizedDescription },
+                        finalCat,
+                        effectiveSplits
+                    )
+                }
             ) { Text(if (hasAppsScript) "Save & Sync" else "Save") }
         },
         dismissButton = {
@@ -1670,27 +1770,253 @@ private fun ClarifyTransactionDialog(
 }
 
 @Composable
+private fun BulkSplitBreakdownEditor(
+    totalAmount: Double,
+    currency: String,
+    fallbackCategory: String,
+    categories: List<String>,
+    splits: List<TransactionSplitItem>,
+    onSplitsChange: (List<TransactionSplitItem>) -> Unit
+) {
+    var itemLabel by remember { mutableStateOf("") }
+    var itemAmountText by remember { mutableStateOf("") }
+    var itemCategory by remember(categories) { mutableStateOf(categories.firstOrNull() ?: "Groceries") }
+
+    val allocated = DayBookParserAndHygiene.round2(splits.sumOf { it.amount })
+    val remaining = DayBookParserAndHygiene.round2(totalAmount - allocated)
+    val isOver = totalAmount > 0.0 && allocated > totalAmount + 0.01
+    val progress = if (totalAmount > 0.0) (allocated / totalAmount).toFloat().coerceIn(0f, 1f) else 0f
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Allocation summary banner
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = CardSurfaceElevated,
+            border = BorderStroke(
+                1.dp,
+                when {
+                    isOver -> CoralAccent.copy(alpha = 0.65f)
+                    totalAmount > 0.0 && remaining <= 0.01 -> EmeraldAccent.copy(alpha = 0.55f)
+                    else -> AccentGold.copy(alpha = 0.40f)
+                }
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Allocated: ${ExecutiveAnalyticsEngine.formatMoney(currency, allocated)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = when {
+                            totalAmount <= 0.0 -> "Enter total above"
+                            isOver -> "Over by ${ExecutiveAnalyticsEngine.formatMoney(currency, -remaining)}"
+                            remaining <= 0.01 -> "100% Broken Down"
+                            else -> "Left: ${ExecutiveAnalyticsEngine.formatMoney(currency, remaining)}"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            isOver -> CoralAccent
+                            totalAmount > 0.0 && remaining <= 0.01 -> EmeraldAccent
+                            else -> AccentGold
+                        },
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (totalAmount > 0.0) {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        color = if (isOver) CoralAccent else if (remaining <= 0.01) EmeraldAccent else AccentGold,
+                        trackColor = CardBorder,
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                    )
+                }
+                if (totalAmount > 0.0 && remaining >= 0.01 && splits.isNotEmpty()) {
+                    Text(
+                        text = "Any unallocated remainder stays under '$fallbackCategory'.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                }
+            }
+        }
+
+        // Existing split items
+        if (splits.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                splits.forEachIndexed { idx, part ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = CardSurfaceElevated,
+                        border = BorderStroke(1.dp, CardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                Text(
+                                    text = part.label.ifBlank { part.category },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = part.category,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AccentGold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = ExecutiveAnalyticsEngine.formatMoney(currency, part.amount),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = EmeraldAccent,
+                                fontWeight = FontWeight.Bold
+                            )
+                            IconButton(
+                                onClick = {
+                                    onSplitsChange(splits.filterIndexed { i, _ -> i != idx })
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove item",
+                                    tint = CoralAccent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact composer to add a breakdown item
+        Text(
+            text = "ADD BULK ITEM",
+            style = MaterialTheme.typography.labelSmall,
+            color = AccentGold,
+            fontWeight = FontWeight.SemiBold
+        )
+        OutlinedTextField(
+            value = itemLabel,
+            onValueChange = { itemLabel = it },
+            label = { Text("Item / Note (e.g. Rice, Khaja, Cigarettes)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = itemAmountText,
+                onValueChange = { itemAmountText = it },
+                label = { Text("Amount ($currency)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.weight(1f)
+            )
+            if (remaining >= 0.01) {
+                OutlinedButton(
+                    onClick = {
+                        itemAmountText = if (kotlin.math.abs(remaining - remaining.toLong().toDouble()) < 0.005) {
+                            remaining.toLong().toString()
+                        } else {
+                            String.format(Locale.US, "%.2f", remaining)
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Text("Fill Left", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            categories.forEach { cat ->
+                FilterChip(
+                    selected = itemCategory.equals(cat, ignoreCase = true),
+                    onClick = { itemCategory = cat },
+                    label = { Text(cat, maxLines = 1, softWrap = false) }
+                )
+            }
+        }
+        OutlinedButton(
+            onClick = {
+                val amt = itemAmountText.trim().replace(",", "").toDoubleOrNull() ?: return@OutlinedButton
+                if (amt > 0.0) {
+                    val newItem = TransactionSplitItem(
+                        label = itemLabel.trim().ifBlank { itemCategory },
+                        category = itemCategory,
+                        amount = DayBookParserAndHygiene.round2(amt)
+                    )
+                    onSplitsChange(splits + newItem)
+                    itemLabel = ""
+                    itemAmountText = ""
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Add Item to Breakdown", maxLines = 1, softWrap = false)
+        }
+    }
+}
+
+@Composable
 private fun AddTransactionDialog(
+    currency: String,
     hasAppsScript: Boolean,
     availableCategories: List<String>,
     onDismiss: () -> Unit,
-    onSubmit: (description: String, amount: Double, isDebit: Boolean, category: String, pushRemote: Boolean) -> Unit
+    onSubmit: (description: String, amount: Double, isDebit: Boolean, category: String, pushRemote: Boolean, splits: List<TransactionSplitItem>) -> Unit
 ) {
     var desc by remember { mutableStateOf("") }
     var amountText by remember { mutableStateOf("") }
     var isDebit by remember { mutableStateOf(true) }
     var category by remember { mutableStateOf("Food & Dining") }
+    var splitMode by remember { mutableStateOf(false) }
+    var splits by remember { mutableStateOf<List<TransactionSplitItem>>(emptyList()) }
     var pushRemote by remember { mutableStateOf(hasAppsScript) }
 
     val quickCategories = remember(availableCategories) {
         availableCategories.ifEmpty { DayBookParserAndHygiene.SHEET_CATEGORIES }
     }
+    val parsedTotal = amountText.trim().replace(",", "").toDoubleOrNull() ?: 0.0
+    val allocated = splits.sumOf { it.amount }
+    val overAllocated = isDebit && splitMode && parsedTotal > 0.0 && allocated > parsedTotal + 0.01
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Log Transaction") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1704,44 +2030,88 @@ private fun AddTransactionDialog(
                     )
                     FilterChip(
                         selected = !isDebit,
-                        onClick = { isDebit = false; category = "Salary & Income" },
+                        onClick = { isDebit = false; splitMode = false; category = "Salary & Income" },
                         label = { Text("Income (Credit)", maxLines = 1, softWrap = false) }
                     )
                 }
                 OutlinedTextField(
                     value = desc,
                     onValueChange = { desc = it },
-                    label = { Text("Description") },
+                    label = { Text("Description (e.g. Mart Bulk Purchase)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = amountText,
                     onValueChange = { amountText = it },
-                    label = { Text("Amount (Rs.)") },
+                    label = { Text("Total Amount ($currency)") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = category,
-                    onValueChange = { category = it },
-                    label = { Text("Google Sheets Category") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    quickCategories.forEach { cat ->
+                if (isDebit) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         FilterChip(
-                            selected = category.equals(cat, ignoreCase = true),
-                            onClick = { category = cat },
-                            label = { Text(cat, maxLines = 1, softWrap = false) }
+                            selected = !splitMode,
+                            onClick = { splitMode = false },
+                            label = { Text("Single", maxLines = 1, softWrap = false) }
+                        )
+                        FilterChip(
+                            selected = splitMode,
+                            onClick = { splitMode = true },
+                            label = {
+                                Text(
+                                    text = if (splits.isNotEmpty()) "Bulk Split (${splits.size})" else "Bulk Split",
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         )
                     }
+                }
+                if (!splitMode || !isDebit) {
+                    OutlinedTextField(
+                        value = category,
+                        onValueChange = { category = it },
+                        label = { Text("Google Sheets Category") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        quickCategories.forEach { cat ->
+                            FilterChip(
+                                selected = category.equals(cat, ignoreCase = true),
+                                onClick = { category = cat },
+                                label = { Text(cat, maxLines = 1, softWrap = false) }
+                            )
+                        }
+                    }
+                } else {
+                    BulkSplitBreakdownEditor(
+                        totalAmount = parsedTotal,
+                        currency = currency,
+                        fallbackCategory = category.ifBlank { "Groceries" },
+                        categories = quickCategories,
+                        splits = splits,
+                        onSplitsChange = { updated ->
+                            splits = updated
+                            val dominant = updated
+                                .groupBy { it.category }
+                                .maxByOrNull { (_, items) -> items.sumOf { it.amount } }
+                                ?.key
+                            if (dominant != null) category = dominant
+                        }
+                    )
                 }
                 if (hasAppsScript) {
                     FilterChip(
@@ -1754,10 +2124,23 @@ private fun AddTransactionDialog(
         },
         confirmButton = {
             Button(
+                enabled = !overAllocated,
                 onClick = {
-                    val amt = amountText.trim().replace(",", "").toDoubleOrNull() ?: return@Button
+                    val amt = parsedTotal
                     if (amt > 0.0 && desc.isNotBlank()) {
-                        onSubmit(desc.trim(), amt, isDebit, category.trim(), pushRemote)
+                        val effectiveSplits = if (isDebit && splitMode) splits.filter { it.amount > 0.0 } else emptyList()
+                        val dominantCat = effectiveSplits
+                            .groupBy { it.category }
+                            .maxByOrNull { (_, items) -> items.sumOf { it.amount } }
+                            ?.key
+                        onSubmit(
+                            desc.trim(),
+                            amt,
+                            isDebit,
+                            category.trim().ifBlank { dominantCat ?: "Other" },
+                            pushRemote,
+                            effectiveSplits
+                        )
                     }
                 }
             ) { Text("Save") }

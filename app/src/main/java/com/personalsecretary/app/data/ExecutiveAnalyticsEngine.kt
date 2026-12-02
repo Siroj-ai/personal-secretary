@@ -67,11 +67,13 @@ object ExecutiveAnalyticsEngine {
         var tobaccoAlcohol30d = 0.0
         for (tx in txns30d) {
             if (tx.debit <= 0.0) continue
-            val cat = tx.category.ifBlank { "Uncategorized" }
-            val prev = catMap[cat] ?: (0.0 to 0)
-            catMap[cat] = (prev.first + tx.debit) to (prev.second + 1)
-            if (isTobaccoOrAlcoholCategory(cat)) {
-                tobaccoAlcohol30d += tx.debit
+            for (part in tx.effectiveDebitParts()) {
+                val cat = part.category.ifBlank { "Uncategorized" }
+                val prev = catMap[cat] ?: (0.0 to 0)
+                catMap[cat] = (prev.first + part.amount) to (prev.second + 1)
+                if (isTobaccoOrAlcoholCategory(cat)) {
+                    tobaccoAlcohol30d += part.amount
+                }
             }
         }
         val todaySpend = DayBookParserAndHygiene.round2(
@@ -82,10 +84,11 @@ object ExecutiveAnalyticsEngine {
         )
         val last7Start = today.minusDays(6).format(isoFmt)
         val tobaccoAlcohol7d = DayBookParserAndHygiene.round2(
-            debitTxns.filter {
-                it.dateIso >= last7Start && it.dateIso != "0000-00-00" &&
-                    it.debit > 0.0 && isTobaccoOrAlcoholCategory(it.category)
-            }.sumOf { it.debit }
+            debitTxns
+                .filter { it.dateIso >= last7Start && it.dateIso != "0000-00-00" && it.debit > 0.0 }
+                .flatMap { it.effectiveDebitParts() }
+                .filter { isTobaccoOrAlcoholCategory(it.category) }
+                .sumOf { it.amount }
         )
         val recent14Start = today.minusDays(13).format(isoFmt)
         val uncategorizedRecent = debitTxns.filter {
@@ -147,14 +150,17 @@ object ExecutiveAnalyticsEngine {
                 )
             }
 
-        // All-time debit category breakdown matching Google Sheets Category distribution
+        // All-time debit category breakdown matching Google Sheets Category distribution & bulk splits
         val allCatMap = LinkedHashMap<String, Pair<Double, Int>>()
         var allTimeDebitTotal = 0.0
         for (tx in debitTxns) {
             if (tx.debit > 0.0) {
-                allTimeDebitTotal += tx.debit
-                val prev = allCatMap[tx.category] ?: (0.0 to 0)
-                allCatMap[tx.category] = (prev.first + tx.debit) to (prev.second + 1)
+                for (part in tx.effectiveDebitParts()) {
+                    allTimeDebitTotal += part.amount
+                    val cat = part.category.ifBlank { "Uncategorized" }
+                    val prev = allCatMap[cat] ?: (0.0 to 0)
+                    allCatMap[cat] = (prev.first + part.amount) to (prev.second + 1)
+                }
             }
         }
         val allTimeCategories = allCatMap.entries
@@ -371,13 +377,14 @@ object ExecutiveAnalyticsEngine {
             val debitRows = dayRows.filter { it.debit > 0.0 }
             val totalSpend = DayBookParserAndHygiene.round2(debitRows.sumOf { it.debit })
             val totalIncome = DayBookParserAndHygiene.round2(dayRows.sumOf { it.credit })
-            val topCategory = debitRows
+            val dayParts = debitRows.flatMap { it.effectiveDebitParts() }
+            val topCategory = dayParts
                 .groupBy { it.category.ifBlank { "Uncategorized" } }
-                .maxByOrNull { (_, list) -> list.sumOf { it.debit } }
+                .maxByOrNull { (_, list) -> list.sumOf { it.amount } }
                 ?.key
                 .orEmpty()
             val tobaccoSpend = DayBookParserAndHygiene.round2(
-                debitRows.filter { isTobaccoOrAlcoholCategory(it.category) }.sumOf { it.debit }
+                dayParts.filter { isTobaccoOrAlcoholCategory(it.category) }.sumOf { it.amount }
             )
             val uncatCount = dayRows.count {
                 it.category.equals("Uncategorized", ignoreCase = true) && (it.debit > 0.0 || it.credit > 0.0)
@@ -776,6 +783,15 @@ object ExecutiveAnalyticsEngine {
         }
         sb.appendLine()
         sb.appendLine("[1. FINANCIAL HEALTH - DAY BOOK (DEDUPLICATED)]")
+        if (userQuery.isNotBlank()) {
+            LedgerQueryEngine.tryAnswerQuery(userQuery, recentTransactions, c, today)?.let { lq ->
+                sb.appendLine(
+                    "- EXACT LEDGER QUERY MATCH (${lq.subjectLabel} · ${lq.periodLabel}): Total ${formatMoney(c, lq.totalAmount)} across ${lq.entryCount} entries" +
+                        (lq.coverageNote?.let { " | $it" }.orEmpty()) +
+                        (lq.comparisonNote?.let { " | $it" }.orEmpty())
+                )
+            }
+        }
         sb.appendLine("- Liquid Debit Balance: ${formatMoney(c, snapshot.debitBalance)} | Credit Card: ${formatMoney(c, snapshot.creditCardBalance)} | Investable Surplus (after CC & monthly buffer): ${formatMoney(c, snapshot.investableSurplus)}")
         if (snapshot.ssfSummary.refundableAmount > 0) {
             val ssf = snapshot.ssfSummary
@@ -1093,6 +1109,11 @@ object ExecutiveAnalyticsEngine {
     ): String {
         val q = userQuery.lowercase(Locale.US)
         val c = profile.currencySymbol
+        val ledgerQuery = LedgerQueryEngine.tryAnswerQuery(userQuery, transactions, c, today)
+        if (ledgerQuery != null) {
+            return if (ledgerQuery.exactOnlyMode) ledgerQuery.conciseAnswer else ledgerQuery.verifiedDetailsBlock
+        }
+
         val matchesSpecificDomain = isSsfLoanQuery(userQuery, recentContextHint, snapshot) || listOf(
             "daily expense", "daily spend", "day by day", "daily plan",
             "yesterday", "today's spend", "spent today", "spend today",
@@ -1139,8 +1160,9 @@ object ExecutiveAnalyticsEngine {
         if (raw.isBlank()) return raw
         var out = raw
 
-        // 1. Fix stuttered ISO dates like 2026-1111-25 or 202026-11-25
+        // 1. Fix stuttered ISO dates & stuttered 5-digit years like 202026, 12026, 12025
         out = out.replace(Regex("\\b202026\\b"), "2026")
+        out = out.replace(Regex("\\b\\d(202[0-9])\\b"), "$1")
         out = out.replace(Regex("\\b(20\\d{2})-111+-(0?\\d|[12]\\d|3[01])\\b"), "$1-11-$2")
         out = out.replace(Regex("\\b(20\\d{2})-122+-(0?\\d|[12]\\d|3[01])\\b"), "$1-12-$2")
         out = out.replace(Regex("\\b(20\\d{2})-00+(\\d)-(0?\\d|[12]\\d|3[01])\\b"), "$1-0$2-$3")
@@ -1257,6 +1279,16 @@ object ExecutiveAnalyticsEngine {
                 }
             }
         }
+        // 5. Strip GPU FP16 stray decimal/number garbage attached directly to English words
+        //    (e.g. "expenditure.000.0 total" -> "expenditure total", "cap.67 target.6.7" -> "cap target",
+        //    "that.17% of" -> "that of", "300-day average" -> "30-day average")
+        out = out.replace(Regex("([A-Za-z]{2,})\\.\\d+(?:\\.\\d+)*(%)?"), "$1")
+        out = out.replace(Regex("\\b300(\\s*-?\\s*days?\\b)", RegexOption.IGNORE_CASE), "30$1")
+        if (referenceText.contains("30-day", ignoreCase = true) || referenceText.contains("30 days", ignoreCase = true)) {
+            if (!referenceText.contains("3-day", ignoreCase = true)) {
+                out = out.replace(Regex("\\b3(-day\\s+spending\\b)", RegexOption.IGNORE_CASE), "30$1")
+            }
+        }
         return out
     }
 
@@ -1368,6 +1400,10 @@ object ExecutiveAnalyticsEngine {
     ): String {
         val q = userQuery.lowercase(Locale.US)
         val c = profile.currencySymbol
+        val ledgerMatch = LedgerQueryEngine.tryAnswerQuery(userQuery, transactions, c, today)
+        if (ledgerMatch != null) {
+            return if (ledgerMatch.exactOnlyMode) ledgerMatch.conciseAnswer else ledgerMatch.verifiedDetailsBlock
+        }
         val ssfMatch = isSsfLoanQuery(userQuery, recentContextHint, snapshot)
         return when {
             ssfMatch -> {

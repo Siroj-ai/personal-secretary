@@ -24,6 +24,7 @@ import com.personalsecretary.app.data.ExecutiveSnapshot
 import com.personalsecretary.app.data.FinancialHygieneReport
 import com.personalsecretary.app.data.HealthVitalsSummary
 import com.personalsecretary.app.data.InsightSeverity
+import com.personalsecretary.app.data.LedgerQueryEngine
 import com.personalsecretary.app.data.NepalMarketSnapshot
 import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
@@ -36,6 +37,7 @@ import com.personalsecretary.app.data.TaskCategory
 import com.personalsecretary.app.data.TaskPriority
 import com.personalsecretary.app.data.TaskRecurrence
 import com.personalsecretary.app.data.TransactionRecord
+import com.personalsecretary.app.data.TransactionSplitItem
 import com.personalsecretary.app.health.OnePlusStepTracker
 import com.personalsecretary.app.health.StepPermissionStatus
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
@@ -535,23 +537,47 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun updateTransactionDetails(txId: String, newDescription: String, newCategory: String) {
+    fun updateTransactionDetails(
+        txId: String,
+        newDescription: String,
+        newCategory: String,
+        splits: List<TransactionSplitItem> = emptyList()
+    ) {
         viewModelScope.launch {
             val existing = _uiState.value.transactions.firstOrNull { it.id == txId }
-            val cleanDesc = newDescription.trim().ifBlank { existing?.normalizedDescription.orEmpty() }
-            val cleanCat = newCategory.trim().ifBlank { "Uncategorized" }
+            val cleanDesc = DayBookParserAndHygiene.stripSplitTag(
+                newDescription.trim().ifBlank { existing?.normalizedDescription.orEmpty() }
+            )
+            val validSplits = splits.filter { it.amount > 0.0 }
+            val dominantSplitCat = validSplits
+                .groupBy { it.category.ifBlank { "Other" } }
+                .maxByOrNull { (_, list) -> list.sumOf { it.amount } }
+                ?.key
+            val cleanCat = when {
+                newCategory.trim().isNotBlank() &&
+                    !newCategory.equals("Uncategorized", ignoreCase = true) -> newCategory.trim()
+                dominantSplitCat != null -> dominantSplitCat
+                else -> "Uncategorized"
+            }
 
-            database.updateTransactionDetails(txId, cleanDesc, cleanCat)
+            database.updateTransactionDetails(
+                txId = txId,
+                newDescription = cleanDesc,
+                newCategory = cleanCat,
+                splits = validSplits,
+                txFingerprint = existing?.fingerprintKey()
+            )
             val updated = database.loadTransactions()
             val scriptUrl = _uiState.value.profile.appsScriptUrl
             val shouldSyncRemote = existing != null && scriptUrl.startsWith("https://")
+            val splitSuffix = if (validSplits.isNotEmpty()) " (${validSplits.size} split items)" else ""
             _uiState.update {
                 it.copy(
                     transactions = updated,
                     statusToast = if (shouldSyncRemote) {
-                        "Saved '$cleanCat' locally — syncing to Google Sheets..."
+                        "Saved '$cleanCat'$splitSuffix locally — syncing to Google Sheets..."
                     } else {
-                        "Updated entry as '$cleanCat'."
+                        "Updated entry as '$cleanCat'$splitSuffix."
                     }
                 )
             }
@@ -559,6 +585,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
 
             if (existing != null && scriptUrl.startsWith("https://")) {
                 val sheetName = if (existing.accountType == AccountType.CREDIT) "Credit Card" else "Debit Card"
+                val remoteDesc = DayBookParserAndHygiene.encodeSplitDescription(cleanDesc, validSplits)
                 val res = syncClient.postTransactionUpdateToAppsScript(
                     rawUrl = scriptUrl,
                     sheetName = sheetName,
@@ -566,11 +593,11 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     debit = existing.debit,
                     credit = existing.credit,
                     balance = existing.balance,
-                    newDescription = cleanDesc,
+                    newDescription = remoteDesc,
                     newCategory = cleanCat
                 )
                 res.onSuccess { msg ->
-                    _uiState.update { it.copy(statusToast = "$msg ('$cleanCat').") }
+                    _uiState.update { it.copy(statusToast = "$msg ('$cleanCat'$splitSuffix).") }
                 }.onFailure { err ->
                     _uiState.update {
                         it.copy(statusToast = "Saved locally; Sheet sync note: ${err.localizedMessage}")
@@ -624,6 +651,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     abbreviations = bundle.abbreviations,
                     hygiene = bundle.hygieneReport
                 )
+                val mergedTransactions = database.loadTransactions()
                 lastDayBookSyncMillis = System.currentTimeMillis()
                 ssfCache = bundle.ssfSummary
                 earningsCache = bundle.earnings
@@ -631,7 +659,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 val label = if (silent) "Auto-synced" else "Synced"
                 _uiState.update {
                     it.copy(
-                        transactions = bundle.transactions,
+                        transactions = mergedTransactions,
                         isSyncingFinances = false,
                         syncStatusMessage = "$label ${bundle.hygieneReport.uniqueDebitRows} unique rows (${bundle.hygieneReport.duplicatesRemoved} duplicates filtered).",
                         statusToast = if (silent) it.statusToast else "Day Book synced cleanly."
@@ -670,12 +698,13 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     abbreviations = bundle.abbreviations,
                     hygiene = bundle.hygieneReport
                 )
+                val mergedTransactions = database.loadTransactions()
                 ssfCache = bundle.ssfSummary
                 earningsCache = bundle.earnings
                 hygieneCache = bundle.hygieneReport
                 _uiState.update {
                     it.copy(
-                        transactions = bundle.transactions,
+                        transactions = mergedTransactions,
                         isSyncingFinances = false,
                         syncStatusMessage = "Imported ${bundle.hygieneReport.uniqueDebitRows} unique rows (${bundle.hygieneReport.duplicatesRemoved} duplicates removed).",
                         statusToast = "Spreadsheet imported successfully."
@@ -698,7 +727,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         amount: Double,
         isDebit: Boolean,
         category: String,
-        pushRemote: Boolean
+        pushRemote: Boolean,
+        splits: List<TransactionSplitItem> = emptyList()
     ) {
         viewModelScope.launch {
             val today = LocalDate.now()
@@ -708,10 +738,16 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             val nextBal = DayBookParserAndHygiene.round2(if (isDebit) currentBal - amount else currentBal + amount)
             val txId = "local_${UUID.randomUUID().toString().take(8)}"
 
+            val cleanBaseDesc = DayBookParserAndHygiene.stripSplitTag(description)
+            val validSplits = if (isDebit) splits.filter { it.amount > 0.0 } else emptyList()
             val abbrev = database.loadAbbreviations().ifEmpty { DayBookParserAndHygiene.defaultAbbreviations() }
-            val normalized = DayBookParserAndHygiene.normalizeDescription(description, abbrev)
+            val normalized = DayBookParserAndHygiene.normalizeDescription(cleanBaseDesc, abbrev)
+            val dominantSplitCat = validSplits
+                .groupBy { it.category.ifBlank { "Other" } }
+                .maxByOrNull { (_, list) -> list.sumOf { it.amount } }
+                ?.key
             val resolvedCat = category.ifBlank {
-                DayBookParserAndHygiene.inferCategory(normalized, if (isDebit) amount else 0.0, if (!isDebit) amount else 0.0)
+                dominantSplitCat ?: DayBookParserAndHygiene.inferCategory(normalized, if (isDebit) amount else 0.0, if (!isDebit) amount else 0.0)
             }
 
             val record = TransactionRecord(
@@ -719,26 +755,29 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 accountType = AccountType.DEBIT,
                 dateIso = iso,
                 rawDate = sheetDate,
-                description = description,
+                description = cleanBaseDesc,
                 normalizedDescription = normalized,
                 debit = if (isDebit) amount else 0.0,
                 credit = if (!isDebit) amount else 0.0,
                 balance = nextBal,
-                category = resolvedCat
+                category = resolvedCat,
+                splits = validSplits
             )
             database.appendSingleTransaction(record)
             val updated = database.loadTransactions()
             hygieneCache = hygieneCache.copy(uniqueDebitRows = updated.count { it.accountType == AccountType.DEBIT })
-            _uiState.update { it.copy(transactions = updated, statusToast = "Transaction saved locally.") }
+            val splitMsg = if (validSplits.isNotEmpty()) " (${validSplits.size} split items)" else ""
+            _uiState.update { it.copy(transactions = updated, statusToast = "Transaction$splitMsg saved locally.") }
             recomputeSnapshot()
 
             val scriptUrl = _uiState.value.profile.appsScriptUrl
             if (pushRemote && scriptUrl.startsWith("https://")) {
+                val remoteDesc = DayBookParserAndHygiene.encodeSplitDescription(cleanBaseDesc, validSplits)
                 val res = syncClient.postTransactionToAppsScript(
                     rawUrl = scriptUrl,
                     sheetName = "Debit Card",
                     dateDisplay = sheetDate,
-                    description = description,
+                    description = remoteDesc,
                     amount = amount,
                     isDebit = isDebit,
                     newBalance = nextBal,
@@ -746,7 +785,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     requestId = txId
                 )
                 res.onSuccess {
-                    _uiState.update { it.copy(statusToast = "Saved locally and pushed to Day Book.") }
+                    _uiState.update { it.copy(statusToast = "Saved locally and pushed to Day Book$splitMsg.") }
                 }.onFailure { err ->
                     _uiState.update { it.copy(statusToast = err.localizedMessage) }
                 }
@@ -1009,6 +1048,11 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             val recentContextHint = updatedHistory.dropLast(1).takeLast(3).joinToString(" ") { m ->
                 m.content.take(260)
             }
+            val ledgerQueryMatch = LedgerQueryEngine.tryAnswerQuery(
+                userQuery = trimmed,
+                transactions = st.transactions,
+                currency = st.profile.currencySymbol
+            )
             val verifiedFacts = ExecutiveAnalyticsEngine.buildVerifiedFactsBlock(
                 userQuery = trimmed,
                 snapshot = st.snapshot,
@@ -1017,6 +1061,27 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 recentContextHint = recentContextHint
             )
             try {
+                // Honor explicit "exact amount only / no other details" requests directly from verified ledger math!
+                if (ledgerQueryMatch != null && ledgerQueryMatch.exactOnlyMode) {
+                    val exactMsg = ChatMessage(
+                        id = "a_${UUID.randomUUID().toString().take(8)}",
+                        role = ChatRole.ASSISTANT,
+                        content = ledgerQueryMatch.conciseAnswer,
+                        engineTag = "Verified Exact Ledger"
+                    )
+                    database.saveChatMessage(exactMsg)
+                    _uiState.update {
+                        it.copy(
+                            chatMessages = it.chatMessages + exactMsg,
+                            isGeneratingChat = false,
+                            isThinkingChat = false,
+                            streamingReply = ""
+                        )
+                    }
+                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(exactMsg.content)
+                    return@launch
+                }
+
                 if (st.engineState.isReady) {
                     val verifiedHeader = "**Verified Figures**\n$verifiedFacts\n\n**${st.profile.secretaryName}'s Advice**\n"
                     _uiState.update { it.copy(streamingReply = verifiedHeader) }
@@ -1037,12 +1102,20 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     val groundedPrompt = buildString {
                         appendLine("Client question: $trimmed")
                         appendLine()
-                        if (isCustomSsfPlan) {
-                            appendLine("IMPORTANT: The client's EXACT custom SSF payoff plan (monthly payment, payoff date, interest, and Ashad-end check) is ALREADY calculated and displayed at the top of VERIFIED FIGURES below. NEVER say the plan is missing or ask to confirm before calculating. Do NOT write Rs. amounts, percentages, ISO dates, or numeric month/year counts in your reply — give 2–3 crisp qualitative executive takeaways on cash-flow ease vs. extra cumulative interest and concrete next actions:")
-                        } else {
-                            appendLine("IMPORTANT: The exact VERIFIED FIGURES block below is ALREADY shown to the client right above your reply. Do NOT write Rs. amounts, percentages, ISO dates, or numeric month/year counts in your reply — refer to them naturally and provide ONLY 2–4 crisp qualitative executive insights and concrete next actions:")
+                        when {
+                            ledgerQueryMatch != null -> {
+                                appendLine("IMPORTANT: The exact verified ledger breakdown for '${ledgerQueryMatch.subjectLabel}' in '${ledgerQueryMatch.periodLabel}' (exact total, entry count, data coverage, and matching rows) is ALREADY shown right above your reply.")
+                                appendLine("STRICT RULE: NEVER say data is missing, and write ZERO digits, ZERO Rs. amounts, and ZERO calendar years in your reply — refer to 'the verified total above', 'last year', 'this year', or 'recent entries', and give ONLY 2–3 brief qualitative executive takeaways strictly about '${ledgerQueryMatch.subjectLabel}' plus 1–2 concrete next actions.")
+                            }
+                            isCustomSsfPlan -> {
+                                appendLine("IMPORTANT: The client's EXACT custom SSF payoff plan (monthly payment, payoff date, interest, and Ashad-end check) is ALREADY calculated and displayed at the top of VERIFIED FIGURES below. NEVER say the plan is missing or ask to confirm before calculating. Do NOT write Rs. amounts, percentages, ISO dates, or numeric month/year counts in your reply — give 2–3 crisp qualitative executive takeaways on cash-flow ease vs. extra cumulative interest and concrete next actions:")
+                                appendLine(verifiedFacts.take(1250))
+                            }
+                            else -> {
+                                appendLine("IMPORTANT: The exact VERIFIED FIGURES block below is ALREADY shown to the client right above your reply. Do NOT write Rs. amounts, percentages, ISO dates, or numeric month/year counts in your reply — refer to them naturally and provide ONLY 2–4 crisp qualitative executive insights and concrete next actions:")
+                                appendLine(verifiedFacts.take(1250))
+                            }
                         }
-                        appendLine(verifiedFacts.take(1250))
                     }
                     val result = gemmaEngine.generateConsultation(
                         profile = st.profile,

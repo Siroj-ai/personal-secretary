@@ -363,11 +363,11 @@ private fun PersonalSecretaryAppRoot(
                     onSyncNow = { viewModel.syncDayBook() },
                     onRefreshMarket = { viewModel.refreshNepalMarket(silent = false) },
                     onRunSmartAlertsNow = { viewModel.triggerSmartAlertsNow() },
-                    onAddTransaction = { desc, amt, isDebit, cat, pushRemote ->
-                        viewModel.addManualTransaction(desc, amt, isDebit, cat, pushRemote)
+                    onAddTransaction = { desc, amt, isDebit, cat, pushRemote, splits ->
+                        viewModel.addManualTransaction(desc, amt, isDebit, cat, pushRemote, splits)
                     },
-                    onUpdateTransaction = { txId, desc, cat ->
-                        viewModel.updateTransactionDetails(txId, desc, cat)
+                    onUpdateTransaction = { txId, desc, cat, splits ->
+                        viewModel.updateTransactionDetails(txId, desc, cat, splits)
                     },
                     onUpdateSsfPlan = { targetMonths, lumpSum, loanRatePct, savingsRatePct ->
                         viewModel.updateSsfPlanPreferences(

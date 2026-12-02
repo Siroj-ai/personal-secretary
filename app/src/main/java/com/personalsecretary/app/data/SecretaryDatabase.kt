@@ -37,11 +37,13 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                 auto_categorized INTEGER NOT NULL,
                 is_balance_anomaly INTEGER NOT NULL,
                 balance_diff REAL NOT NULL,
-                sort_order INTEGER NOT NULL
+                sort_order INTEGER NOT NULL,
+                splits_json TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX idx_tx_account_date ON transactions(account_type, date_iso)")
+        createTransactionSplitsTable(db)
 
         db.execSQL(
             """
@@ -105,6 +107,24 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 3) {
             createEmailAlertsTable(db)
         }
+        if (oldVersion < 4) {
+            runCatching {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN splits_json TEXT NOT NULL DEFAULT ''")
+            }
+            createTransactionSplitsTable(db)
+        }
+    }
+
+    private fun createTransactionSplitsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS transaction_splits (
+                tx_fingerprint TEXT PRIMARY KEY,
+                splits_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createEmailAlertsTable(db: SQLiteDatabase) {
@@ -185,8 +205,34 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         val db = writableDatabase
         db.beginTransaction()
         try {
+            // Preserve local bulk split breakdowns across full Google Sheets sync refreshes
+            val savedSplitsByFp = HashMap<String, List<TransactionSplitItem>>()
+            db.rawQuery("SELECT tx_fingerprint, splits_json FROM transaction_splits", null).use { c ->
+                while (c.moveToNext()) {
+                    val fp = c.getString(0)
+                    val raw = c.getString(1)
+                    val parsed = decodeSplitsJson(raw)
+                    if (parsed.isNotEmpty()) savedSplitsByFp[fp] = parsed
+                }
+            }
+
             db.delete("transactions", null, null)
             transactions.forEachIndexed { index, tx ->
+                val fp = tx.fingerprintKey()
+                val effectiveSplits = if (tx.splits.isNotEmpty()) {
+                    tx.splits
+                } else {
+                    savedSplitsByFp[fp].orEmpty()
+                }
+                val splitsJsonStr = encodeSplitsJson(effectiveSplits)
+                if (effectiveSplits.isNotEmpty()) {
+                    val scv = ContentValues().apply {
+                        put("tx_fingerprint", fp)
+                        put("splits_json", splitsJsonStr)
+                        put("updated_at", System.currentTimeMillis())
+                    }
+                    db.insertWithOnConflict("transaction_splits", null, scv, SQLiteDatabase.CONFLICT_REPLACE)
+                }
                 val cv = ContentValues().apply {
                     put("id", tx.id)
                     put("account_type", tx.accountType.name)
@@ -202,6 +248,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                     put("is_balance_anomaly", if (tx.isBalanceAnomaly) 1 else 0)
                     put("balance_diff", tx.balanceDiff)
                     put("sort_order", index)
+                    put("splits_json", splitsJsonStr)
                 }
                 db.insertWithOnConflict("transactions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -240,23 +287,50 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             put("is_balance_anomaly", if (tx.isBalanceAnomaly) 1 else 0)
             put("balance_diff", tx.balanceDiff)
             put("sort_order", nextSort)
+            put("splits_json", encodeSplitsJson(tx.splits))
         }
         db.insertWithOnConflict("transactions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        if (tx.splits.isNotEmpty()) {
+            val scv = ContentValues().apply {
+                put("tx_fingerprint", tx.fingerprintKey())
+                put("splits_json", encodeSplitsJson(tx.splits))
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("transaction_splits", null, scv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
     }
 
     suspend fun updateTransactionDetails(
         txId: String,
         newDescription: String,
-        newCategory: String
+        newCategory: String,
+        splits: List<TransactionSplitItem> = emptyList(),
+        txFingerprint: String? = null
     ) = withContext(Dispatchers.IO) {
-        val cleanDesc = newDescription.trim()
+        val cleanDesc = DayBookParserAndHygiene.stripSplitTag(newDescription)
+        val validSplits = splits.filter { it.amount > 0.0 }
+        val splitsJsonStr = encodeSplitsJson(validSplits)
+        val db = writableDatabase
         val cv = ContentValues().apply {
             put("description", cleanDesc)
             put("normalized_description", cleanDesc)
             put("category", newCategory.trim().ifBlank { "Uncategorized" })
             put("auto_categorized", 0)
+            put("splits_json", splitsJsonStr)
         }
-        writableDatabase.update("transactions", cv, "id = ?", arrayOf(txId))
+        db.update("transactions", cv, "id = ?", arrayOf(txId))
+        if (!txFingerprint.isNullOrBlank()) {
+            if (validSplits.isNotEmpty()) {
+                val scv = ContentValues().apply {
+                    put("tx_fingerprint", txFingerprint)
+                    put("splits_json", splitsJsonStr)
+                    put("updated_at", System.currentTimeMillis())
+                }
+                db.insertWithOnConflict("transaction_splits", null, scv, SQLiteDatabase.CONFLICT_REPLACE)
+            } else {
+                db.delete("transaction_splits", "tx_fingerprint = ?", arrayOf(txFingerprint))
+            }
+        }
     }
 
     /**
@@ -338,7 +412,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
     suspend fun loadTransactions(): List<TransactionRecord> = withContext(Dispatchers.IO) {
         val out = mutableListOf<TransactionRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, account_type, date_iso, raw_date, description, normalized_description, debit, credit, balance, category, auto_categorized, is_balance_anomaly, balance_diff FROM transactions ORDER BY sort_order ASC",
+            "SELECT id, account_type, date_iso, raw_date, description, normalized_description, debit, credit, balance, category, auto_categorized, is_balance_anomaly, balance_diff, splits_json FROM transactions ORDER BY sort_order ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -355,11 +429,22 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                     category = c.getString(9),
                     autoCategorized = c.getInt(10) == 1,
                     isBalanceAnomaly = c.getInt(11) == 1,
-                    balanceDiff = c.getDouble(12)
+                    balanceDiff = c.getDouble(12),
+                    splits = decodeSplitsJson(c.getString(13))
                 )
             }
         }
         out
+    }
+
+    private fun encodeSplitsJson(splits: List<TransactionSplitItem>): String {
+        val valid = splits.filter { it.amount > 0.0 }
+        return if (valid.isEmpty()) "" else json.encodeToString(valid)
+    }
+
+    private fun decodeSplitsJson(raw: String?): List<TransactionSplitItem> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { json.decodeFromString<List<TransactionSplitItem>>(raw) }.getOrDefault(emptyList())
     }
 
     suspend fun loadSsfSummary(): SsfSummary = withContext(Dispatchers.IO) {
@@ -612,6 +697,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         db.beginTransaction()
         try {
             db.delete("transactions", null, null)
+            db.delete("transaction_splits", null, null)
             db.delete("daily_steps", null, null)
             db.delete("mental_checkins", null, null)
             db.delete("chat_messages", null, null)
@@ -647,7 +733,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "personal_secretary.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
         private const val KEY_PROFILE = "profile_v1"
         private const val KEY_SSF = "ssf_v1"
         private const val KEY_EARNINGS = "earnings_v1"

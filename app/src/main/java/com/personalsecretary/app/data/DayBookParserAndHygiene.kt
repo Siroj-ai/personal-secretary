@@ -27,6 +27,59 @@ object DayBookParserAndHygiene {
     private val json = Json { ignoreUnknownKeys = true }
     private val isoFormatter = DateTimeFormatter.ISO_LOCAL_DATE
 
+    private val splitBlockRegex = Regex("\\s*\\[Split:\\s*([^\\]]+)\\]\\s*$", RegexOption.IGNORE_CASE)
+    private val splitPartRegex = Regex("^(.*?)\\s*\\(([^)]+)\\)\\s*([0-9,]+(?:\\.[0-9]+)?)$")
+
+    fun stripSplitTag(rawDesc: String): String =
+        rawDesc.replace(splitBlockRegex, "").trim()
+
+    fun extractSplitsFromDescription(rawDesc: String): Pair<String, List<TransactionSplitItem>> {
+        val m = splitBlockRegex.find(rawDesc) ?: return rawDesc.trim() to emptyList()
+        val baseDesc = rawDesc.removeRange(m.range).trim()
+        val body = m.groupValues[1]
+        val items = body.split(";")
+            .mapNotNull { part ->
+                val trimmed = part.trim()
+                val pm = splitPartRegex.find(trimmed) ?: return@mapNotNull null
+                val label = pm.groupValues[1].trim()
+                val cat = pm.groupValues[2].trim().ifBlank { "Other" }
+                val amt = pm.groupValues[3].replace(",", "").toDoubleOrNull() ?: return@mapNotNull null
+                if (amt <= 0.0) return@mapNotNull null
+                TransactionSplitItem(label = label, category = cat, amount = round2(amt))
+            }
+        return baseDesc to items
+    }
+
+    fun encodeSplitDescription(baseDesc: String, splits: List<TransactionSplitItem>): String {
+        val cleanBase = stripSplitTag(baseDesc)
+        val valid = splits.filter { it.amount > 0.0 }
+        if (valid.isEmpty()) return cleanBase
+        val encodedParts = valid.joinToString("; ") { item ->
+            val cleanLabel = item.label
+                .replace("[", "")
+                .replace("]", "")
+                .replace(";", ",")
+                .replace("(", "")
+                .replace(")", "")
+                .trim()
+            val cleanCat = item.category
+                .replace("[", "")
+                .replace("]", "")
+                .replace(";", ",")
+                .replace("(", "")
+                .replace(")", "")
+                .trim()
+                .ifBlank { "Other" }
+            val amtStr = if (abs(item.amount - item.amount.toLong().toDouble()) < 0.005) {
+                item.amount.toLong().toString()
+            } else {
+                String.format(Locale.US, "%.2f", item.amount)
+            }
+            if (cleanLabel.isNotBlank()) "$cleanLabel ($cleanCat) $amtStr" else "($cleanCat) $amtStr"
+        }
+        return if (cleanBase.isNotBlank()) "$cleanBase [Split: $encodedParts]" else "[Split: $encodedParts]"
+    }
+
     fun stripBomAndWhitespace(raw: String): String =
         raw.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
 
@@ -166,7 +219,8 @@ object DayBookParserAndHygiene {
                 "${accountType.name}|$dateIso|${desc.lowercase(Locale.US)}|${toCents(debit)}|${toCents(credit)}|${toCents(balance)}"
             }
 
-            val normalizedDesc = normalizeDescription(desc, abbreviations)
+            val (baseRawDesc, parsedSplits) = extractSplitsFromDescription(desc)
+            val normalizedDesc = normalizeDescription(baseRawDesc, abbreviations)
             val inferred = inferCategory(normalizedDesc, debit, credit)
             val (resolvedCategory, wasAutoCat) = when {
                 // Honor explicit Google Sheets Column F Category verbatim when populated
@@ -177,9 +231,13 @@ object DayBookParserAndHygiene {
                         sheetCat to false
                     }
                 }
+                parsedSplits.isNotEmpty() -> {
+                    val dominant = parsedSplits.groupBy { it.category }.maxByOrNull { (_, items) -> items.sumOf { it.amount } }?.key
+                    (dominant ?: inferred) to false
+                }
                 else -> inferred to true
             }
-            val score = rowRichnessScore(desc, sheetCat)
+            val score = rowRichnessScore(desc, sheetCat) + if (parsedSplits.isNotEmpty()) 50 else 0
 
             val existing = seenKeys[dedupKey]
             if (existing != null) {
@@ -187,16 +245,21 @@ object DayBookParserAndHygiene {
                 val prevScore = seenRawScores[dedupKey] ?: 0
                 if (score > prevScore) {
                     seenKeys[dedupKey] = existing.copy(
-                        description = desc,
+                        description = baseRawDesc,
                         normalizedDescription = normalizedDesc,
                         category = resolvedCategory,
-                        autoCategorized = wasAutoCat
+                        autoCategorized = wasAutoCat,
+                        splits = parsedSplits.ifEmpty { existing.splits }
                     )
                     seenRawScores[dedupKey] = score
                 } else if ((existing.category.isBlank() || existing.category.equals("Uncategorized", ignoreCase = true) || existing.category.equals("Other", ignoreCase = true)) &&
                     sheetCat.isNotBlank() && !sheetCat.equals("Other", ignoreCase = true) && !sheetCat.equals("Uncategorized", ignoreCase = true)
                 ) {
-                    seenKeys[dedupKey] = existing.copy(category = resolvedCategory, autoCategorized = wasAutoCat)
+                    seenKeys[dedupKey] = existing.copy(
+                        category = resolvedCategory,
+                        autoCategorized = wasAutoCat,
+                        splits = existing.splits.ifEmpty { parsedSplits }
+                    )
                 }
                 continue
             }
@@ -208,13 +271,14 @@ object DayBookParserAndHygiene {
                 accountType = accountType,
                 dateIso = dateIso,
                 rawDate = rawDate,
-                description = desc,
+                description = baseRawDesc,
                 normalizedDescription = normalizedDesc,
                 debit = debit,
                 credit = credit,
                 balance = balance,
                 category = resolvedCategory,
-                autoCategorized = wasAutoCat
+                autoCategorized = wasAutoCat,
+                splits = parsedSplits
             )
             seenRawScores[dedupKey] = score
         }

@@ -10,6 +10,13 @@ enum class AccountType {
 }
 
 @Serializable
+data class TransactionSplitItem(
+    val label: String = "",
+    val category: String = "Other",
+    val amount: Double = 0.0
+)
+
+@Serializable
 data class TransactionRecord(
     val id: String,
     val accountType: AccountType,
@@ -23,8 +30,44 @@ data class TransactionRecord(
     val category: String,
     val autoCategorized: Boolean = false,
     val isBalanceAnomaly: Boolean = false,
-    val balanceDiff: Double = 0.0
-)
+    val balanceDiff: Double = 0.0,
+    val splits: List<TransactionSplitItem> = emptyList()
+) {
+    val hasSplits: Boolean
+        get() = splits.isNotEmpty()
+
+    fun fingerprintKey(): String =
+        "${accountType.name}|$dateIso|${Math.round(debit * 100.0)}|${Math.round(credit * 100.0)}|${Math.round(balance * 100.0)}"
+
+    fun matchesCategory(targetCategory: String): Boolean =
+        category.equals(targetCategory, ignoreCase = true) ||
+            splits.any { it.category.equals(targetCategory, ignoreCase = true) }
+
+    fun effectiveDebitParts(): List<TransactionSplitItem> {
+        if (debit <= 0.0) return emptyList()
+        val cleanSplits = splits.filter { it.amount > 0.0 }
+        if (cleanSplits.isEmpty()) {
+            return listOf(
+                TransactionSplitItem(
+                    label = normalizedDescription.ifBlank { description },
+                    category = category.ifBlank { "Uncategorized" },
+                    amount = debit
+                )
+            )
+        }
+        val allocated = cleanSplits.sumOf { it.amount }
+        val remainder = DayBookParserAndHygiene.round2(debit - allocated)
+        return if (remainder >= 0.01) {
+            cleanSplits + TransactionSplitItem(
+                label = "${normalizedDescription.ifBlank { description }.ifBlank { "Bulk purchase" }} (remainder)",
+                category = category.ifBlank { "Other" },
+                amount = remainder
+            )
+        } else {
+            cleanSplits
+        }
+    }
+}
 
 @Serializable
 data class SsfSummary(
