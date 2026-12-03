@@ -48,6 +48,9 @@ import com.personalsecretary.app.schedule.DeviceCalendarReader
 import com.personalsecretary.app.schedule.TaskReminderScheduler
 import com.personalsecretary.app.update.OtaUpdateManager
 import com.personalsecretary.app.update.OtaUpdateState
+import com.personalsecretary.app.update.withAvailableRelease
+import com.personalsecretary.app.update.withDownloadFinished
+import com.personalsecretary.app.update.updateAndGetResult
 import com.personalsecretary.app.work.DailyBriefingWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1319,42 +1322,53 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         val profile = _uiState.value.profile
         if (_uiState.value.otaState.isChecking) return
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    otaState = it.otaState.copy(
-                        isChecking = true,
-                        statusMessage = if (silent) it.otaState.statusMessage else "Checking GitHub Releases..."
-                    )
-                )
-            }
-            val result = otaManager.checkForUpdate(
-                repoSlug = profile.githubRepo,
-                currentVersionName = BuildConfig.VERSION_NAME,
-                githubToken = profile.githubToken
-            )
-            result.onSuccess { release ->
+            try {
                 _uiState.update {
                     it.copy(
                         otaState = it.otaState.copy(
+                            isChecking = true,
+                            statusMessage = if (silent) it.otaState.statusMessage else "Checking GitHub Releases..."
+                        )
+                    )
+                }
+                val result = otaManager.checkForUpdate(
+                    repoSlug = profile.githubRepo,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    githubToken = profile.githubToken
+                )
+                result.onSuccess { release ->
+                    val needsInstallPermission = !otaManager.canRequestPackageInstalls()
+                    val staleCachedPath = _uiState.updateAndGetResult { current ->
+                        val oldOtaState = current.otaState
+                        val updatedOtaState = oldOtaState.withAvailableRelease(release).copy(
                             isChecking = false,
-                            availableRelease = release,
-                            needsInstallPermission = !otaManager.canRequestPackageInstalls(),
+                            needsInstallPermission = needsInstallPermission,
                             statusMessage = when {
                                 release != null -> "Update v${release.versionName} is ready (${release.apkSizeBytes / (1024L * 1024L)} MB)."
                                 !silent -> "You are on the latest version (v${BuildConfig.VERSION_NAME})."
                                 else -> null
                             }
                         )
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        otaState = it.otaState.copy(
-                            isChecking = false,
-                            statusMessage = if (silent) null else (err.localizedMessage ?: "Update check failed.")
+                        val stalePath = oldOtaState.downloadedApkPath
+                            .takeIf { it != updatedOtaState.downloadedApkPath }
+                        current.copy(otaState = updatedOtaState) to stalePath
+                    }
+                    otaManager.deleteCachedApk(staleCachedPath)
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            otaState = it.otaState.copy(
+                                isChecking = false,
+                                statusMessage = if (silent) null else (err.localizedMessage ?: "Update check failed.")
+                            )
                         )
-                    )
+                    }
+                }
+            } finally {
+                _uiState.update { current ->
+                    if (!current.otaState.isChecking) current else {
+                        current.copy(otaState = current.otaState.copy(isChecking = false))
+                    }
                 }
             }
         }
@@ -1367,71 +1381,139 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         val st = _uiState.value
         val release = st.otaState.availableRelease ?: return
         if (st.otaState.isDownloading) return
-
-        // If already downloaded this session, launch installer directly
-        val existingPath = st.otaState.downloadedApkPath
-        if (existingPath != null && File(existingPath).exists()) {
-            if (!otaManager.canRequestPackageInstalls()) {
-                _uiState.update {
-                    it.copy(
-                        otaState = it.otaState.copy(
-                            needsInstallPermission = true,
-                            statusMessage = "Enable 'Allow from this source' for Personal Secretary, then tap Install again."
-                        )
-                    )
-                }
-                onNeedInstallPermission()
-            } else {
-                onLaunchInstaller(File(existingPath))
-            }
-            return
-        }
+        val requestedReleaseIdentity = OtaUpdateManager.releaseIdentity(release)
 
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    otaState = it.otaState.copy(
-                        isDownloading = true,
-                        downloadProgress = 0f,
-                        statusMessage = "Downloading v${release.versionName}..."
-                    )
-                )
+            if (_uiState.value.otaState.availableRelease?.let { OtaUpdateManager.releaseIdentity(it) } != requestedReleaseIdentity) {
+                return@launch
             }
-            val res = otaManager.downloadReleaseApk(
-                release = release,
-                githubToken = st.profile.githubToken,
-                onProgress = { pct ->
-                    _uiState.update { cur ->
-                        cur.copy(otaState = cur.otaState.copy(downloadProgress = pct))
+
+            try {
+                val currentOtaState = _uiState.value.otaState
+                val existingPath = currentOtaState.downloadedApkPath
+                _uiState.update {
+                    it.copy(
+                        otaState = it.otaState.copy(
+                            isDownloading = true,
+                            statusMessage = if (existingPath != null) "Verifying downloaded APK..." else "Downloading v${release.versionName}..."
+                        )
+                    )
+                }
+
+                val cachedReleaseMatches = currentOtaState.downloadedApkReleaseIdentity == requestedReleaseIdentity
+                if (existingPath != null && cachedReleaseMatches &&
+                    otaManager.verifyCachedApk(File(existingPath), release)
+                ) {
+                    if (_uiState.value.otaState.availableRelease?.let { OtaUpdateManager.releaseIdentity(it) } != requestedReleaseIdentity) {
+                        return@launch
+                    }
+                    val canInstall = otaManager.canRequestPackageInstalls()
+                    _uiState.update {
+                        it.copy(
+                            otaState = it.otaState.copy(
+                                needsInstallPermission = !canInstall,
+                                statusMessage = if (canInstall) {
+                                    "Verified APK ready. Opening Android installer..."
+                                } else {
+                                    "Verified APK downloaded. Allow 'Install unknown apps' for Personal Secretary, then tap Install."
+                                }
+                            )
+                        )
+                    }
+                    if (canInstall) onLaunchInstaller(File(existingPath)) else onNeedInstallPermission()
+                    return@launch
+                }
+
+                if (existingPath != null) {
+                    otaManager.deleteCachedApk(existingPath)
+                    _uiState.update {
+                        it.copy(
+                            otaState = it.otaState.copy(
+                                downloadedApkPath = null,
+                                downloadedApkReleaseIdentity = null
+                            )
+                        )
                     }
                 }
-            )
-            res.onSuccess { apkFile ->
-                val canInstall = otaManager.canRequestPackageInstalls()
+
+                if (_uiState.value.otaState.availableRelease?.let { OtaUpdateManager.releaseIdentity(it) } != requestedReleaseIdentity) {
+                    return@launch
+                }
                 _uiState.update {
                     it.copy(
                         otaState = it.otaState.copy(
-                            isDownloading = false,
-                            downloadProgress = 1f,
-                            downloadedApkPath = apkFile.absolutePath,
-                            needsInstallPermission = !canInstall,
-                            statusMessage = if (canInstall) {
-                                "Verified APK ready. Opening Android installer..."
-                            } else {
-                                "Verified APK downloaded. Allow 'Install unknown apps' for Personal Secretary, then tap Install."
-                            }
+                            downloadProgress = 0f,
+                            statusMessage = "Downloading v${release.versionName}..."
                         )
                     )
                 }
-                if (canInstall) onLaunchInstaller(apkFile) else onNeedInstallPermission()
-            }.onFailure { err ->
+
+                val res = otaManager.downloadReleaseApk(
+                    release = release,
+                    githubToken = st.profile.githubToken,
+                    onProgress = { pct ->
+                        _uiState.update { cur ->
+                            cur.copy(otaState = cur.otaState.copy(downloadProgress = pct))
+                        }
+                    }
+                )
+                res.onSuccess { apkFile ->
+                    val currentReleaseIdentity = _uiState.value.otaState.availableRelease
+                        ?.let { OtaUpdateManager.releaseIdentity(it) }
+                    if (currentReleaseIdentity != requestedReleaseIdentity) {
+                        otaManager.deleteCachedApk(apkFile.absolutePath)
+                        _uiState.update {
+                            it.copy(
+                                otaState = it.otaState.copy(
+                                    downloadProgress = 0f,
+                                    downloadedApkPath = null,
+                                    downloadedApkReleaseIdentity = null,
+                                    statusMessage = "Release changed during download. Check for updates again."
+                                )
+                            )
+                        }
+                        return@onSuccess
+                    }
+                    val canInstall = otaManager.canRequestPackageInstalls()
+                    _uiState.update {
+                        it.copy(
+                            otaState = it.otaState.copy(
+                                downloadProgress = 1f,
+                                downloadedApkPath = apkFile.absolutePath,
+                                downloadedApkReleaseIdentity = requestedReleaseIdentity,
+                                needsInstallPermission = !canInstall,
+                                statusMessage = if (canInstall) {
+                                    "Verified APK ready. Opening Android installer..."
+                                } else {
+                                    "Verified APK downloaded. Allow 'Install unknown apps' for Personal Secretary, then tap Install."
+                                }
+                            )
+                        )
+                    }
+                    if (canInstall) onLaunchInstaller(apkFile) else onNeedInstallPermission()
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            otaState = it.otaState.copy(
+                                statusMessage = "Download failed: ${err.localizedMessage ?: "Unknown error."}"
+                            )
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
                 _uiState.update {
                     it.copy(
                         otaState = it.otaState.copy(
-                            isDownloading = false,
-                            statusMessage = "Download failed: ${err.localizedMessage}"
+                            statusMessage = "Download failed: ${err.localizedMessage ?: "Unknown error."}"
                         )
                     )
+                }
+            } finally {
+                _uiState.update { current ->
+                    val completedOtaState = current.otaState.withDownloadFinished()
+                    if (completedOtaState == current.otaState) current else current.copy(otaState = completedOtaState)
                 }
             }
         }
