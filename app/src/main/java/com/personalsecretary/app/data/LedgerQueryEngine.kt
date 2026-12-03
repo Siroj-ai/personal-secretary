@@ -206,7 +206,15 @@ object LedgerQueryEngine {
                 val extractedKeywords = extractItemKeywords(userQuery)
                 when {
                     // Explicit item keywords take priority when the user names an item (e.g. "item named khaja", "for khaja")
-                    extractedKeywords.isNotEmpty() && matchedCat == null -> TargetFilter.ItemKeywords(
+                    matchedCat != null && extractedKeywords.isNotEmpty() -> {
+                        val itemKeywords = extractItemKeywords(stripCategoryTerms(userQuery, matchedCat))
+                        if (itemKeywords.isEmpty()) {
+                            TargetFilter.CategoryOnly(label = matchedCat, categoryName = matchedCat)
+                        } else {
+                            TargetFilter.CategoryAndItem(matchedCat, matchedCat, itemKeywords)
+                        }
+                    }
+                    extractedKeywords.isNotEmpty() -> TargetFilter.ItemKeywords(
                         label = extractedKeywords.joinToString(" "),
                         keywords = extractedKeywords
                     )
@@ -322,6 +330,7 @@ object LedgerQueryEngine {
         class CategoryOrKeywords(label: String, val categoryNames: List<String>, val keywords: List<String>) : TargetFilter(label)
         class KeywordSubfilter(label: String, val keywords: List<String>, val exactCategories: List<String>) : TargetFilter(label)
         class CategoryOnly(label: String, val categoryName: String) : TargetFilter(label)
+        class CategoryAndItem(label: String, val categoryName: String, val keywords: List<String>) : TargetFilter(label)
         class ItemKeywords(label: String, val keywords: List<String>) : TargetFilter(label)
         class AllInPeriod(label: String) : TargetFilter(label)
     }
@@ -395,6 +404,9 @@ object LedgerQueryEngine {
         return when (filter) {
             is TargetFilter.AllInPeriod -> true
             is TargetFilter.CategoryOnly -> category.equals(filter.categoryName, ignoreCase = true)
+            is TargetFilter.CategoryAndItem ->
+                category.equals(filter.categoryName, ignoreCase = true) &&
+                    filter.keywords.all { text.contains(it, ignoreCase = true) }
             is TargetFilter.CategoryOrKeywords -> {
                 filter.categoryNames.any { category.equals(it, ignoreCase = true) } ||
                     filter.keywords.any { containsWordOrStem(text, it) }
@@ -411,9 +423,27 @@ object LedgerQueryEngine {
     }
 
     private fun containsWordOrStem(text: String, keyword: String): Boolean {
-        if (keyword.contains(" ")) return text.contains(keyword, ignoreCase = true)
-        val stem = if (keyword.length > 4 && keyword.endsWith("s")) keyword.dropLast(1) else keyword
+        val term = keyword.trim().lowercase(Locale.US)
+        if (term.isEmpty()) return false
+        if (term.contains(" ")) return text.contains(term, ignoreCase = true)
+        val singular = if (term.endsWith("s")) term.dropLast(1) else term
+        val plural = if (term.endsWith("s")) term else "${term}s"
+        if (term.length <= 4) {
+            return Regex("\\b(?:${Regex.escape(singular)}|${Regex.escape(plural)})\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(text)
+        }
+        val stem = if (term.endsWith("s")) term.dropLast(1) else term
         return Regex("\\b${Regex.escape(stem)}[a-z]*", RegexOption.IGNORE_CASE).containsMatchIn(text)
+    }
+
+    private fun stripCategoryTerms(rawQuery: String, category: String): String {
+        val synonyms = categorySynonyms[category].orEmpty().sortedByDescending { it.length }
+        return synonyms.fold(rawQuery) { query, synonym ->
+            query.replace(
+                Regex("\\b${Regex.escape(synonym)}\\b", RegexOption.IGNORE_CASE),
+                " "
+            )
+        }
     }
 
     private fun matchExplicitCategory(q: String): String? {

@@ -5,10 +5,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.doubleOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -44,6 +45,16 @@ private data class UpdateTxRequestBody(
     val newCategory: String,
     val splits: List<TransactionSplitItem> = emptyList(),
     val syncSplits: Boolean = false
+)
+
+data class AppsScriptWriteReceipt(
+    val message: String,
+    val balance: Double? = null
+)
+
+internal data class ManualWritePreflight(
+    val shouldPushRemote: Boolean,
+    val localOnlyMessage: String? = null
 )
 
 class DayBookSyncClient {
@@ -120,7 +131,7 @@ class DayBookSyncClient {
         category: String,
         requestId: String,
         splits: List<TransactionSplitItem> = emptyList()
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<AppsScriptWriteReceipt> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawUrl.trim()
             require(trimmed.startsWith("https://")) { "Configure an Apps Script Web App URL first." }
@@ -143,7 +154,7 @@ class DayBookSyncClient {
                 if (!resp.isSuccessful || text.trimStart().startsWith("<")) {
                     throw IllegalStateException("Remote write failed (HTTP ${resp.code}). Saved locally instead.")
                 }
-                text
+                parseWriteResponse(text)
             }
         }
     }
@@ -182,18 +193,51 @@ class DayBookSyncClient {
                 if (!resp.isSuccessful || text.trimStart().startsWith("<")) {
                     throw IllegalStateException("Sheet sync failed (HTTP ${resp.code}).")
                 }
-                val parsed = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
-                val ok = (parsed?.get("ok") as? JsonPrimitive)?.booleanOrNull ?: true
-                if (!ok) {
-                    val err = (parsed["error"] as? JsonPrimitive)?.contentOrNull ?: "Sheet update rejected"
-                    throw IllegalStateException(err)
-                }
-                (parsed?.get("message") as? JsonPrimitive)?.contentOrNull ?: "Synced to Google Sheets"
+                parseWriteResponse(text).message
             }
         }
     }
 
     companion object {
+        internal fun resolveStartingBalance(refreshedBalance: Double?, cachedBalance: Double): Double =
+            refreshedBalance?.takeIf { it.isFinite() } ?: cachedBalance
+
+        internal fun manualWritePreflight(
+            pushRemote: Boolean,
+            rawUrl: String,
+            refreshSucceeded: Boolean
+        ): ManualWritePreflight = when {
+            !pushRemote -> ManualWritePreflight(shouldPushRemote = false)
+            !rawUrl.trim().startsWith("https://") -> ManualWritePreflight(
+                shouldPushRemote = false,
+                localOnlyMessage = "Saved locally only; Day Book was not pushed because the Apps Script URL is missing or invalid."
+            )
+            !refreshSucceeded -> ManualWritePreflight(
+                shouldPushRemote = false,
+                localOnlyMessage = "Saved locally only; Day Book was not pushed because a fresh balance could not be loaded."
+            )
+            else -> ManualWritePreflight(shouldPushRemote = true)
+        }
+
+        internal fun computeNextBalance(startingBalance: Double, amount: Double, isDebit: Boolean): Double =
+            DayBookParserAndHygiene.round2(if (isDebit) startingBalance - amount else startingBalance + amount)
+
+        internal fun parseWriteResponse(text: String): AppsScriptWriteReceipt {
+            val parsed = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                ?: throw IllegalStateException("Apps Script returned invalid JSON for the write.")
+            val okPrimitive = parsed["ok"] as? JsonPrimitive
+            val ok = okPrimitive?.takeIf { !it.isString }?.booleanOrNull
+            if (ok != true) {
+                val error = (parsed["error"] as? JsonPrimitive)?.contentOrNull
+                throw IllegalStateException(error ?: "Apps Script write response must include boolean ok: true.")
+            }
+            val balance = (parsed["balance"] as? JsonPrimitive)?.doubleOrNull
+                ?.takeIf { it.isFinite() }
+            val message = (parsed["message"] as? JsonPrimitive)?.contentOrNull
+                ?: "Synced to Google Sheets"
+            return AppsScriptWriteReceipt(message, balance)
+        }
+
         fun extractSpreadsheetId(input: String): String {
             val trimmed = input.trim()
             val marker = "/spreadsheets/d/"

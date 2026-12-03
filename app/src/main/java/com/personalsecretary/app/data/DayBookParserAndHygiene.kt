@@ -25,6 +25,34 @@ data class ParsedDayBookBundle(
 
 object DayBookParserAndHygiene {
 
+    private enum class DateOrder { MONTH_FIRST, DAY_FIRST }
+
+    internal fun reclassifiedCategoryOrNull(
+        currentCategory: String,
+        inferredCategory: String,
+        autoCategorized: Boolean
+    ): String? {
+        val generic = currentCategory.isBlank() ||
+            currentCategory.equals("Uncategorized", ignoreCase = true) ||
+            currentCategory.equals("Other", ignoreCase = true)
+        return inferredCategory.takeIf {
+            autoCategorized && generic && !inferredCategory.equals(currentCategory, ignoreCase = true)
+        }
+    }
+
+    internal fun coldStartDebitDedupKey(
+        id: String,
+        dateIso: String,
+        debit: Double,
+        credit: Double,
+        balance: Double
+    ): String? {
+        if (id.startsWith("local_") || dateIso == "0000-00-00") return null
+        return AccountType.DEBIT.name + "|" + dateIso + "|" +
+            Math.round(debit * 100.0) + "|" + Math.round(credit * 100.0) + "|" +
+            Math.round(balance * 100.0)
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
     private val isoFormatter = DateTimeFormatter.ISO_LOCAL_DATE
 
@@ -226,6 +254,7 @@ object DayBookParserAndHygiene {
         }
 
         val startIndex = if (rows.first().firstOrNull()?.contains("Date", ignoreCase = true) == true) 1 else 0
+        val dateOrder = inferDateOrder(rows.drop(startIndex).mapNotNull { it.getOrNull(0) })
         var rawValidCount = 0
         var duplicatesRemoved = 0
         var autoCategorizedCount = 0
@@ -243,6 +272,7 @@ object DayBookParserAndHygiene {
             val credit = parseMoney(row[3])
             val balance = parseMoney(row[4])
             val sheetCat = if (row.size >= 6) row[5].trim() else ""
+            val categoryOverride = if (accountType == AccountType.DEBIT && row.size >= 8) row[7].trim() else ""
             val sheetUniqueId = if (accountType == AccountType.DEBIT && row.size >= 7) {
                 row[6].trim().uppercase(Locale.US)
             } else {
@@ -254,7 +284,7 @@ object DayBookParserAndHygiene {
 
             rawValidCount++
 
-            val dateIso = if (rawDate.isEmpty()) "0000-00-00" else parseToIsoDate(rawDate)
+            val dateIso = if (rawDate.isEmpty()) "0000-00-00" else parseToIsoDate(rawDate, dateOrder == DateOrder.DAY_FIRST)
             // Bank sync scripts frequently re-append raw bank descriptions after the user edits a row's
             // description/category in Google Sheets. On a single Debit account, identical
             // (date, debit, credit, resulting running balance) identifies the exact same ledger event.
@@ -270,6 +300,7 @@ object DayBookParserAndHygiene {
             val normalizedDesc = normalizeDescription(baseRawDesc, abbreviations)
             val inferred = inferCategory(normalizedDesc, debit, credit)
             val (resolvedCategory, wasAutoCat) = when {
+                categoryOverride.isNotBlank() -> categoryOverride to false
                 // Honor explicit Google Sheets Column F Category verbatim when populated
                 sheetCat.isNotBlank() && !sheetCat.equals("Uncategorized", ignoreCase = true) -> {
                     if (sheetCat.equals("Other", ignoreCase = true) && inferred != "Other" && inferred != "Uncategorized") {
@@ -558,23 +589,48 @@ object DayBookParserAndHygiene {
         }
     }
 
-    fun parseToIsoDate(raw: String): String {
+    private fun inferDateOrder(rawDates: List<String>): DateOrder? {
+        var dayFirstVotes = 0
+        var monthFirstVotes = 0
+        rawDates.forEach { raw ->
+            val clean = raw.trim()
+            if (clean.length >= 10 && clean[4] == '-' && clean[7] == '-') return@forEach
+            val separator = if ('/' in clean) '/' else if ('-' in clean) '-' else return@forEach
+            val parts = clean.split(separator)
+            if (parts.size < 3) return@forEach
+            val first = parts[0].toIntOrNull() ?: return@forEach
+            val second = parts[1].toIntOrNull() ?: return@forEach
+            when {
+                first > 12 && first <= 31 && second in 1..12 -> dayFirstVotes++
+                second > 12 && second <= 31 && first in 1..12 -> monthFirstVotes++
+            }
+        }
+        return when {
+            dayFirstVotes > monthFirstVotes -> DateOrder.DAY_FIRST
+            monthFirstVotes > dayFirstVotes -> DateOrder.MONTH_FIRST
+            else -> null
+        }
+    }
+
+    fun parseToIsoDate(raw: String, preferDayFirst: Boolean = false): String {
         val clean = raw.trim()
         if (clean.isEmpty()) return "0000-00-00"
 
-        // Already ISO yyyy-MM-dd (or starts with ISO timestamp)
+        // Already ISO yyyy-MM-dd (or starts with ISO timestamp); validate the calendar date.
         if (clean.length >= 10 && clean[4] == '-' && clean[7] == '-') {
-            return clean.substring(0, 10)
+            return runCatching { LocalDate.parse(clean.substring(0, 10), isoFormatter).format(isoFormatter) }
+                .getOrDefault("0000-00-00")
         }
 
         // Google Sheets numeric serial date (days since 1899-12-30)
         val serial = clean.toDoubleOrNull()
         if (serial != null && serial in 30000.0..70000.0) {
-            val date = LocalDate.of(1899, 12, 30).plusDays(serial.toLong())
-            return date.format(isoFormatter)
+            return runCatching { LocalDate.of(1899, 12, 30).plusDays(serial.toLong()).format(isoFormatter) }
+                .getOrDefault("0000-00-00")
         }
 
-        // M/d/yyyy or M-d-yyyy
+        // Parse slash or hyphen dates. Unambiguous values override the inferred column order;
+        // unresolved ambiguous values default to US month-first.
         val sep = if (clean.contains('/')) '/' else if (clean.contains('-')) '-' else null
         if (sep != null) {
             val parts = clean.split(sep).map { it.trim() }
@@ -587,12 +643,20 @@ object DayBookParserAndHygiene {
                     4 -> rawYear.toIntOrNull() ?: 0
                     else -> 0
                 }
-                if (p0 != null && p1 != null && year in 2000..2100 && p0 in 1..12 && p1 in 1..31) {
-                    return String.format(Locale.US, "%04d-%02d-%02d", year, p0, p1)
+                if (p0 != null && p1 != null && year in 2000..2100) {
+                    val dayFirst = when {
+                        p0 > 12 -> true
+                        p1 > 12 -> false
+                        else -> preferDayFirst
+                    }
+                    val month = if (dayFirst) p1 else p0
+                    val day = if (dayFirst) p0 else p1
+                    return runCatching { LocalDate.of(year, month, day).format(isoFormatter) }
+                        .getOrDefault("0000-00-00")
                 }
             }
         }
-        return clean
+        return "0000-00-00"
     }
 
     private fun parseCsvLine(line: String): List<String> {

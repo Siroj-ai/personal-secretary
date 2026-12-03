@@ -32,6 +32,7 @@ app/libs/*.aar
 *.mov
 
 # IDE & OS files
+.github/scripts/__pycache__/
 .idea/
 *.iml
 .DS_Store

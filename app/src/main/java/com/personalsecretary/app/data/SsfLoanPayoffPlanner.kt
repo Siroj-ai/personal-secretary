@@ -49,7 +49,15 @@ object SsfLoanPayoffPlanner {
         val affordabilityLabel: String,
         val coversMonthlyInterest: Boolean,
         val annualPaymentCoversAshadInterest: Boolean,
-        val note: String
+        val note: String,
+        val ashadPaymentMonths: Int = 0,
+        val projectedAshadInterest: Double = 0.0
+    )
+
+    private data class AshadCoverage(
+        val paymentMonths: Int,
+        val projectedInterest: Double,
+        val covered: Boolean
     )
 
     fun buildPlan(
@@ -71,12 +79,12 @@ object SsfLoanPayoffPlanner {
 
         // Nepal FY closes at Ashad end (~July 15). Always find the upcoming July 15 deadline.
         val ashadThisYear = LocalDate.of(today.year, 7, 15)
-        val nextAshad = if (!today.isAfter(ashadThisYear.minusDays(7))) {
+        val nextAshad = if (!today.isAfter(ashadThisYear)) {
             ashadThisYear
         } else {
             LocalDate.of(today.year + 1, 7, 15)
         }
-        val daysToAshad = ChronoUnit.DAYS.between(today, nextAshad).toInt().coerceAtLeast(1)
+        val daysToAshad = ChronoUnit.DAYS.between(today, nextAshad).toInt().coerceAtLeast(0)
         val monthsToAshad = ceil(daysToAshad / 30.4375).toInt().coerceIn(1, 12)
 
         val dailyInterestNow = DayBookParserAndHygiene.round2(principal * (loanRatePct / 100.0) / 365.0)
@@ -197,9 +205,10 @@ object SsfLoanPayoffPlanner {
             if (tobaccoAlcohol30d >= 1000.0 && remainingPrincipal > 0.0) {
                 val boost = DayBookParserAndHygiene.round2(tobaccoAlcohol30d * 0.40)
                 val monthsWithBoost = estimateMonthsToPayoff(
-                    principal = remainingPrincipal + accruedRemaining,
+                    principal = remainingPrincipal,
                     annualRatePct = loanRatePct,
-                    monthlyPayment = selectedScenario.monthlyPayment + boost
+                    monthlyPayment = selectedScenario.monthlyPayment + boost,
+                    accruedInterest = accruedRemaining
                 )
                 val monthsSaved = (selectedScenario.months - monthsWithBoost).coerceAtLeast(0)
                 if (monthsSaved >= 1) {
@@ -266,17 +275,12 @@ object SsfLoanPayoffPlanner {
             )
         }
 
-        val monthlyRate = (annualRatePct / 100.0) / 12.0
-        val principalEmi = if (remainingPrincipal <= 0.0) {
-            0.0
-        } else if (monthlyRate <= 0.0) {
-            remainingPrincipal / safeMonths
-        } else {
-            val factor = (1.0 + monthlyRate).pow(safeMonths.toDouble())
-            remainingPrincipal * (monthlyRate * factor) / (factor - 1.0)
-        }
-        // Spread any remaining already-accrued interest evenly across the payoff horizon
-        val monthlyPay = DayBookParserAndHygiene.round2(principalEmi + (accruedRemaining / safeMonths))
+        val monthlyPay = requiredMonthlyPayment(
+            principal = remainingPrincipal,
+            accruedInterest = accruedRemaining,
+            annualRatePct = annualRatePct,
+            months = safeMonths
+        )
         val totalOutlay = DayBookParserAndHygiene.round2(monthlyPay * safeMonths)
         val futureInterest = DayBookParserAndHygiene.round2((totalOutlay - remainingPrincipal - accruedRemaining).coerceAtLeast(0.0))
         val savedVs36 = DayBookParserAndHygiene.round2((baseline36Interest - futureInterest).coerceAtLeast(0.0))
@@ -308,18 +312,35 @@ object SsfLoanPayoffPlanner {
     internal fun estimateMonthsToPayoff(
         principal: Double,
         annualRatePct: Double,
-        monthlyPayment: Double
+        monthlyPayment: Double,
+        accruedInterest: Double = 0.0
     ): Int {
-        if (principal <= 0.0) return 0
-        val r = (annualRatePct / 100.0) / 12.0
-        if (monthlyPayment <= principal * r + 1.0) return MAX_TARGET_MONTHS + 1
-        var bal = principal
-        var months = 0
-        while (bal > 0.5 && months <= MAX_TARGET_MONTHS) {
-            bal = bal * (1.0 + r) - monthlyPayment
-            months++
+        if (principal <= 0.0 && accruedInterest <= 0.0) return 0
+        for (months in 1..MAX_TARGET_MONTHS) {
+            if (requiredMonthlyPayment(principal, accruedInterest, annualRatePct, months) <= monthlyPayment) {
+                return months
+            }
         }
-        return months.coerceAtLeast(1)
+        return MAX_TARGET_MONTHS + 1
+    }
+
+    internal fun requiredMonthlyPayment(
+        principal: Double,
+        accruedInterest: Double,
+        annualRatePct: Double,
+        months: Int
+    ): Double {
+        val safeMonths = months.coerceAtLeast(1)
+        val monthlyRate = (annualRatePct / 100.0) / 12.0
+        val principalEmi = when {
+            principal <= 0.0 -> 0.0
+            monthlyRate <= 0.0 -> principal / safeMonths
+            else -> {
+                val factor = (1.0 + monthlyRate).pow(safeMonths.toDouble())
+                principal * (monthlyRate * factor) / (factor - 1.0)
+            }
+        }
+        return DayBookParserAndHygiene.round2(principalEmi + accruedInterest.coerceAtLeast(0.0) / safeMonths)
     }
 
     fun formatDurationHuman(months: Int): String {
@@ -456,7 +477,7 @@ object SsfLoanPayoffPlanner {
             )
             val deltaVs36 = DayBookParserAndHygiene.round2(sc.totalFutureInterest - baseline36)
             val coversMonthly = sc.monthlyPayment > monthlyInterestAfter
-            val annualCoversAshad = (sc.monthlyPayment * 12.0) >= plan.projectedInterestByAshadEnd
+            val ashAdCoverage = ashAdCoverage(sc.monthlyPayment, targetMonths, plan, remPrincipal, accruedRem)
             val comparisonNote = when {
                 deltaVs36 < -50.0 -> "Saves ${ExecutiveAnalyticsEngine.formatMoney(currency, -deltaVs36)} in interest compared to a 36-month plan."
                 deltaVs36 > 50.0 -> "Costs ${ExecutiveAnalyticsEngine.formatMoney(currency, deltaVs36)} more in total interest than a 36-month plan in exchange for lower monthly payments."
@@ -471,12 +492,14 @@ object SsfLoanPayoffPlanner {
                 remainingPrincipal = remPrincipal,
                 dailyInterestAfter = dailyAfter,
                 totalFutureInterest = sc.totalFutureInterest,
-                totalCashOutlay = sc.totalCashOutlay,
+                totalCashOutlay = DayBookParserAndHygiene.round2(lump + sc.totalCashOutlay),
                 interestDeltaVs36m = deltaVs36,
                 payoffDateLabel = sc.payoffDateLabel,
                 affordabilityLabel = sc.affordabilityLabel,
                 coversMonthlyInterest = coversMonthly,
-                annualPaymentCoversAshadInterest = annualCoversAshad,
+                annualPaymentCoversAshadInterest = ashAdCoverage.covered,
+                ashadPaymentMonths = ashAdCoverage.paymentMonths,
+                projectedAshadInterest = ashAdCoverage.projectedInterest,
                 note = comparisonNote
             )
         }
@@ -542,6 +565,7 @@ object SsfLoanPayoffPlanner {
             } else {
                 "Paying ${ExecutiveAnalyticsEngine.formatMoney(currency, monthlyPay)}/mo clears your SSF loan in ${formatDurationHuman(safeMonths)} (by $payoffDate)."
             }
+            val ashAdCoverage = ashAdCoverage(monthlyPay, safeMonths, plan, remPrincipal, accruedRem)
             return CustomScenarioResult(
                 title = "Requested Payment — ${ExecutiveAnalyticsEngine.formatMoney(currency, monthlyPay)}/mo",
                 durationLabel = formatDurationHuman(safeMonths),
@@ -551,12 +575,14 @@ object SsfLoanPayoffPlanner {
                 remainingPrincipal = remPrincipal,
                 dailyInterestAfter = dailyAfter,
                 totalFutureInterest = futureInt,
-                totalCashOutlay = DayBookParserAndHygiene.round2(totalOutlay),
+                totalCashOutlay = DayBookParserAndHygiene.round2(lump + totalOutlay),
                 interestDeltaVs36m = deltaVs36,
                 payoffDateLabel = payoffDate,
                 affordabilityLabel = affordability,
                 coversMonthlyInterest = true,
-                annualPaymentCoversAshadInterest = (monthlyPay * 12.0) >= plan.projectedInterestByAshadEnd,
+                annualPaymentCoversAshadInterest = ashAdCoverage.covered,
+                ashadPaymentMonths = ashAdCoverage.paymentMonths,
+                projectedAshadInterest = ashAdCoverage.projectedInterest,
                 note = note
             )
         }
@@ -573,6 +599,7 @@ object SsfLoanPayoffPlanner {
             today = today
         )
         val dailySaved = DayBookParserAndHygiene.round2((plan.dailyInterestNow - dailyAfter).coerceAtLeast(0.0))
+        val ashAdCoverage = ashAdCoverage(sc.monthlyPayment, plan.selectedTargetMonths, plan, remPrincipal, accruedRem)
         return CustomScenarioResult(
             title = "With ${ExecutiveAnalyticsEngine.formatMoney(currency, lump)} Lump Sum — ${formatDurationHuman(plan.selectedTargetMonths)}",
             durationLabel = formatDurationHuman(plan.selectedTargetMonths),
@@ -587,8 +614,30 @@ object SsfLoanPayoffPlanner {
             payoffDateLabel = sc.payoffDateLabel,
             affordabilityLabel = sc.affordabilityLabel,
             coversMonthlyInterest = true,
-            annualPaymentCoversAshadInterest = (sc.monthlyPayment * 12.0) >= plan.projectedInterestByAshadEnd,
+            annualPaymentCoversAshadInterest = ashAdCoverage.covered,
+            ashadPaymentMonths = ashAdCoverage.paymentMonths,
+            projectedAshadInterest = ashAdCoverage.projectedInterest,
             note = "A ${ExecutiveAnalyticsEngine.formatMoney(currency, lump)} upfront payment cuts daily interest by ${ExecutiveAnalyticsEngine.formatMoney(currency, dailySaved)}/day (down to ${ExecutiveAnalyticsEngine.formatMoney(currency, dailyAfter)}/day)."
+        )
+    }
+
+    private fun ashAdCoverage(
+        monthlyPayment: Double,
+        payoffMonths: Int,
+        plan: SsfLoanPayoffPlan,
+        remainingPrincipal: Double,
+        accruedInterest: Double
+    ): AshadCoverage {
+        val paymentsBeforeAshad = minOf(payoffMonths, plan.monthsToAshadEnd).coerceAtLeast(0)
+        val projectedInterest = DayBookParserAndHygiene.round2(
+            accruedInterest.coerceAtLeast(0.0) +
+                remainingPrincipal.coerceAtLeast(0.0) * (plan.annualLoanRatePct / 100.0) / 365.0 *
+                plan.daysToAshadEnd.coerceAtLeast(0)
+        )
+        return AshadCoverage(
+            paymentMonths = paymentsBeforeAshad,
+            projectedInterest = projectedInterest,
+            covered = monthlyPayment * paymentsBeforeAshad >= projectedInterest
         )
     }
 

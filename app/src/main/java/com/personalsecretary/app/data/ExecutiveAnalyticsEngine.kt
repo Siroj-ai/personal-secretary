@@ -46,10 +46,8 @@ object ExecutiveAnalyticsEngine {
 
         val netWorth = DayBookParserAndHygiene.round2(debitBalance + creditBalance + ssf.netEquity)
 
-        val latestTxDate = debitTxns.lastOrNull()?.dateIso?.takeIf { it.length == 10 && it != "0000-00-00" }
-        val anchorDate = runCatching { LocalDate.parse(latestTxDate ?: todayIso, isoFmt) }.getOrDefault(today)
-        val activeMonthKey = anchorDate.format(isoFmt).substring(0, 7)
-        val active30Start = anchorDate.minusDays(30).format(isoFmt)
+        val activeMonthKey = currentMonthKey
+        val active30Start = today.minusDays(29).format(isoFmt)
 
         val monthTxns = debitTxns.filter { it.dateIso.startsWith(activeMonthKey) }
         val currentMonthIncome = DayBookParserAndHygiene.round2(monthTxns.sumOf { it.credit })
@@ -77,10 +75,10 @@ object ExecutiveAnalyticsEngine {
             }
         }
         val todaySpend = DayBookParserAndHygiene.round2(
-            debitTxns.filter { it.dateIso == todayIso }.sumOf { it.debit }
+            transactions.filter { it.dateIso == todayIso && it.debit > 0.0 }.sumOf { it.debit }
         )
         val yesterdaySpend = DayBookParserAndHygiene.round2(
-            debitTxns.filter { it.dateIso == yesterdayIso }.sumOf { it.debit }
+            transactions.filter { it.dateIso == yesterdayIso && it.debit > 0.0 }.sumOf { it.debit }
         )
         val last7Start = today.minusDays(6).format(isoFmt)
         val tobaccoAlcohol7d = DayBookParserAndHygiene.round2(
@@ -362,7 +360,7 @@ object ExecutiveAnalyticsEngine {
         today: LocalDate
     ): List<DailyExpenseSummary> {
         val byDate = transactions
-            .filter { it.dateIso != "0000-00-00" }
+            .filter { it.dateIso.length == 10 && it.dateIso != "0000-00-00" }
             .groupBy { it.dateIso }
 
         return (13L downTo 0L).map { offset ->
@@ -856,12 +854,12 @@ object ExecutiveAnalyticsEngine {
             .sortedWith(compareByDescending<IndexedValue<TransactionRecord>> { it.value.dateIso }.thenByDescending { it.index })
             .map { it.value }
 
-        val todayTxns = chronologicalDesc.filter { it.dateIso == todayIso }
-        val yesterdayTxns = chronologicalDesc.filter { it.dateIso == yesterdayIso }
+        val todayTxns = chronologicalDesc.filter { it.dateIso == todayIso && it.debit > 0.0 }
+        val yesterdayTxns = chronologicalDesc.filter { it.dateIso == yesterdayIso && it.debit > 0.0 }
         sb.appendLine("- Today ($todayIso) Spending: ${formatMoney(c, snapshot.todaySpend)} (${todayTxns.size} txns)${if (todayTxns.isEmpty()) " — none synced yet" else ""}")
-        todayTxns.take(10).forEach { tx -> sb.appendLine(formatDossierTxnLine(tx, c)) }
+        todayTxns.forEach { tx -> sb.appendLine(formatDossierTxnLine(tx, c)) }
         sb.appendLine("- Yesterday ($yesterdayIso) Spending: ${formatMoney(c, snapshot.yesterdaySpend)} (${yesterdayTxns.size} txns)")
-        yesterdayTxns.take(10).forEach { tx -> sb.appendLine(formatDossierTxnLine(tx, c)) }
+        yesterdayTxns.forEach { tx -> sb.appendLine(formatDossierTxnLine(tx, c)) }
 
         val last7DaysSummary = (0L..6L).mapNotNull { offset ->
             val dIso = today.minusDays(offset).format(isoFmt)
@@ -877,7 +875,7 @@ object ExecutiveAnalyticsEngine {
             sb.appendLine("- Last 7d Daily Debit/Credit ($c): ${last7DaysSummary.joinToString(" | ")}")
         }
 
-        val printedIds = (todayTxns.take(10) + yesterdayTxns.take(10)).map { it.id }.toMutableSet()
+        val printedIds = (todayTxns + yesterdayTxns).map { it.id }.toMutableSet()
         val recentEarlier = chronologicalDesc.filter { it.id !in printedIds }.take(10)
         if (recentEarlier.isNotEmpty()) {
             sb.appendLine("- Prior Recent Transactions (Newest First):")
@@ -1549,10 +1547,12 @@ object ExecutiveAnalyticsEngine {
                                 appendLine("• Lump Sum Applied: ${formatMoney(c, customResult.appliedLumpSum)} -> Remaining Principal ${formatMoney(c, customResult.remainingPrincipal)} (${formatMoney(c, customResult.dailyInterestAfter)}/day)")
                             }
                             appendLine("• Comparison: ${customResult.note}")
+                            val paymentsBeforeAshad = customResult.monthlyPayment * customResult.ashadPaymentMonths
+                            val paymentWindow = "${customResult.ashadPaymentMonths} month${if (customResult.ashadPaymentMonths == 1) "" else "s"}"
                             val ashadNote = if (customResult.annualPaymentCoversAshadInterest) {
-                                "Your annual payments (${formatMoney(c, customResult.monthlyPayment * 12.0)}/yr) easily cover SSF's mandatory Ashad-end FY interest clearance."
+                                "Your planned payments through Ashad ($paymentWindow; ${formatMoney(c, paymentsBeforeAshad)} total) cover the projected FY interest after the selected lump sum (${formatMoney(c, customResult.projectedAshadInterest)})."
                             } else {
-                                "Ensure at least ${formatMoney(c, plan?.projectedInterestByAshadEnd ?: 0.0)} FY interest is cleared before Ashad end (${plan?.nextAshadEndIso ?: "July 15"}) to avoid +1% penal interest."
+                                "Your planned payments through Ashad ($paymentWindow) total ${formatMoney(c, paymentsBeforeAshad)}; ensure at least ${formatMoney(c, customResult.projectedAshadInterest)} projected FY interest after the selected lump sum is cleared by Ashad end (${plan?.nextAshadEndIso ?: "July 15"}) to avoid +1% penal interest."
                             }
                             appendLine("• Ashad-End Check: $ashadNote")
                         }
@@ -1610,7 +1610,7 @@ object ExecutiveAnalyticsEngine {
                 val targetDate = if (q.contains("yesterday")) today.minusDays(1) else today
                 val targetIso = targetDate.format(isoFmt)
                 val label = if (q.contains("yesterday")) "Yesterday ($targetIso)" else "Today ($targetIso)"
-                val rows = transactions.filter { it.dateIso == targetIso }
+                val rows = transactions.filter { it.dateIso == targetIso && it.debit > 0.0 }
                 if (rows.isEmpty()) {
                     "No transactions are recorded for $label in your current Day Book snapshot. Tap Sync or Log in Finances if you have new entries to add."
                 } else {

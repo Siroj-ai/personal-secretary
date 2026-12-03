@@ -304,6 +304,11 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    suspend fun updateTransactionBalance(id: String, balance: Double) = withContext(Dispatchers.IO) {
+        val values = ContentValues().apply { put("balance", balance) }
+        writableDatabase.update("transactions", values, "id = ?", arrayOf(id))
+    }
+
     suspend fun updateTransactionDetails(
         txId: String,
         newDescription: String,
@@ -361,9 +366,13 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                 val credit = c.getDouble(6)
                 val balance = c.getDouble(7)
                 val cat = c.getString(8)
+                val autoCategorized = c.getInt(9) != 0
 
-                if (acct == AccountType.DEBIT.name && dateIso != "0000-00-00") {
-                    val key = "$dateIso|${Math.round(debit * 100.0)}|${Math.round(credit * 100.0)}|${Math.round(balance * 100.0)}"
+                val debitDedupKey = if (acct == AccountType.DEBIT.name) {
+                    DayBookParserAndHygiene.coldStartDebitDedupKey(id, dateIso, debit, credit, balance)
+                } else null
+                if (debitDedupKey != null) {
+                    val key = debitDedupKey
                     val score = DayBookParserAndHygiene.rowRichnessScore(norm, cat)
                     val prev = bestByDebitKey[key]
                     if (prev != null) {
@@ -380,15 +389,8 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                 }
 
                 val inferred = DayBookParserAndHygiene.inferCategory(norm, debit, credit)
-                val isGeneric = cat.isBlank() ||
-                    cat.equals("Uncategorized", ignoreCase = true) ||
-                    cat.equals("Other", ignoreCase = true)
-                when {
-                    inferred.equals("Tobacco & Alcohol", ignoreCase = true) && !cat.equals("Tobacco & Alcohol", ignoreCase = true) ->
-                        updates += id to "Tobacco & Alcohol"
-                    isGeneric && inferred != cat ->
-                        updates += id to inferred
-                }
+                DayBookParserAndHygiene.reclassifiedCategoryOrNull(cat, inferred, autoCategorized)
+                    ?.let { updates += id to it }
             }
         }
         if (updates.isEmpty() && toDelete.isEmpty()) return@withContext 0

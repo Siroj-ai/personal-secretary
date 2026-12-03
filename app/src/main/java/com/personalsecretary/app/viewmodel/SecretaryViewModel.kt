@@ -767,8 +767,23 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             val today = LocalDate.now()
             val iso = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
             val sheetDate = "${today.monthValue}/${today.dayOfMonth}/${today.year}"
-            val currentBal = _uiState.value.snapshot.debitBalance
-            val nextBal = DayBookParserAndHygiene.round2(if (isDebit) currentBal - amount else currentBal + amount)
+            val scriptUrl = _uiState.value.profile.appsScriptUrl
+            val shouldAttemptRemote = pushRemote && scriptUrl.startsWith("https://")
+            val remoteRefresh = if (shouldAttemptRemote) syncClient.syncFromAppsScript(scriptUrl) else null
+            val refreshedDebitBalance = remoteRefresh?.getOrNull()?.transactions
+                ?.lastOrNull { it.accountType == AccountType.DEBIT }?.balance
+                ?.takeIf { it.isFinite() }
+                ?: if (remoteRefresh?.isSuccess == true) 0.0 else null
+            val remotePreflight = DayBookSyncClient.manualWritePreflight(
+                pushRemote = pushRemote,
+                rawUrl = scriptUrl,
+                refreshSucceeded = remoteRefresh?.isSuccess == true
+            )
+            val currentBal = DayBookSyncClient.resolveStartingBalance(
+                refreshedDebitBalance,
+                _uiState.value.snapshot.debitBalance
+            )
+            val nextBal = DayBookSyncClient.computeNextBalance(currentBal, amount, isDebit)
             val txId = "local_${UUID.randomUUID().toString().take(8)}"
 
             val cleanBaseDesc = DayBookParserAndHygiene.stripSplitTag(description)
@@ -806,11 +821,11 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             val updated = database.loadTransactions()
             hygieneCache = hygieneCache.copy(uniqueDebitRows = updated.count { it.accountType == AccountType.DEBIT })
             val splitMsg = if (validSplits.isNotEmpty()) " (${validSplits.size} split items)" else ""
-            _uiState.update { it.copy(transactions = updated, statusToast = "Transaction$splitMsg saved locally.") }
+            val initialToast = remotePreflight.localOnlyMessage ?: "Transaction$splitMsg saved locally."
+            _uiState.update { it.copy(transactions = updated, statusToast = initialToast) }
             recomputeSnapshot()
 
-            val scriptUrl = _uiState.value.profile.appsScriptUrl
-            if (pushRemote && scriptUrl.startsWith("https://")) {
+            if (shouldAttemptRemote && remotePreflight.shouldPushRemote && remoteRefresh?.isSuccess == true) {
                 val res = syncClient.postTransactionToAppsScript(
                     rawUrl = scriptUrl,
                     sheetName = "Debit Card",
@@ -823,10 +838,19 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     requestId = txId,
                     splits = validSplits
                 )
-                res.onSuccess {
+                res.onSuccess { receipt ->
+                    val actualBalance = receipt.balance ?: nextBal
+                    if (actualBalance.isFinite() && kotlin.math.abs(actualBalance - nextBal) >= 0.005) {
+                        database.updateTransactionBalance(txId, actualBalance)
+                        val refreshedTransactions = database.loadTransactions()
+                        _uiState.update { it.copy(transactions = refreshedTransactions) }
+                        recomputeSnapshot()
+                    }
                     _uiState.update { it.copy(statusToast = "Saved locally and pushed to Day Book$splitMsg.") }
                 }.onFailure { err ->
-                    _uiState.update { it.copy(statusToast = err.localizedMessage) }
+                    _uiState.update {
+                        it.copy(statusToast = "Saved locally only; Day Book write failed: ${err.localizedMessage ?: "unknown error"}")
+                    }
                 }
             }
         }

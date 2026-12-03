@@ -4,6 +4,8 @@ Your **Personal Secretary** app works directly with the same Google Apps Script 
 
 To prevent duplicate rows from ever accumulating again, you can deploy or update your `Day Book` Apps Script with the idempotent snippet below:
 
+This example serializes both write endpoints with `LockService`, calculates each new running balance from the latest numeric Column E cell, and stores `clientRequestId` values in a hidden `_ClientRequestIds` sheet. The bootstrap endpoint exports only its named public sheets, so that private request log is not returned by `doGet`. The duplicate-response `balance` is intentionally optional; clients should use their freshly refreshed balance when a legacy or duplicate response omits it.
+
 ```javascript
 function doGet(e) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -31,35 +33,96 @@ function doGet(e) {
 }
 
 function doPost(e) {
-  const payload = JSON.parse(e.postData.contents || "{}");
-  if (payload.action === "update_transaction") {
-    return ContentService.createTextOutput(JSON.stringify(updateTransaction(payload)))
-      .setMimeType(ContentService.MimeType.JSON);
+  let payload;
+  try {
+    payload = JSON.parse((e && e.postData && e.postData.contents) || "{}");
+  } catch (err) {
+    return jsonResponse({ ok: false, error: "Invalid JSON request body" });
   }
-  if (payload.action !== "add_transaction") {
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Unsupported action" }))
-      .setMimeType(ContentService.MimeType.JSON);
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: "Could not acquire the Day Book write lock" });
   }
+  try {
+    if (payload.action === "update_transaction") {
+      return jsonResponse(updateTransaction(payload));
+    }
+    if (payload.action !== "add_transaction") {
+      return jsonResponse({ ok: false, error: "Unsupported action" });
+    }
+    return jsonResponse(addTransactionLocked(payload));
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String((err && err.message) || err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function jsonResponse(value) {
+  return ContentService.createTextOutput(JSON.stringify(value))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function parseSheetNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (value == null) return null;
+  const text = String(value).trim();
+  if (!text || /^n\/a$/i.test(text)) return null;
+  const parsed = Number(text.replace(/[,\s]/g, ""));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseOptionalSheetNumber(value) {
+  if (value == null || String(value).trim() === "") return 0;
+  return parseSheetNumber(value);
+}
+
+function addTransactionLocked(payload) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName(payload.sheetName || "Debit Card");
   if (!sh) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Sheet not found" }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return { ok: false, error: "Sheet not found" };
   }
 
-  // Idempotency guard: avoid duplicate append if identical last row exists
+  const clientRequestId = String(payload.clientRequestId || "").trim();
+  const requestLog = clientRequestId ? getClientRequestLog(ss) : null;
+  if (clientRequestId && hasClientRequestId(requestLog, clientRequestId)) {
+    // Keep balance absent for duplicate responses; older live bridges use this shape.
+    return { ok: true, message: "Duplicate skipped" };
+  }
+
+  // Fallback idempotency guard for callers without a request ID. Compare the balance as
+  // a number from the cell value so display formatting (for example, "1,234.50") is irrelevant.
   const lastRow = sh.getLastRow();
+  const requestedBalance = parseSheetNumber(payload.balance);
+  if (requestedBalance === null) {
+    return { ok: false, error: "Transaction balance must be a finite number" };
+  }
   if (lastRow >= 2) {
-    const prev = sh.getRange(lastRow, 1, 1, 5).getDisplayValues()[0];
+    const prevDate = String(sh.getRange(lastRow, 1).getDisplayValue() || "").trim();
+    const prevDescription = String(sh.getRange(lastRow, 2).getDisplayValue() || "").trim();
+    const prevBalance = parseSheetNumber(sh.getRange(lastRow, 5).getValue());
     if (
-      String(prev[0]).trim() === String(payload.date || "").trim() &&
-      String(prev[1]).trim() === String(payload.description || "").trim() &&
-      String(prev[4]).trim() === String(payload.balance || "").trim()
+      prevDate === String(payload.date || "").trim() &&
+      prevDescription === String(payload.description || "").trim() &&
+      prevBalance !== null &&
+      Math.abs(prevBalance - requestedBalance) < 0.01
     ) {
-      return ContentService.createTextOutput(JSON.stringify({ ok: true, message: "Duplicate skipped" }))
-        .setMimeType(ContentService.MimeType.JSON);
+      if (clientRequestId) recordClientRequestId(requestLog, clientRequestId, payload.sheetName || "Debit Card", lastRow);
+      return { ok: true, message: "Duplicate skipped" };
     }
   }
+
+  // Calculate the new running balance from the latest numeric cell while the script lock is held.
+  const previousBalance = lastRow >= 2 ? parseSheetNumber(sh.getRange(lastRow, 5).getValue()) : 0;
+  const debit = parseOptionalSheetNumber(payload.debit);
+  const credit = parseOptionalSheetNumber(payload.credit);
+  if (previousBalance === null || debit === null || credit === null) {
+    return { ok: false, error: "Could not calculate a numeric running balance" };
+  }
+  const serverBalance = Math.round((previousBalance - debit + credit) * 100) / 100;
 
   const usesSpillCat = hasSpillCategoryFormula(sh);
   const hasSplits = Array.isArray(payload.splits) && payload.splits.length > 0;
@@ -69,7 +132,7 @@ function doPost(e) {
       payload.description || "",
       payload.debit != null ? payload.debit : "",
       payload.credit != null ? payload.credit : "",
-      payload.balance != null ? payload.balance : ""
+      serverBalance
     ]);
     const newRowNum = sh.getLastRow();
     if (hasSplits) {
@@ -86,13 +149,43 @@ function doPost(e) {
       payload.description || "",
       payload.debit != null ? payload.debit : "",
       payload.credit != null ? payload.credit : "",
-      payload.balance != null ? payload.balance : "",
+      serverBalance,
       payload.category || ""
     ]);
   }
 
-  return ContentService.createTextOutput(JSON.stringify({ ok: true, message: "Added", balance: payload.balance }))
-    .setMimeType(ContentService.MimeType.JSON);
+  const newRow = sh.getLastRow();
+  if (clientRequestId) recordClientRequestId(requestLog, clientRequestId, payload.sheetName || "Debit Card", newRow);
+  const actualBalance = parseSheetNumber(sh.getRange(newRow, 5).getValue());
+  return {
+    ok: true,
+    message: "Added",
+    balance: actualBalance !== null ? actualBalance : serverBalance
+  };
+}
+
+function getClientRequestLog(ss) {
+  let sh = ss.getSheetByName("_ClientRequestIds");
+  if (!sh) {
+    sh = ss.insertSheet("_ClientRequestIds");
+    sh.appendRow(["Client Request ID", "Sheet Name", "Row", "Created At"]);
+    sh.hideSheet();
+  } else if (sh.getLastRow() === 0) {
+    sh.appendRow(["Client Request ID", "Sheet Name", "Row", "Created At"]);
+  }
+  return sh;
+}
+
+function hasClientRequestId(sh, requestId) {
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return false;
+  return sh.getRange(2, 1, lastRow - 1, 1).getValues()
+    .some((row) => String(row[0] || "").trim() === requestId);
+}
+
+function recordClientRequestId(sh, requestId, sheetName, rowNumber) {
+  if (!sh || !requestId) return;
+  sh.appendRow([requestId, sheetName, rowNumber, new Date()]);
 }
 
 function hasSpillCategoryFormula(sh) {
@@ -155,9 +248,12 @@ function updateTransaction(payload) {
   if (lastRow < 2) return { ok: false, error: "No rows to update" };
 
   const targetDate = String(payload.dateIso || "").trim();
-  const targetDebit = Number(payload.debit || 0);
-  const targetCredit = Number(payload.credit || 0);
-  const targetBalance = Number(payload.balance || 0);
+  const targetDebit = parseOptionalSheetNumber(payload.debit);
+  const targetCredit = parseOptionalSheetNumber(payload.credit);
+  const targetBalance = parseSheetNumber(payload.balance);
+  if (targetDebit === null || targetCredit === null || targetBalance === null) {
+    return { ok: false, error: "Update amounts and balance must be finite numbers" };
+  }
   const newDesc = String(payload.newDescription || "").trim();
   const newCat = String(payload.newCategory || "").trim();
   const tz = Session.getScriptTimeZone();
@@ -179,9 +275,10 @@ function updateTransaction(payload) {
       const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
       rowDate = m ? (m[3] + "-" + m[1].padStart(2, "0") + "-" + m[2].padStart(2, "0")) : s.slice(0, 10);
     }
-    const rDeb = Number(String(row[2] || "0").replace(/,/g, "")) || 0;
-    const rCred = Number(String(row[3] || "0").replace(/,/g, "")) || 0;
-    const rBal = Number(String(row[4] || "0").replace(/,/g, "")) || 0;
+    const rDeb = parseOptionalSheetNumber(row[2]);
+    const rCred = parseOptionalSheetNumber(row[3]);
+    const rBal = parseSheetNumber(row[4]);
+    if (rDeb === null || rCred === null || rBal === null) continue;
 
     if (
       rowDate === targetDate &&
