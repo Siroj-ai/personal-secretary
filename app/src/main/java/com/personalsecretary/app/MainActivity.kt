@@ -345,6 +345,7 @@ private fun PersonalSecretaryAppRoot(
                     engineStatusLabel = uiState.engineState.activeBackendLabel,
                     isGemmaReady = uiState.engineState.isReady,
                     isSpeakingVoice = uiState.voiceState.isSpeaking,
+                    activeMessageId = uiState.voiceState.activeMessageId,
                     activeVideoSlot = uiState.activeVideoSlot,
                     activeAlertReason = uiState.activeAlertReason,
                     videoSlots = uiState.videoSlots,
@@ -352,7 +353,7 @@ private fun PersonalSecretaryAppRoot(
                     onStopGeneration = { viewModel.stopGeneration() },
                     onClearChat = { viewModel.clearChatHistory() },
                     onToggleVoiceBriefing = { viewModel.toggleVoiceBriefing() },
-                    onSpeakMessage = { viewModel.speakMessage(it) },
+                    onSpeakMessage = { text, messageId -> viewModel.speakMessage(text, messageId) },
                     onStopSpeaking = { viewModel.stopSpeaking() },
                     onToggleVideoMute = { viewModel.toggleVideoMute() },
                     onOpenBrainSetup = {

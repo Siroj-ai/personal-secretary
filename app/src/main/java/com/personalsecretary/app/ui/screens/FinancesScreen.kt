@@ -68,6 +68,7 @@ import com.personalsecretary.app.data.DailyExpenseSummary
 import com.personalsecretary.app.data.DailySpendStatus
 import com.personalsecretary.app.data.DayBookParserAndHygiene
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
+import com.personalsecretary.app.data.isHighlightedSpendCategory
 import com.personalsecretary.app.data.ExecutiveSnapshot
 import com.personalsecretary.app.data.NepalIpoItem
 import com.personalsecretary.app.data.NepseStockPick
@@ -486,14 +487,14 @@ fun FinancesScreen(
                                         Text(
                                             "${ExecutiveAnalyticsEngine.formatMoney(cur, cat.amount)} (${cat.sharePercent}%)",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (cat.category.contains("Tobacco", ignoreCase = true)) CoralAccent else AccentGold,
+                                            color = if (isHighlightedSpendCategory(cat.category)) CoralAccent else AccentGold,
                                             fontWeight = FontWeight.Medium
                                         )
                                     }
                                     LinearProgressIndicator(
                                         progress = { (cat.sharePercent / 100.0).toFloat().coerceIn(0f, 1f) },
                                         modifier = Modifier.fillMaxWidth().height(6.dp),
-                                        color = if (cat.category.contains("Tobacco", ignoreCase = true)) CoralAccent else AccentGold,
+                                        color = if (isHighlightedSpendCategory(cat.category)) CoralAccent else AccentGold,
                                         trackColor = CardBorder
                                     )
                                 }

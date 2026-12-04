@@ -113,7 +113,19 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
 
     def test_ci_runs_release_workflow_regression_tests(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("python3 -m unittest discover -s .github/scripts -p \"test_*.py\" -v", workflow)
+        self.assertIn("python3 -B -m unittest discover -s .github/scripts -p \"test_*.py\" -v", workflow)
+        self.assertIn("node .github/scripts/test_apps_script_bridge.mjs", workflow)
+        self.assertIn("./gradlew testDebugUnitTest assembleDebug lintDebug --no-daemon", workflow)
+
+    def test_ci_verifies_cached_sherpa_aar_after_cache_restore_or_download(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        verify_step = workflow.index("- name: Verify sherpa-onnx AAR checksum")
+        download_step = workflow.index("- name: Download sherpa-onnx AAR if not cached")
+        self.assertGreater(verify_step, download_step)
+        self.assertIn(
+            "4c766e2e74c9d33d595338c21fe3b305c73ba45d47e96a235675c33142a2ec50  app/libs/sherpa-onnx-2.0.3.aar",
+            workflow[verify_step:]
+        )
 
 
 if __name__ == "__main__":

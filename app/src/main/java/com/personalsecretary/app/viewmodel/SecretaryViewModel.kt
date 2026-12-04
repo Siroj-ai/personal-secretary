@@ -921,8 +921,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         updateProfile(current.copy(voiceBriefingEnabled = next))
     }
 
-    fun speakMessage(text: String) {
-        voiceEngine.speak(text, _uiState.value.profile)
+    fun speakMessage(text: String, messageId: String? = null) {
+        voiceEngine.speak(text, _uiState.value.profile, messageId)
     }
 
     fun stopSpeaking() {
@@ -1105,7 +1105,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                             raw = partial,
                                             referenceText = dossier,
                                             strictReferenceGrounding = true,
-                                            isStreamingPartial = true
+                                            isStreamingPartial = true,
+                                            currencySymbol = st.profile.currencySymbol
                                         )
                                     )
                                 }
@@ -1116,7 +1117,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
                                     raw = it,
                                     referenceText = dossier,
-                                    strictReferenceGrounding = true
+                                    strictReferenceGrounding = true,
+                                    currencySymbol = st.profile.currencySymbol
                                 )
                             }
                             ?: ExecutiveAnalyticsEngine.buildDeterministicBriefing(st.snapshot, st.profile)
@@ -1194,7 +1196,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             streamingReply = ""
                         )
                     }
-                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(exactMsg.content)
+                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(exactMsg.content, exactMsg.id)
                     return@launch
                 }
 
@@ -1258,7 +1260,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 raw = partial,
                                 referenceText = referenceCorpus,
                                 strictReferenceGrounding = true,
-                                isStreamingPartial = true
+                                isStreamingPartial = true,
+                                currencySymbol = st.profile.currencySymbol
                             )
                             _uiState.update {
                                 it.copy(
@@ -1275,7 +1278,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 raw = out.text,
                                 referenceText = referenceCorpus,
                                 strictReferenceGrounding = true,
-                                isStreamingPartial = false
+                                isStreamingPartial = false,
+                                currencySymbol = st.profile.currencySymbol
                             ).trim()
                             ChatMessage(
                                 id = "a_${UUID.randomUUID().toString().take(8)}",
@@ -1304,7 +1308,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             streamingReply = ""
                         )
                     }
-                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(assistantMsg.content)
+                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(assistantMsg.content, assistantMsg.id)
                 } else {
                     val replyText = ExecutiveAnalyticsEngine.buildDeterministicReply(
                         userQuery = trimmed,
@@ -1328,7 +1332,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             streamingReply = ""
                         )
                     }
-                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(replyText)
+                    if (_uiState.value.profile.voiceBriefingEnabled) speakText(assistantMsg.content, assistantMsg.id)
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1596,8 +1600,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun speakText(text: String) {
-        voiceEngine.speak(text, _uiState.value.profile)
+    private fun speakText(text: String, messageId: String? = null) {
+        voiceEngine.speak(text, _uiState.value.profile, messageId)
     }
 
     override fun onCleared() {

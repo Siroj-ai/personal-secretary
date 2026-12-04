@@ -112,7 +112,7 @@ object SpeechTextFormatter {
         }
 
         // Convert currency amounts: -Rs. 1,730.00/d or Rs. 1,166.67 or Rs. 2.5 Cr
-        working = Regex("([+-])?\\s*(?:Rs\\.?|NPR)\\s*([\\d,]+(?:\\.\\d+)?)\\s*(Cr\\b|/day|/d\\b)?", RegexOption.IGNORE_CASE)
+        working = Regex("(-(?=(?:Rs\\.?|NPR)\\s*[\\d,])|\\+\\s*)?\\s*(?:Rs\\.?|NPR)\\s*([\\d,]+(?:\\.\\d+)?)\\s*(Cr\\b|/day|/d\\b)?", RegexOption.IGNORE_CASE)
             .replace(working) { m ->
                 val sign = m.groupValues[1]
                 val numRaw = m.groupValues[2].replace(",", "")
@@ -123,7 +123,11 @@ object SpeechTextFormatter {
                     "/day", "/d" -> "rupees per day"
                     else -> "rupees"
                 }
-                val prefix = if (sign == "+") "plus " else ""
+                val prefix = when {
+                    sign.trim() == "+" -> "plus "
+                    sign == "-" -> "minus "
+                    else -> ""
+                }
                 "$prefix$spokenNum $unit"
             }
 
@@ -158,7 +162,7 @@ object SpeechTextFormatter {
                 "${integerToWords(it.groupValues[1].toLong())} hours ${integerToWords(it.groupValues[2].toLong())} minutes"
             }
             .replace(Regex("\\b(\\d+)h\\b")) { "${integerToWords(it.groupValues[1].toLong())} hours" }
-            .replace(Regex("\\b(\\d+)m\\b")) { "${integerToWords(it.groupValues[1].toLong())} minutes" }
+            .let(::expandMonthOrMinuteDurations)
             .replace(Regex("\\bSSF\\b"), "S S F")
             .replace(Regex("\\bIPOs\\b"), "I P Os")
             .replace(Regex("\\bIPO\\b"), "I P O")
@@ -201,6 +205,26 @@ object SpeechTextFormatter {
             working = if (cut > maxChars / 2) working.substring(0, cut + 1) else working.take(maxChars).trim()
         }
         return working
+    }
+
+    private fun expandMonthOrMinuteDurations(text: String): String {
+        val loanHorizonCue = Regex(
+            "\\bSSF\\b|Special Loan|Payoff|Ashad|Recommended|\\bloan\\b|\\bEMI\\b|\\bTarget\\s+\\d+m|\\bvs\\.?\\s*\\d+m",
+            RegexOption.IGNORE_CASE
+        )
+        val activityCue = Regex("\\b(workout|sleep|nap|walk|run|wait|meeting|exercise)\\b", RegexOption.IGNORE_CASE)
+        val localClauseBoundary = Regex("[;|·•]")
+
+        return text.lines().joinToString("\n") { line ->
+            val hasLoanHorizonCue = loanHorizonCue.containsMatchIn(line)
+            Regex("\\b(\\d+)m\\b").replace(line) { match ->
+                val clauseStart = (line.take(match.range.first).indexOfLast { it == ';' || it == '|' || it == '·' || it == '•' } + 1)
+                val nextBoundary = localClauseBoundary.find(line, match.range.last + 1)?.range?.first ?: line.length
+                val clause = line.substring(clauseStart, nextBoundary)
+                val unit = if (hasLoanHorizonCue && !activityCue.containsMatchIn(clause)) "months" else "minutes"
+                "${integerToWords(match.groupValues[1].toLong())} $unit"
+            }
+        }
     }
 
     internal fun splitIntoSpokenChunks(text: String, maxChunkChars: Int = 210): List<String> {

@@ -40,4 +40,44 @@ class SpeechTextFormatterTest {
         assertTrue("Should produce at least 2 natural sentence chunks", chunks.size >= 2)
         assertTrue("All chunks should stay concise for low-latency streaming", chunks.all { it.length <= 220 })
     }
+
+    @Test
+    fun speaksSsfHorizonsAsMonthsAndKeepsAttachedNegativeCurrencySign() {
+        val today = LocalDate.of(2026, 12, 4)
+        val spoken = SpeechTextFormatter.formatForSpeech(
+            "SSF Special Loan Payoff Plan: 24m Recommended; compare against 36m. Balance: -Rs. 12,500.",
+            today
+        )
+
+        assertTrue(spoken.contains("twenty four months"))
+        assertTrue(spoken.contains("thirty six months"))
+        assertTrue(spoken.contains("minus twelve thousand five hundred rupees"))
+
+        val dashSeparated = SpeechTextFormatter.formatForSpeech("Lunch - Rs. 500.", today)
+        assertTrue(dashSeparated.contains("five hundred rupees"))
+        assertFalse(dashSeparated.contains("minus five hundred"))
+
+        val ordinaryMinutes = SpeechTextFormatter.formatForSpeech("Wait 15m before the meeting.", today)
+        assertTrue(ordinaryMinutes.contains("fifteen minutes"))
+    }
+
+    @Test
+    fun scopesMonthAndMinuteDurationsToTheirBriefingLinesAndClauses() {
+        val briefing = """
+            2. Financial Position
+            SSF net equity is verified for this briefing.
+            3. Physical Health & Watch Vitals
+            • Watch Vitals: 2 workouts (30m) · Sleep 45m
+            By Ashad (7m) the plan clears versus 36m.
+        """.trimIndent()
+
+        val spoken = SpeechTextFormatter.formatForSpeech(briefing, LocalDate.of(2026, 12, 4))
+
+        assertTrue("Workout duration should remain minutes: $spoken", spoken.contains("thirty minutes"))
+        assertTrue("Sleep duration should remain minutes: $spoken", spoken.contains("forty five minutes"))
+        assertTrue("Ashad horizon should use months: $spoken", spoken.contains("seven months"))
+        assertTrue("Benchmark horizon should use months: $spoken", spoken.contains("thirty six months"))
+        assertFalse("Workout duration must not become months: $spoken", spoken.contains("thirty months"))
+        assertFalse("Sleep duration must not become months: $spoken", spoken.contains("forty five months"))
+    }
 }

@@ -71,7 +71,7 @@ class SecretaryMediaStore(private val context: Context) {
         runCatching {
             val fileName = (queryDisplayName(sourceUri) ?: "gemma-4-E4B-it.litertlm")
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            require(fileName.endsWith(".litertlm", ignoreCase = true) || fileName.endsWith(".task", ignoreCase = true)) {
+            require(isSupportedModelFileName(fileName)) {
                 "Please select a .litertlm model file (e.g. gemma-4-E4B-it.litertlm)."
             }
             val declaredSize = queryFileSize(sourceUri)
@@ -112,7 +112,7 @@ class SecretaryMediaStore(private val context: Context) {
             if (!dir.exists() || !dir.isDirectory || !dir.canRead()) continue
             runCatching {
                 dir.listFiles()?.forEach { f ->
-                    if (f.isFile && f.canRead() && f.name.endsWith(".litertlm", ignoreCase = true)) {
+                    if (f.isFile && f.canRead() && isSupportedModelFileName(f.name)) {
                         candidates += f
                     }
                 }
@@ -139,6 +139,9 @@ class SecretaryMediaStore(private val context: Context) {
         }.getOrNull()
     }
 }
+
+internal fun isSupportedModelFileName(fileName: String): Boolean =
+    fileName.endsWith(".litertlm", ignoreCase = true)
 
 internal fun uniqueVideoFileName(slotKey: String, uniqueSuffix: String = UUID.randomUUID().toString()): String =
     "flow_${slotKey}_$uniqueSuffix.mp4"

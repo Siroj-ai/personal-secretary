@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,6 +72,9 @@ import com.personalsecretary.app.ui.theme.ObsidianBg
 import com.personalsecretary.app.ui.theme.TextMuted
 import com.personalsecretary.app.ui.theme.TextPrimary
 import com.personalsecretary.app.ui.theme.TextSecondary
+import com.personalsecretary.app.ui.FileUiMetadata
+import com.personalsecretary.app.ui.VoiceSpeedEdit
+import com.personalsecretary.app.ui.inspectFilesForUi
 import com.personalsecretary.app.update.OtaUpdateState
 import com.personalsecretary.app.voice.ClaraVoiceEngine
 import com.personalsecretary.app.voice.VoiceEngineState
@@ -237,6 +241,16 @@ private fun SecretarySetupTabContent(
     var customNotes by remember(profile.customDossierNotes) { mutableStateOf(profile.customDossierNotes) }
     var githubRepo by remember(profile.githubRepo) { mutableStateOf(profile.githubRepo) }
     var githubToken by remember(profile.githubToken) { mutableStateOf(profile.githubToken) }
+    var voiceSpeedEdit by remember(profile.voiceSpeed) { mutableStateOf(VoiceSpeedEdit(profile.voiceSpeed)) }
+    val metadataPaths = remember(detectedModelFiles, videoSlots) {
+        (detectedModelFiles.map { it.absolutePath } + videoSlots.values).toSet()
+    }
+    val fileMetadata by produceState<Map<String, FileUiMetadata>>(
+        initialValue = emptyMap(),
+        metadataPaths
+    ) {
+        value = inspectFilesForUi(metadataPaths)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -269,13 +283,16 @@ private fun SecretarySetupTabContent(
                     Text("Detected .litertlm files:", style = MaterialTheme.typography.labelSmall, color = EmeraldAccent)
                     Spacer(Modifier.height(4.dp))
                     detectedModelFiles.forEach { file ->
-                        val sizeMb = file.length() / (1024L * 1024L)
+                        val sizeMb = fileMetadata[file.absolutePath]?.lengthBytes?.div(1024L * 1024L)
                         OutlinedButton(
                             onClick = { onSelectModelPath(file.absolutePath) },
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
                         ) {
-                            Text("${file.name} ($sizeMb MB)", maxLines = 1)
+                            Text(
+                                if (sizeMb != null) "${file.name} ($sizeMb MB)" else "${file.name} (checking size…)",
+                                maxLines = 1
+                            )
                         }
                     }
                 }
@@ -524,16 +541,18 @@ private fun SecretarySetupTabContent(
                 ) {
                     Text("Speaking Pace", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
                     Text(
-                        text = "${String.format(Locale.US, "%.2f", profile.voiceSpeed)}x",
+                        text = "${String.format(Locale.US, "%.2f", voiceSpeedEdit.value)}x",
                         style = MaterialTheme.typography.labelMedium,
                         color = AccentGold
                     )
                 }
                 Slider(
-                    value = profile.voiceSpeed.coerceIn(0.80f, 1.25f),
-                    onValueChange = { next ->
-                        val snapped = (kotlin.math.round(next * 20f) / 20f).coerceIn(0.80f, 1.25f)
-                        onSaveProfile(profile.copy(voiceSpeed = snapped))
+                    value = voiceSpeedEdit.value.coerceIn(0.80f, 1.25f),
+                    onValueChange = { next -> voiceSpeedEdit = voiceSpeedEdit.preview(next) },
+                    onValueChangeFinished = {
+                        val (finished, committedValue) = voiceSpeedEdit.finish()
+                        voiceSpeedEdit = finished
+                        committedValue?.let { onSaveProfile(profile.copy(voiceSpeed = it)) }
                     },
                     valueRange = 0.80f..1.25f,
                     colors = SliderDefaults.colors(
@@ -594,7 +613,8 @@ private fun SecretarySetupTabContent(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SecretaryVideoSlot.entries.forEach { slot ->
                         val assigned = videoSlots[slot.slotKey]
-                        val exists = assigned != null && File(assigned).exists()
+                        val assignedMetadata = assigned?.let(fileMetadata::get)
+                        val exists = assignedMetadata?.exists == true
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = CardSurfaceElevated,
@@ -609,7 +629,12 @@ private fun SecretarySetupTabContent(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(slot.title, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                                     Text(
-                                        text = if (assigned != null && exists) "Assigned (${File(assigned).length() / 1024} KB)" else slot.subtitle,
+                                        text = when {
+                                            assigned == null -> slot.subtitle
+                                            assignedMetadata == null -> "Checking saved video…"
+                                            exists -> "Assigned (${assignedMetadata.lengthBytes / 1024} KB)"
+                                            else -> slot.subtitle
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (exists) EmeraldAccent else TextMuted
                                     )

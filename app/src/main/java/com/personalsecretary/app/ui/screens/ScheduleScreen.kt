@@ -66,6 +66,8 @@ import com.personalsecretary.app.data.SecretaryTask
 import com.personalsecretary.app.data.TaskCategory
 import com.personalsecretary.app.data.TaskPriority
 import com.personalsecretary.app.data.TaskRecurrence
+import com.personalsecretary.app.schedule.TaskDueDateInput
+import com.personalsecretary.app.schedule.parseTaskDueDateInput
 import com.personalsecretary.app.ui.components.ExecutiveCard
 import com.personalsecretary.app.ui.components.SectionHeader
 import com.personalsecretary.app.ui.theme.AccentGold
@@ -671,7 +673,7 @@ private fun AddTaskDialog(
         reminderEnabled: Boolean
     ) -> Unit
 ) {
-    val fmt = remember { DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm") }
+    val fmt = remember { DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm") }
     val zone = remember { ZoneId.systemDefault() }
     val defaultDue = remember {
         LocalDateTime.now(zone).plusHours(1).withSecond(0).withNano(0)
@@ -684,6 +686,7 @@ private fun AddTaskDialog(
     var recurrence by remember { mutableStateOf(initialRecurrence) }
     var dueText by remember { mutableStateOf(defaultDue.format(fmt)) }
     var reminderEnabled by remember { mutableStateOf(true) }
+    val dueDateInput = remember(dueText, fmt, zone) { parseTaskDueDateInput(dueText, fmt, zone) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -737,6 +740,10 @@ private fun AddTaskDialog(
                     onValueChange = { dueText = it },
                     label = { Text("Due Date & Time (YYYY-MM-DD HH:mm)") },
                     singleLine = true,
+                    isError = dueDateInput is TaskDueDateInput.Invalid,
+                    supportingText = if (dueDateInput is TaskDueDateInput.Invalid) {
+                        { Text("Enter a valid date and time, or choose No time.") }
+                    } else null,
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(
@@ -789,10 +796,10 @@ private fun AddTaskDialog(
                 onClick = {
                     val clean = title.trim()
                     if (clean.isEmpty()) return@Button
-                    val dueMillis = dueText.trim().takeIf { it.isNotEmpty() }?.let { raw ->
-                        runCatching {
-                            LocalDateTime.parse(raw, fmt).atZone(zone).toInstant().toEpochMilli()
-                        }.getOrNull()
+                    val dueMillis = when (val parsed = dueDateInput) {
+                        is TaskDueDateInput.Valid -> parsed.epochMillis
+                        TaskDueDateInput.NoTime -> null
+                        TaskDueDateInput.Invalid -> return@Button
                     }
                     onSubmit(clean, notes.trim(), dueMillis, priority, category, recurrence, reminderEnabled)
                 }

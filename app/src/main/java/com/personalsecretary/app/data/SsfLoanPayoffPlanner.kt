@@ -166,7 +166,6 @@ object SsfLoanPayoffPlanner {
             remainingPrincipal <= 0.0 -> 1
             monthlyNetSurplusEstimate >= 28_000.0 -> 12
             monthlyNetSurplusEstimate >= 16_000.0 -> 18
-            monthlyNetSurplusEstimate >= 10_000.0 -> 24
             else -> 24
         }
         val recPrincipalAfter = (principal - (recommendedLump - accrued).coerceAtLeast(0.0)).coerceAtLeast(0.0)

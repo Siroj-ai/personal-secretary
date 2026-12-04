@@ -1,5 +1,6 @@
 package com.personalsecretary.app.market
 
+import com.personalsecretary.app.BuildConfig
 import com.personalsecretary.app.data.NepalIpoItem
 import com.personalsecretary.app.data.NepalMarketSnapshot
 import com.personalsecretary.app.data.NepseStockPick
@@ -61,7 +62,7 @@ class NepalMarketClient {
     private fun fetchText(url: String): String {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "PersonalSecretary-Android/1.3")
+            .header("User-Agent", marketUserAgent(BuildConfig.VERSION_NAME))
             .header("Accept", "application/json")
             .build()
         return client.newCall(req).execute().use { resp ->
@@ -154,7 +155,7 @@ class NepalMarketClient {
                     lowerName.contains("mutual fund") ||
                     lowerName.contains("fund") ||
                     lowerName.contains("promoter") ||
-                    symbol.endsWith("P", ignoreCase = false) && symbol.length >= 5
+                    isPromoterShareSymbol(symbol)
                 ) continue
 
                 val ltp = obj.dbl("closingPrice")
@@ -200,7 +201,9 @@ class NepalMarketClient {
                     val symbol = obj.str("stockSymbol").trim()
                     val name = obj.str("companyName").trim()
                     val lowerName = name.lowercase(Locale.US)
-                    if (symbol.isBlank() || lowerName.contains("debenture") || lowerName.contains("fund") || lowerName.contains("promoter")) continue
+                    if (symbol.isBlank() || lowerName.contains("debenture") || lowerName.contains("fund") ||
+                        lowerName.contains("promoter") || isPromoterShareSymbol(symbol)
+                    ) continue
                     val ltp = obj.dbl("closingPrice")
                     val pct = obj.dbl("percentChange")
                     val turnover = obj.dbl("amount")
@@ -245,3 +248,9 @@ class NepalMarketClient {
         private fun round2(v: Double): Double = (v * 100.0).roundToLong() / 100.0
     }
 }
+
+internal fun isPromoterShareSymbol(symbol: String): Boolean =
+    symbol.endsWith("P") && symbol.length >= 5
+
+internal fun marketUserAgent(versionName: String): String =
+    "PersonalSecretary-Android/$versionName"

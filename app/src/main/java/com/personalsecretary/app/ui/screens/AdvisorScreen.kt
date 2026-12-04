@@ -55,6 +55,7 @@ import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.media.SecretaryPresenceBanner
 import com.personalsecretary.app.ui.components.formatExecutiveMarkdown
+import com.personalsecretary.app.ui.isMessageCurrentlySpeaking
 import com.personalsecretary.app.ui.theme.AccentGold
 import com.personalsecretary.app.ui.theme.AccentGoldSoft
 import com.personalsecretary.app.ui.theme.CardBorder
@@ -77,6 +78,7 @@ fun AdvisorScreen(
     engineStatusLabel: String,
     isGemmaReady: Boolean,
     isSpeakingVoice: Boolean,
+    activeMessageId: String?,
     activeVideoSlot: SecretaryVideoSlot,
     activeAlertReason: String?,
     videoSlots: Map<String, String>,
@@ -84,7 +86,7 @@ fun AdvisorScreen(
     onStopGeneration: () -> Unit,
     onClearChat: () -> Unit,
     onToggleVoiceBriefing: () -> Unit,
-    onSpeakMessage: (String) -> Unit,
+    onSpeakMessage: (String, String) -> Unit,
     onStopSpeaking: () -> Unit,
     onToggleVideoMute: () -> Unit,
     onOpenBrainSetup: () -> Unit
@@ -259,8 +261,8 @@ fun AdvisorScreen(
             items(messages, key = { it.id }) { msg ->
                 ChatBubble(
                     message = msg,
-                    isSpeakingVoice = isSpeakingVoice,
-                    onSpeakMessage = onSpeakMessage,
+                    isSpeakingVoice = isSpeakingVoice && isMessageCurrentlySpeaking(msg.id, activeMessageId),
+                    onSpeakMessage = { text -> onSpeakMessage(text, msg.id) },
                     onStopSpeaking = onStopSpeaking
                 )
             }

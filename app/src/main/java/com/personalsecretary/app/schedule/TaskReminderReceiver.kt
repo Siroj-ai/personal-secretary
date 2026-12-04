@@ -38,6 +38,35 @@ class TaskReminderReceiver : BroadcastReceiver() {
             if (!granted) return
         }
 
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val secretaryName = runCatching {
+                    val db = SecretaryDatabase(context.applicationContext)
+                    withResourceCleanup(db, { it.close() }) { database ->
+                        database.loadProfile().secretaryName
+                    }
+                }.getOrDefault("")
+                postReminderNotification(context.applicationContext, taskId, title, notes, category, priority, secretaryName)
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "secretary_reminders"
+    }
+
+    private fun postReminderNotification(
+        context: Context,
+        taskId: String,
+        title: String,
+        notes: String,
+        category: String,
+        priority: String,
+        secretaryName: String
+    ) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -62,16 +91,14 @@ class TaskReminderReceiver : BroadcastReceiver() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
         val bodyText = if (notes.isNotBlank()) {
             "[$category · $priority] $notes"
         } else {
             "$category reminder ($priority priority) — tap to review with your secretary."
         }
-
-        val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Clara · $title")
+            .setContentTitle(taskReminderNotificationTitle(secretaryName, title))
             .setContentText(bodyText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -79,13 +106,10 @@ class TaskReminderReceiver : BroadcastReceiver() {
             .setAutoCancel(true)
             .build()
 
-        runCatching {
-            NotificationManagerCompat.from(context).notify(taskId.hashCode(), notif)
-        }
-    }
-
-    companion object {
-        private const val CHANNEL_ID = "secretary_reminders"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        runCatching { NotificationManagerCompat.from(context).notify(taskId.hashCode(), notification) }
     }
 }
 

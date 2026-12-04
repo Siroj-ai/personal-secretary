@@ -141,11 +141,7 @@ class GemmaAdvisorEngine(private val context: Context) {
                 // Keep combined input strictly inside Gemma 4's 4096-token KV window
                 // (Gemma tokenizes digits individually, so cap character budget conservatively).
                 val trimmedHistory = recentHistorySummary.trim().takeLast(520)
-                val trimmedDossier = if (dossierContext.length > 5200) {
-                    dossierContext.take(5200) + "\n[dossier truncated for context window]"
-                } else {
-                    dossierContext
-                }
+                val trimmedDossier = DossierContextBudget.fit(dossierContext, maxChars = 5200)
                 val fullTurnPrompt = buildString {
                     appendLine(trimmedDossier)
                     if (trimmedHistory.isNotBlank()) {

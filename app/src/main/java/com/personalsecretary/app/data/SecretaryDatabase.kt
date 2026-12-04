@@ -59,23 +59,6 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
         db.execSQL(
             """
-            CREATE TABLE mental_checkins (
-                id TEXT PRIMARY KEY,
-                timestamp_millis INTEGER NOT NULL,
-                date_iso TEXT NOT NULL,
-                mood INTEGER NOT NULL,
-                energy INTEGER NOT NULL,
-                stress INTEGER NOT NULL,
-                sleep_hours REAL NOT NULL,
-                tags_json TEXT NOT NULL,
-                note TEXT NOT NULL
-            )
-            """.trimIndent()
-        )
-        db.execSQL("CREATE INDEX idx_checkins_ts ON mental_checkins(timestamp_millis DESC)")
-
-        db.execSQL(
-            """
             CREATE TABLE chat_messages (
                 id TEXT PRIMARY KEY,
                 role TEXT NOT NULL,
@@ -114,6 +97,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             }
             createTransactionSplitsTable(db)
         }
+        legacyMentalCheckinCleanupStatements(oldVersion).forEach(db::execSQL)
     }
 
     private fun createTransactionSplitsTable(db: SQLiteDatabase) {
@@ -711,24 +695,6 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete("chat_messages", null, null)
     }
 
-    suspend fun wipeAllPersonalData() = withContext(Dispatchers.IO) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.delete("transactions", null, null)
-            db.delete("transaction_splits", null, null)
-            db.delete("daily_steps", null, null)
-            db.delete("mental_checkins", null, null)
-            db.delete("chat_messages", null, null)
-            db.delete("secretary_tasks", null, null)
-            db.delete("email_alerts", null, null)
-            db.delete("app_kv", null, null)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-    }
-
     suspend fun getStringValue(key: String): String? = withContext(Dispatchers.IO) { getKv(key) }
     suspend fun putStringValue(key: String, value: String) = withContext(Dispatchers.IO) { putKv(key, value) }
 
@@ -752,7 +718,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "personal_secretary.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
         private const val KEY_PROFILE = "profile_v1"
         private const val KEY_SSF = "ssf_v1"
         private const val KEY_EARNINGS = "earnings_v1"

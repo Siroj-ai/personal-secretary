@@ -60,6 +60,8 @@ data class GoogleVoiceOption(
 
 data class VoiceEngineState(
     val isSpeaking: Boolean = false,
+    val activeMessageId: String? = null,
+    val playbackGeneration: Long = 0L,
     val isKokoroInstalled: Boolean = false,
     val isKokoroLoaded: Boolean = false,
     val isKokoroLoading: Boolean = false,
@@ -89,6 +91,7 @@ class ClaraVoiceEngine(
     val state: StateFlow<VoiceEngineState> = _state.asStateFlow()
 
     private val kokoroMutex = Mutex()
+    private val playbackTransitionLock = Any()
     private var kokoroTts: OfflineTts? = null
     private var loadedKokoroDir: String = ""
     private var loadedKokoroLexicon: String = ""
@@ -150,25 +153,24 @@ class ClaraVoiceEngine(
         engine.language = Locale.US
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
-                _state.update { it.copy(isSpeaking = true) }
+                val generation = parseGoogleTtsUtteranceTag(utteranceId)?.generation ?: return
+                markPlaybackSpeaking(generation)
             }
 
             override fun onDone(utteranceId: String?) {
-                if (utteranceId == UTTERANCE_LAST_ID) {
-                    releaseAudioFocus()
-                    _state.update { it.copy(isSpeaking = false) }
-                }
+                val tag = parseGoogleTtsUtteranceTag(utteranceId) ?: return
+                if (tag.isFinal) finishPlayback(tag.generation)
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                releaseAudioFocus()
-                _state.update { it.copy(isSpeaking = false) }
+                val generation = parseGoogleTtsUtteranceTag(utteranceId)?.generation ?: return
+                finishPlayback(generation)
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                releaseAudioFocus()
-                _state.update { it.copy(isSpeaking = false) }
+                val generation = parseGoogleTtsUtteranceTag(utteranceId)?.generation ?: return
+                finishPlayback(generation)
             }
         })
 
@@ -218,12 +220,13 @@ class ClaraVoiceEngine(
         }
     }
 
-    fun speak(rawText: String, profile: SecretaryProfile) {
+    fun speak(rawText: String, profile: SecretaryProfile, messageId: String? = null) {
         val sentences = SpeechTextFormatter.prepareSpokenSentences(rawText)
         if (sentences.isEmpty()) return
 
         val previousSpeakJob = activeSpeakJob
         stop()
+        val playbackGeneration = beginPlayback(messageId)
 
         val useKokoro = when (profile.voiceEngineMode) {
             MODE_GOOGLE_HD -> false
@@ -234,30 +237,32 @@ class ClaraVoiceEngine(
         if (useKokoro) {
             activeSpeakJob = scope.launch(Dispatchers.IO) {
                 previousSpeakJob?.join()
+                if (!isPlaybackCurrent(playbackGeneration)) return@launch
                 stopRequested.set(false)
                 val dir = locateKokoroModelDir()
                 if (dir == null) {
-                    speakWithGoogleHd(sentences, profile)
+                    speakWithGoogleHd(sentences, profile, playbackGeneration)
                     return@launch
                 }
                 val loaded = ensureKokoroLoaded(dir, profile.kokoroVoiceId)
                 if (!loaded || stopRequested.get()) {
                     if (!stopRequested.get()) {
-                        speakWithGoogleHd(sentences, profile)
+                        speakWithGoogleHd(sentences, profile, playbackGeneration)
                     }
                     return@launch
                 }
-                speakWithKokoroStreaming(sentences, profile)
+                speakWithKokoroStreaming(sentences, profile, playbackGeneration)
             }
         } else if (previousSpeakJob != null) {
             activeSpeakJob = scope.launch(Dispatchers.Main.immediate) {
                 previousSpeakJob.join()
+                if (!isPlaybackCurrent(playbackGeneration)) return@launch
                 stopRequested.set(false)
-                speakWithGoogleHd(sentences, profile)
+                speakWithGoogleHd(sentences, profile, playbackGeneration)
             }
         } else {
             stopRequested.set(false)
-            speakWithGoogleHd(sentences, profile)
+            speakWithGoogleHd(sentences, profile, playbackGeneration)
         }
     }
 
@@ -267,6 +272,7 @@ class ClaraVoiceEngine(
     }
 
     fun stop() {
+        invalidatePlayback()
         stopRequested.set(true)
         activeSpeakJob?.cancel()
         try {
@@ -281,7 +287,43 @@ class ClaraVoiceEngine(
         }
         runCatching { googleTts?.stop() }
         releaseAudioFocus()
-        _state.update { it.copy(isSpeaking = false) }
+    }
+
+    private fun beginPlayback(messageId: String?): Long = synchronized(playbackTransitionLock) {
+        var generation = 0L
+        _state.update { current ->
+            current.beginPlayback(messageId).also { generation = it.playbackGeneration }
+        }
+        generation
+    }
+
+    private fun invalidatePlayback() = synchronized(playbackTransitionLock) {
+        _state.update { it.invalidatePlayback() }
+    }
+
+    private fun isPlaybackCurrent(generation: Long): Boolean = synchronized(playbackTransitionLock) {
+        _state.value.playbackGeneration == generation
+    }
+
+    private fun markPlaybackSpeaking(generation: Long): Boolean = synchronized(playbackTransitionLock) {
+        if (_state.value.playbackGeneration != generation) return@synchronized false
+        _state.update { it.markSpeakingIfCurrent(generation) }
+        true
+    }
+
+    private fun preparePlayback(generation: Long, prepareAudio: () -> Unit): Boolean =
+        synchronized(playbackTransitionLock) {
+            if (_state.value.playbackGeneration != generation) return@synchronized false
+            _state.update { it.markSpeakingIfCurrent(generation) }
+            prepareAudio()
+            true
+        }
+
+    private fun finishPlayback(generation: Long): Boolean = synchronized(playbackTransitionLock) {
+        if (_state.value.playbackGeneration != generation) return@synchronized false
+        _state.update { it.finishPlaybackIfCurrent(generation) }
+        releaseAudioFocus()
+        true
     }
 
     fun downloadAndInstallKokoroModel(onCompleted: (Result<String>) -> Unit = {}) {
@@ -512,9 +554,18 @@ class ClaraVoiceEngine(
         }
     }
 
-    private suspend fun speakWithKokoroStreaming(sentences: List<String>, profile: SecretaryProfile) {
+    private suspend fun speakWithKokoroStreaming(
+        sentences: List<String>,
+        profile: SecretaryProfile,
+        playbackGeneration: Long
+    ) {
         kokoroMutex.withLock {
-            val engine = kokoroTts ?: return@withLock
+            if (!isPlaybackCurrent(playbackGeneration)) return@withLock
+            val engine = kokoroTts
+            if (engine == null) {
+                finishPlayback(playbackGeneration)
+                return@withLock
+            }
             val sampleRate = engine.sampleRate().takeIf { it > 0 } ?: 24000
             val sid = profile.kokoroVoiceId.coerceIn(0, (engine.numSpeakers() - 1).coerceAtLeast(0))
             val speed = profile.voiceSpeed.coerceIn(0.75f, 1.35f)
@@ -544,11 +595,19 @@ class ClaraVoiceEngine(
                 .build()
             val releaseTrack = ReleaseOnce { track.release() }
 
-            activeTrack = track
-            requestAudioFocus()
+            if (!isPlaybackCurrent(playbackGeneration)) {
+                runCatching { releaseTrack.release() }
+                return@withLock
+            }
+            if (!preparePlayback(playbackGeneration) {
+                    activeTrack = track
+                    requestAudioFocus()
+                }) {
+                runCatching { releaseTrack.release() }
+                return@withLock
+            }
             _state.update {
                 it.copy(
-                    isSpeaking = true,
                     activeVoiceLabel = "Kokoro-82M · ${preset.label}"
                 )
             }
@@ -593,8 +652,7 @@ class ClaraVoiceEngine(
                     clearActive = { if (activeTrack === track) activeTrack = null },
                     release = { runCatching { releaseTrack.release() } }
                 )
-                releaseAudioFocus()
-                _state.update { it.copy(isSpeaking = false) }
+                finishPlayback(playbackGeneration)
             }
         }
     }
@@ -623,20 +681,27 @@ class ClaraVoiceEngine(
         return out
     }
 
-    private fun speakWithGoogleHd(sentences: List<String>, profile: SecretaryProfile) {
+    private fun speakWithGoogleHd(sentences: List<String>, profile: SecretaryProfile, playbackGeneration: Long) {
         val engine = googleTts
-        if (!googleTtsReady || engine == null) return
+        if (!googleTtsReady || engine == null) {
+            finishPlayback(playbackGeneration)
+            return
+        }
 
         applyGoogleVoiceSettings(engine, profile)
-        requestAudioFocus()
-        _state.update { it.copy(isSpeaking = true) }
+        if (!preparePlayback(playbackGeneration) { requestAudioFocus() }) return
 
         sentences.forEachIndexed { idx, sentence ->
+            if (!isPlaybackCurrent(playbackGeneration)) return
             val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            val uttId = if (idx == sentences.lastIndex) UTTERANCE_LAST_ID else "sec_chunk_$idx"
+            val uttId = googleTtsUtteranceId(playbackGeneration, idx, isFinal = idx == sentences.lastIndex)
             engine.speak(sentence, mode, null, uttId)
-            if (idx < sentences.lastIndex) {
-                engine.playSilentUtterance(140L, TextToSpeech.QUEUE_ADD, "sec_pause_$idx")
+            if (idx < sentences.lastIndex && isPlaybackCurrent(playbackGeneration)) {
+                engine.playSilentUtterance(
+                    140L,
+                    TextToSpeech.QUEUE_ADD,
+                    googleTtsPauseUtteranceId(playbackGeneration, idx)
+                )
             }
         }
     }
@@ -800,8 +865,6 @@ class ClaraVoiceEngine(
     companion object {
         private const val TAG = "ClaraVoiceEngine"
         private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
-        private const val UTTERANCE_LAST_ID = "clara_utt_last"
-
         const val MODE_AUTO = "AUTO"
         const val MODE_KOKORO = "KOKORO"
         const val MODE_GOOGLE_HD = "GOOGLE_HD"

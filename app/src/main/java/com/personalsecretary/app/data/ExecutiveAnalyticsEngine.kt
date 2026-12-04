@@ -1154,13 +1154,14 @@ object ExecutiveAnalyticsEngine {
      * Repairs quantized GPU FP16 digit-token stutters (e.g. "Rs. 1,7300.00" -> "Rs. 1,730.00",
      * "Rs.1,1666.7" -> "Rs. 1,166.67", "2026-1111-25" -> "2026-11-25", "Rs. 0.000.00" -> "Rs. 0.00")
      * using reference-grounded amount snapping, structural grammar fixes, and optional strict
-     * grounding that blocks any fabricated/merged Rs. figure not present in Verified Figures/dossier.
+     * grounding that blocks any fabricated or merged configured-currency figure absent from the dossier.
      */
     fun sanitizeGemmaNumericGlitches(
         raw: String,
         referenceText: String = "",
         strictReferenceGrounding: Boolean = false,
-        isStreamingPartial: Boolean = false
+        isStreamingPartial: Boolean = false,
+        currencySymbol: String = "Rs."
     ): String {
         if (raw.isBlank()) return raw
         var out = raw
@@ -1236,8 +1237,9 @@ object ExecutiveAnalyticsEngine {
             m.value
         }
 
-        // 2. Context-aware, strict reference-grounded & structural fix for Rs. currency tokens
-        val amountRegex = Regex("Rs\\.\\s*([\\d,]+(?:\\.\\d+)*)")
+        // 2. Context-aware, strict reference-grounded & structural fix for the active profile currency
+        val currency = currencySymbol.trim().ifBlank { "Rs." }
+        val amountRegex = Regex("${Regex.escape(currency)}\\s*([\\d,]+(?:\\.\\d+)*)")
         val knownAmounts = if (referenceText.isNotBlank()) {
             amountRegex.findAll(referenceText).map { it.groupValues[1] }.distinct().toList()
         } else {
@@ -1248,7 +1250,7 @@ object ExecutiveAnalyticsEngine {
         }.toMap()
         val knownBySig = knownAmounts.groupBy { digitSignature(it) }
         val knownByIntSig = knownAmounts.groupBy { digitSignature(it.substringBefore(".")) }
-        val unverifiedPlaceholder = "__UNVERIFIED_RS__"
+        val unverifiedPlaceholder = "__UNVERIFIED_CURRENCY__"
 
         out = amountRegex.replace(out) { m ->
             val rawNum = m.groupValues[1]
@@ -1259,13 +1261,13 @@ object ExecutiveAnalyticsEngine {
 
             // (a) Already an exact verified amount from reference text (string or exact numeric value)
             if (rawNum in knownAmounts) {
-                return@replace "Rs. $rawNum"
+                return@replace "$currency $rawNum"
             }
             val parsedVal = if (rawNum.count { it == '.' } <= 1) {
                 rawNum.replace(",", "").toDoubleOrNull()?.let { DayBookParserAndHygiene.round2(it) }
             } else null
             if (parsedVal != null && knownNumericValues.containsKey(parsedVal)) {
-                return@replace "Rs. ${knownNumericValues.getValue(parsedVal)}"
+                return@replace "$currency ${knownNumericValues.getValue(parsedVal)}"
             }
 
             // Detect malformed FP16 GPU digit stutters:
@@ -1284,35 +1286,35 @@ object ExecutiveAnalyticsEngine {
                 val sig = digitSignature(rawNum)
                 val sigMatches = knownBySig[sig].orEmpty()
                 if (sigMatches.size == 1) {
-                    return@replace "Rs. ${sigMatches.first()}"
+                    return@replace "$currency ${sigMatches.first()}"
                 }
                 val intPart = rawNum.substringBefore(".")
                 val intMatches = knownByIntSig[digitSignature(intPart)].orEmpty()
                 if (intMatches.size == 1) {
-                    return@replace "Rs. ${intMatches.first()}"
+                    return@replace "$currency ${intMatches.first()}"
                 }
                 val bestKnown = findClosestReferenceAmount(rawNum, knownAmounts)
                 if (bestKnown != null) {
-                    return@replace "Rs. $bestKnown"
+                    return@replace "$currency $bestKnown"
                 }
                 if (strictReferenceGrounding && knownAmounts.isNotEmpty()) {
                     return@replace unverifiedPlaceholder
                 }
-                return@replace "Rs. ${repairMalformedAmountStructurally(rawNum)}"
+                return@replace "$currency ${repairMalformedAmountStructurally(rawNum)}"
             }
 
-            // (b) Well-formatted but fabricated/merged Rs. figure not present in Verified Figures/dossier
+            // (b) Well-formatted but fabricated/merged configured-currency figure absent from the dossier
             if (strictReferenceGrounding && knownAmounts.isNotEmpty()) {
                 return@replace unverifiedPlaceholder
             }
             m.value
         }
 
-        // Cleanly phrase any blocked unverified Rs. figures so prose reads naturally without contradicting Verified Figures
+        // Cleanly phrase blocked currency figures so prose reads naturally without contradicting Verified Figures
         if (out.contains(unverifiedPlaceholder)) {
             // Strip parenthetical unverified amounts like "(Rs. 99,888.00)"
             out = out.replace(Regex("\\s*\\(\\s*$unverifiedPlaceholder\\s*\\)"), "")
-            // Collapse "of __UNVERIFIED_RS__" or "was __UNVERIFIED_RS__ across 111 entries" cleanly
+            // Collapse "of __UNVERIFIED_CURRENCY__" or "was __UNVERIFIED_CURRENCY__ across 111 entries" cleanly
             out = out.replace(Regex("$unverifiedPlaceholder\\s+across\\s+\\d+\\s+entries", RegexOption.IGNORE_CASE), "the verified figure above")
             out = out.replace(Regex("\\bof\\s+$unverifiedPlaceholder\\b", RegexOption.IGNORE_CASE), "shown in the verified figures above")
             out = out.replace(unverifiedPlaceholder, "the verified figure above")
@@ -1320,7 +1322,7 @@ object ExecutiveAnalyticsEngine {
             out = out.replace(Regex(" {2,}"), " ")
         }
 
-        // 3. Generic double-decimal & 3-zero decimal cleanup outside Rs. tokens
+        // 3. Generic double-decimal & 3-zero decimal cleanup outside configured-currency tokens
         out = out.replace(Regex("(\\d[\\d,]*)\\.0+\\.0+\\b"), "$1.00")
         out = out.replace(Regex("(\\d[\\d,]*)\\.(\\d)\\.\\2(\\d)\\b"), "$1.$2$3")
         out = out.replace(Regex("(\\d[\\d,]*)\\.000+\\b"), "$1.00")
