@@ -7,7 +7,7 @@ A privacy-first native Android (Kotlin + Jetpack Compose + Material 3) executive
 - **Nepal Market Radar:** Screens public IPO/FPO listings and NEPSE secondary-market data for user review.
 - **Schedule & Inbox:** Calendar events, task reminders, and locally captured email notification alerts.
 - **Physical Health (Steps & Watch Vitals):** Reads **Android Health Connect** with a live hardware **`Sensor.TYPE_STEP_COUNTER`** fallback and ColorOS battery-optimization guidance.
-- **On-Device Intelligence (`LiteRT-LM` + `gemma-4-E4B-it.litertlm`):** Runs local Gemma 4 E4B with GPU acceleration (`Backend.GPU()`) + CPU fallback, grounded strictly in verified deterministic metrics (plus an instant Deterministic Consultant fallback when no model is loaded).
+- **Hybrid Executive Assistant (Tools + Actions):** Supports **Cloud Gemini API** (BYOK), **OpenAI-compatible providers** (OpenRouter, OpenAI, Groq, or local LAN Ollama), and **Offline LiteRT-LM** (`gemma-4-E4B-it.litertlm` or other `.litertlm` models) with a shared on-device tool layer: read-only SQLite analytics (`run_sql_query`, `query_ledger_totals`, `search_transactions`), real task reminder scheduling/completion, Day Book expense/income logging, live Google Sheets sync, step updates, and persistent executive memory (plus an instant Deterministic Consultant fallback).
 - **Google Flow Secretary Presence:** Optional 4-slot realistic executive MP4 video loops (`At Desk`, `Reviewing Dossier`, `Delivering Briefing`, `Executive Alert`) played locally via Media3 ExoPlayer.
 - **GitHub Releases OTA Self-Updater:** Built-in in-app update checker, SHA-256 checksum verification, private/public repo support, and `FileProvider` package installer handoff.
 

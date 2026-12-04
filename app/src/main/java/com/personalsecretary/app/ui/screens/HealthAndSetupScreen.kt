@@ -27,6 +27,12 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.ui.text.input.VisualTransformation
+import com.personalsecretary.app.ai.AdvisorBrainModes
+import com.personalsecretary.app.ai.GeminiCloudAdvisorClient
+import com.personalsecretary.app.ai.OpenAiCompatibleAdvisorClient
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -98,6 +104,8 @@ fun HealthAndSetupScreen(
     engineStatusLabel: String,
     isModelLoading: Boolean,
     isGemmaLoaded: Boolean,
+    isTestingGeminiKey: Boolean = false,
+    isTestingOpenAiKey: Boolean = false,
     modelImportProgress: String?,
     voiceState: VoiceEngineState,
     otaState: OtaUpdateState,
@@ -116,6 +124,8 @@ fun HealthAndSetupScreen(
     onSelectModelPath: (String) -> Unit,
     onLoadGemma: () -> Unit,
     onUnloadGemma: () -> Unit,
+    onTestGeminiConnection: (String, String) -> Unit = { _, _ -> },
+    onTestOpenAiConnection: (String, String, String) -> Unit = { _, _, _ -> },
     onPickFlowVideo: (SecretaryVideoSlot) -> Unit,
     onRemoveFlowVideo: (SecretaryVideoSlot) -> Unit,
     onDownloadKokoroVoice: () -> Unit,
@@ -178,6 +188,8 @@ fun HealthAndSetupScreen(
                 engineStatusLabel = engineStatusLabel,
                 isModelLoading = isModelLoading,
                 isGemmaLoaded = isGemmaLoaded,
+                isTestingGeminiKey = isTestingGeminiKey,
+                isTestingOpenAiKey = isTestingOpenAiKey,
                 modelImportProgress = modelImportProgress,
                 voiceState = voiceState,
                 otaState = otaState,
@@ -189,6 +201,8 @@ fun HealthAndSetupScreen(
                 onSelectModelPath = onSelectModelPath,
                 onLoadGemma = onLoadGemma,
                 onUnloadGemma = onUnloadGemma,
+                onTestGeminiConnection = onTestGeminiConnection,
+                onTestOpenAiConnection = onTestOpenAiConnection,
                 onPickFlowVideo = onPickFlowVideo,
                 onRemoveFlowVideo = onRemoveFlowVideo,
                 onDownloadKokoroVoice = onDownloadKokoroVoice,
@@ -210,6 +224,8 @@ private fun SecretarySetupTabContent(
     engineStatusLabel: String,
     isModelLoading: Boolean,
     isGemmaLoaded: Boolean,
+    isTestingGeminiKey: Boolean,
+    isTestingOpenAiKey: Boolean,
     modelImportProgress: String?,
     voiceState: VoiceEngineState,
     otaState: OtaUpdateState,
@@ -221,6 +237,8 @@ private fun SecretarySetupTabContent(
     onSelectModelPath: (String) -> Unit,
     onLoadGemma: () -> Unit,
     onUnloadGemma: () -> Unit,
+    onTestGeminiConnection: (String, String) -> Unit,
+    onTestOpenAiConnection: (String, String, String) -> Unit,
     onPickFlowVideo: (SecretaryVideoSlot) -> Unit,
     onRemoveFlowVideo: (SecretaryVideoSlot) -> Unit,
     onDownloadKokoroVoice: () -> Unit,
@@ -241,6 +259,12 @@ private fun SecretarySetupTabContent(
     var customNotes by remember(profile.customDossierNotes) { mutableStateOf(profile.customDossierNotes) }
     var githubRepo by remember(profile.githubRepo) { mutableStateOf(profile.githubRepo) }
     var githubToken by remember(profile.githubToken) { mutableStateOf(profile.githubToken) }
+    var geminiApiKey by remember(profile.geminiApiKey) { mutableStateOf(profile.geminiApiKey) }
+    var showGeminiKey by remember { mutableStateOf(false) }
+    var openAiBaseUrl by remember(profile.openAiBaseUrl) { mutableStateOf(profile.openAiBaseUrl) }
+    var openAiApiKey by remember(profile.openAiApiKey) { mutableStateOf(profile.openAiApiKey) }
+    var openAiModelName by remember(profile.openAiModelName) { mutableStateOf(profile.openAiModelName) }
+    var showOpenAiKey by remember { mutableStateOf(false) }
     var voiceSpeedEdit by remember(profile.voiceSpeed) { mutableStateOf(VoiceSpeedEdit(profile.voiceSpeed)) }
     val metadataPaths = remember(detectedModelFiles, videoSlots) {
         (detectedModelFiles.map { it.absolutePath } + videoSlots.values).toSet()
@@ -257,19 +281,228 @@ private fun SecretarySetupTabContent(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. On-Device Intelligence: Gemma 4 E4B (LiteRT-LM)
+        // 1. Advisor Intelligence: Hybrid Cloud Gemini (Optional BYOK) + Offline LiteRT-LM (Tools)
         item {
             ExecutiveCard(borderColor = AccentGold.copy(alpha = 0.55f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Default.Memory, contentDescription = null, tint = AccentGold)
                     SectionHeader(
-                        title = "On-Device Intelligence (Gemma 4 E4B)",
+                        title = "Advisor Intelligence (Tools Enabled)",
                         subtitle = engineStatusLabel
                     )
                 }
                 Spacer(Modifier.height(10.dp))
+                Text("Advisor Brain Mode", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AdvisorBrainModes.ALL.forEach { (mode, label) ->
+                        FilterChip(
+                            selected = profile.advisorBrainMode.equals(mode, ignoreCase = true),
+                            onClick = { onSaveProfile(profile.copy(advisorBrainMode = mode)) },
+                            label = { Text(label, maxLines = 1) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentGold.copy(alpha = 0.22f),
+                                selectedLabelColor = AccentGold
+                            )
+                        )
+                    }
+                }
+
+                val showGeminiPanel = profile.advisorBrainMode.equals(AdvisorBrainModes.AUTO, ignoreCase = true) ||
+                    profile.advisorBrainMode.equals(AdvisorBrainModes.GEMINI_CLOUD, ignoreCase = true)
+                val showOpenAiPanel = profile.advisorBrainMode.equals(AdvisorBrainModes.OPENAI_COMPATIBLE, ignoreCase = true) ||
+                    (profile.advisorBrainMode.equals(AdvisorBrainModes.AUTO, ignoreCase = true) && profile.openAiApiKey.isNotBlank())
+
+                if (showGeminiPanel) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "Gemini Cloud Assistant (BYOK) — frontier reasoning + local SQLite SQL & real actions (tasks, Day Book logging, live sync, memory). Free keys at aistudio.google.com.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = geminiApiKey,
+                        onValueChange = { geminiApiKey = it },
+                        label = { Text("Gemini API Key (stored locally only)") },
+                        singleLine = true,
+                        visualTransformation = if (showGeminiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showGeminiKey = !showGeminiKey }) {
+                                Icon(
+                                    imageVector = if (showGeminiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showGeminiKey) "Hide API key" else "Show API key",
+                                    tint = TextMuted
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text("Gemini Cloud Model", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GeminiCloudAdvisorClient.PRESET_MODELS.forEach { (modelId, label) ->
+                            FilterChip(
+                                selected = profile.geminiModelName == modelId,
+                                onClick = { onSaveProfile(profile.copy(geminiModelName = modelId)) },
+                                label = { Text(label, maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = EmeraldAccent.copy(alpha = 0.22f),
+                                    selectedLabelColor = EmeraldAccent
+                                )
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onSaveProfile(profile.copy(geminiApiKey = geminiApiKey.trim())) },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (geminiApiKey.isBlank() && profile.geminiApiKey.isNotBlank()) "Clear Key" else "Save Key", maxLines = 1)
+                        }
+                        Button(
+                            onClick = {
+                                val cleanKey = geminiApiKey.trim()
+                                onSaveProfile(profile.copy(geminiApiKey = cleanKey))
+                                onTestGeminiConnection(cleanKey, profile.geminiModelName)
+                            },
+                            enabled = !isTestingGeminiKey && geminiApiKey.trim().isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = ObsidianBg),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isTestingGeminiKey) {
+                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = ObsidianBg)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Testing...")
+                            } else {
+                                Text("Test Gemini API", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+
+                if (showOpenAiPanel) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "OpenAI-Compatible Assistant (OpenRouter / OpenAI / Groq / Local LAN Ollama) — uses the same local SQLite SQL & executive action tools.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OpenAiCompatibleAdvisorClient.PROVIDER_PRESETS.forEach { (label, presetUrl, presetModel) ->
+                            FilterChip(
+                                selected = openAiBaseUrl.trim().equals(presetUrl, ignoreCase = true),
+                                onClick = {
+                                    openAiBaseUrl = presetUrl
+                                    openAiModelName = presetModel
+                                    onSaveProfile(profile.copy(openAiBaseUrl = presetUrl, openAiModelName = presetModel))
+                                },
+                                label = { Text(label, maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = EmeraldAccent.copy(alpha = 0.22f),
+                                    selectedLabelColor = EmeraldAccent
+                                )
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = openAiBaseUrl,
+                        onValueChange = { openAiBaseUrl = it },
+                        label = { Text("Base URL (HTTPS or local LAN http://192.168.x.x:11434/v1)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = openAiModelName,
+                        onValueChange = { openAiModelName = it },
+                        label = { Text("Model ID (e.g. google/gemini-2.5-flash, anthropic/claude-sonnet-4, gpt-4.1-mini)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = openAiApiKey,
+                        onValueChange = { openAiApiKey = it },
+                        label = { Text("API Key (optional for local LAN Ollama)") },
+                        singleLine = true,
+                        visualTransformation = if (showOpenAiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showOpenAiKey = !showOpenAiKey }) {
+                                Icon(
+                                    imageVector = if (showOpenAiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showOpenAiKey) "Hide API key" else "Show API key",
+                                    tint = TextMuted
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                onSaveProfile(
+                                    profile.copy(
+                                        openAiBaseUrl = openAiBaseUrl.trim(),
+                                        openAiApiKey = openAiApiKey.trim(),
+                                        openAiModelName = openAiModelName.trim()
+                                    )
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Save Config", maxLines = 1) }
+                        Button(
+                            onClick = {
+                                val u = openAiBaseUrl.trim()
+                                val k = openAiApiKey.trim()
+                                val m = openAiModelName.trim()
+                                onSaveProfile(profile.copy(openAiBaseUrl = u, openAiApiKey = k, openAiModelName = m))
+                                onTestOpenAiConnection(u, k, m)
+                            },
+                            enabled = !isTestingOpenAiKey && openAiBaseUrl.trim().isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = ObsidianBg),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isTestingOpenAiKey) {
+                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = ObsidianBg)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Testing...")
+                            } else {
+                                Text("Test API", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Text("Offline LiteRT-LM Model (Gemma 4 / Qwen .litertlm)", style = MaterialTheme.typography.labelMedium, color = AccentGold)
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    text = if (profile.modelPath.isNotBlank()) "Model: ${profile.modelPath}" else "No .litertlm model selected yet. Pick gemma-4-E4B-it.litertlm from your OnePlus 13.",
+                    text = if (profile.modelPath.isNotBlank()) "Model: ${profile.modelPath}" else "No .litertlm model selected yet. Pick gemma-4-E4B-it.litertlm (or another .litertlm checkpoint) from your OnePlus 13.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )

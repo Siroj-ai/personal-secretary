@@ -434,13 +434,17 @@ object DayBookParserAndHygiene {
 
     fun inferCategory(description: String, debit: Double, credit: Double): String {
         val d = description.lowercase(Locale.US)
+        val isLoanEntry = d.contains("gap loan") || d.contains("special loan") ||
+            Regex("\\bloan\\b").containsMatchIn(d)
         if (credit > 0.0 && debit == 0.0) {
             return when {
-                d.contains("salary") || d.contains("ssf") -> "Salary & Income"
+                isLoanEntry -> "Financial & Investments"
+                d.contains("salary") || d.contains("payroll") || d.contains("bonus") || d.contains("ssf") -> "Salary & Income"
                 else -> "Transfers"
             }
         }
         return when {
+            isLoanEntry -> "Financial & Investments"
             d.contains("salary") || d.contains("ssf") -> "Salary & Income"
             d.contains("cigar") || d.contains("churot") || d.contains("surya") || d.contains("shikhar") ||
                 d.contains("rum") || d.contains("beer") || d.contains("wine") || d.contains("whisky") ||

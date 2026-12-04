@@ -2,8 +2,11 @@ package com.personalsecretary.app.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.personalsecretary.app.ai.ReadOnlySqlGuard
+import com.personalsecretary.app.ai.SqlValidationResult
 import com.personalsecretary.app.mail.preserveEmailReadState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -693,6 +696,46 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     suspend fun clearChatHistory() = withContext(Dispatchers.IO) {
         writableDatabase.delete("chat_messages", null, null)
+    }
+
+    data class SqlQueryTable(
+        val columns: List<String>,
+        val rows: List<List<String>>,
+        val truncated: Boolean
+    )
+
+    fun runReadOnlySelectQueryBlocking(rawSql: String, maxRows: Int = 50): Result<SqlQueryTable> {
+        val validated = when (val check = ReadOnlySqlGuard.validate(rawSql)) {
+            is SqlValidationResult.Allowed -> check.normalizedSql
+            is SqlValidationResult.Rejected -> return Result.failure(IllegalArgumentException(check.reason))
+        }
+        val cap = maxRows.coerceIn(1, 50)
+        return runCatching {
+            readableDatabase.rawQuery(validated, null).use { cursor ->
+                val cols = cursor.columnNames.toList()
+                val outRows = mutableListOf<List<String>>()
+                var truncated = false
+                while (cursor.moveToNext()) {
+                    if (outRows.size >= cap) {
+                        truncated = true
+                        break
+                    }
+                    val row = ArrayList<String>(cols.size)
+                    for (i in cols.indices) {
+                        row += when (cursor.getType(i)) {
+                            Cursor.FIELD_TYPE_NULL -> ""
+                            Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i).toString()
+                            Cursor.FIELD_TYPE_FLOAT -> DayBookParserAndHygiene.round2(cursor.getDouble(i)).toString()
+                            Cursor.FIELD_TYPE_STRING -> cursor.getString(i).orEmpty().take(160)
+                            Cursor.FIELD_TYPE_BLOB -> "<blob>"
+                            else -> cursor.getString(i).orEmpty().take(160)
+                        }
+                    }
+                    outRows += row
+                }
+                SqlQueryTable(columns = cols, rows = outRows, truncated = truncated)
+            }
+        }
     }
 
     suspend fun getStringValue(key: String): String? = withContext(Dispatchers.IO) { getKv(key) }

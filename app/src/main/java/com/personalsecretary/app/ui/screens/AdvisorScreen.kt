@@ -75,6 +75,7 @@ fun AdvisorScreen(
     messages: List<ChatMessage>,
     streamingReply: String,
     isGenerating: Boolean,
+    thinkingStatus: String? = null,
     engineStatusLabel: String,
     isGemmaReady: Boolean,
     isSpeakingVoice: Boolean,
@@ -96,13 +97,14 @@ fun AdvisorScreen(
 
     val quickPrompts = remember {
         listOf(
+            "Sync Google Sheet & check my balance",
+            "Total debit and credit all time excluding SSF",
+            "Top 5 merchants I spent on this year",
             "Analyze my daily expenses",
             "What was my spending yesterday?",
             "Suggest Nepal IPOs & NEPSE shares",
             "Summarize my recent emails",
             "Brief my schedule & work today",
-            "Full financial & health audit",
-            "Where am I leaking money?",
             "Plan my SSF loan payoff",
             "Review my steps & watch health"
         )
@@ -198,7 +200,7 @@ fun AdvisorScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Deterministic Consultant active. Tap here to load gemma-4-E4B-it.litertlm for full on-device AI reasoning.",
+                    text = "Deterministic Consultant active. Tap here to load a local .litertlm model or configure optional Gemini Cloud API.",
                     style = MaterialTheme.typography.bodySmall,
                     color = AccentGold,
                     modifier = Modifier.padding(10.dp)
@@ -286,7 +288,11 @@ fun AdvisorScreen(
                                     color = AccentGold
                                 )
                                 Text(
-                                    text = if (streamingReply.isEmpty()) "Reviewing your financial & health dossier..." else "${profile.secretaryName} is responding",
+                                    text = when {
+                                        streamingReply.isNotEmpty() -> "${profile.secretaryName} is responding"
+                                        !thinkingStatus.isNullOrBlank() -> thinkingStatus
+                                        else -> "Reviewing your financial & health dossier..."
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = AccentGold
                                 )

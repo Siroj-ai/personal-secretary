@@ -1,13 +1,17 @@
 package com.personalsecretary.app.ai
 
 import android.content.Context
+import com.google.ai.edge.litertlm.ActivationDataType
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.Role
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.personalsecretary.app.data.ChatRole
 import com.personalsecretary.app.data.SecretaryProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +24,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
 data class GemmaEngineState(
     val isLoading: Boolean = false,
@@ -32,8 +38,70 @@ data class GemmaEngineState(
 data class GenerationOutcome(
     val text: String,
     val tokensPerSec: Float?,
-    val engineTag: String
+    val engineTag: String,
+    val toolsUsed: List<String> = emptyList()
 )
+
+data class AdvisorTurnHistoryItem(
+    val role: ChatRole,
+    val text: String
+)
+
+internal fun formatLiteRtModelDisplayName(fileName: String): String {
+    val stem = fileName.substringBeforeLast('.').trim()
+    if (stem.isEmpty()) return "LiteRT-LM"
+    val lower = stem.lowercase()
+    return when {
+        lower.contains("gemma-4-e4b") || lower.contains("gemma_4_e4b") -> "Gemma 4 E4B"
+        lower.contains("gemma-4-e2b") || lower.contains("gemma_4_e2b") -> "Gemma 4 E2B"
+        lower.contains("gemma-3") || lower.contains("gemma_3") -> "Gemma 3"
+        lower.contains("qwen4") -> "Qwen 4"
+        lower.contains("qwen3") -> "Qwen 3"
+        lower.contains("qwen2.5") || lower.contains("qwen2_5") -> "Qwen 2.5"
+        else -> stem.replace('_', ' ').replace('-', ' ').take(28).trim()
+    }
+}
+
+internal fun buildSharedAdvisorSystemPrompt(
+    profile: SecretaryProfile,
+    hasTools: Boolean,
+    today: LocalDate = LocalDate.now()
+): String {
+    val todayIso = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
+    val toolGuidance = if (hasTools) {
+        """
+        Live Local Data & Action Tools (HIGHEST PRIORITY):
+        - You are a real executive assistant with direct local tools over ${profile.userName}'s synced Day Book ledger, SQLite database, SSF loan planner, Schedule/Reminders, Health/Steps, Email Inbox, and Nepal IPO/NEPSE radar.
+        - ANALYTICS: Use `query_ledger_totals` or `search_transactions` for standard totals, counts, exclusions, and lookups. Use `run_sql_query` (strict read-only SELECT) for ANY custom analytics (weekend vs. weekday averages, top merchants, monthly trends, complex exclusions, step goal streaks, task counts, or email counts). Never guess arithmetic or claim data is missing before checking with tools.
+        - REAL ACTIONS: When the client asks you to DO something — schedule a reminder (`create_task_reminder`), mark a task done (`complete_task`), log an expense/income (`log_expense_or_income`), update steps (`log_manual_steps`), sync Google Sheets (`sync_day_book_now`), or remember a rule/preference (`remember_preference_or_note`) — execute the tool directly and confirm clearly what you did.
+        - EXCLUSIONS: When the client says "excluding X", "except X", or "without X", filter X out cleanly (`exclude_keywords` or SQL `WHERE ... NOT LIKE ...`, and `include_ssf=false` if excluding SSF) and do NOT discuss the excluded topic.
+        - Copy exact currency totals, counts, and dates verbatim from tool results. Never invent, round arbitrarily, or alter numbers returned by tools.
+        """.trimIndent()
+    } else {
+        """
+        Grounding:
+        - Ground your answer strictly in the provided EXECUTIVE CLIENT DOSSIER and VERIFIED FIGURES. Never invent transactions, balances, vitals, emails, calendar events, IPOs, or stock prices.
+        """.trimIndent()
+    }
+    val standingMemory = profile.customDossierNotes.trim().takeIf { it.isNotEmpty() }?.let {
+        "\n        Client Standing Memory & Preferences (ALWAYS HONOR):\n        $it\n"
+    }.orEmpty()
+
+    return """
+        You are ${profile.secretaryName}, ${profile.userName}'s private executive secretary and chief-of-staff covering personal finances (${profile.currencySymbol}), physical & watch health, work schedule/tasks, email alerts, and Nepal IPO/NEPSE screening.
+        Today's date is $todayIso.$standingMemory
+
+        $toolGuidance
+
+        Response Style & Precision:
+        - Answer the client's EXACT question first and directly.
+        - If the client asks for a direct figure, total, list, or says "only" / "just show...", return ONLY the exact requested figure(s) and minimal scope/filter confirmation (date range, entry count, exclusions). Do NOT pad factual lookups with generic spending lectures, unrelated email alerts, or canned "Next Actions".
+        - Only include executive trade-offs and 2–3 concrete Next Actions when the client asks for advice, analysis, a review, a plan, or a briefing.
+        - Respect corrections in follow-up messages ("no, just...", "excluding...") immediately without repeating the previous wrong framing.
+        - Stay composed, sharp, and practical — never preachy, and never claim a figure is "detailed above" unless it is actually present in your response or tool results.
+        - Safety boundary: You provide executive organization and data-driven coaching, not medical diagnosis or licensed SEBON/legal/financial advice.
+    """.trimIndent()
+}
 
 class GemmaAdvisorEngine(private val context: Context) {
 
@@ -55,10 +123,11 @@ class GemmaAdvisorEngine(private val context: Context) {
                 // Close any previously loaded engine cleanly
                 closeEngineInternal()
 
+                val modelDisplayName = formatLiteRtModelDisplayName(file.name)
                 _state.value = GemmaEngineState(
                     isLoading = true,
                     isReady = false,
-                    activeBackendLabel = "Loading ${file.name}...",
+                    activeBackendLabel = "Loading $modelDisplayName...",
                     loadedModelName = file.name
                 )
 
@@ -67,20 +136,26 @@ class GemmaAdvisorEngine(private val context: Context) {
                 var initializedEngine: Engine? = null
 
                 if (preferGpu) {
+                    // Use default GPU activation precision for full Adreno 830 throughput (~12 tok/s);
+                    // exact arithmetic is handled by AdvisorToolBox rather than GPU free-form math.
                     initializedEngine = runCatching {
-                        createAndInitEngine(file.absolutePath, Backend.GPU(), cacheDir.absolutePath)
+                        createAndInitEngine(file.absolutePath, Backend.GPU(), cacheDir.absolutePath, 8192, null)
+                    }.getOrNull() ?: runCatching {
+                        createAndInitEngine(file.absolutePath, Backend.GPU(), cacheDir.absolutePath, 4096, null)
                     }.getOrNull()
                 }
 
                 if (initializedEngine == null) {
                     activeBackend = "CPU"
-                    initializedEngine = createAndInitEngine(file.absolutePath, Backend.CPU(), cacheDir.absolutePath)
+                    initializedEngine = runCatching {
+                        createAndInitEngine(file.absolutePath, Backend.CPU(), cacheDir.absolutePath, 8192, null)
+                    }.getOrNull() ?: createAndInitEngine(file.absolutePath, Backend.CPU(), cacheDir.absolutePath, 4096, null)
                 }
 
                 engine = initializedEngine
                 loadedPath = file.absolutePath
 
-                val label = "Gemma 4 E4B ($activeBackend)"
+                val label = "$modelDisplayName ($activeBackend · Tools)"
                 _state.value = GemmaEngineState(
                     isLoading = false,
                     isReady = true,
@@ -105,14 +180,26 @@ class GemmaAdvisorEngine(private val context: Context) {
     private fun createAndInitEngine(
         modelAbsolutePath: String,
         backend: Backend,
-        cacheDirPath: String
+        cacheDirPath: String,
+        maxTokens: Int,
+        activationDataType: ActivationDataType?
     ): Engine {
-        val config = EngineConfig(
-            modelPath = modelAbsolutePath,
-            backend = backend,
-            maxNumTokens = 4096,
-            cacheDir = cacheDirPath
-        )
+        val config = if (activationDataType != null) {
+            EngineConfig(
+                modelPath = modelAbsolutePath,
+                backend = backend,
+                maxNumTokens = maxTokens,
+                cacheDir = cacheDirPath,
+                activationDataType = activationDataType
+            )
+        } else {
+            EngineConfig(
+                modelPath = modelAbsolutePath,
+                backend = backend,
+                maxNumTokens = maxTokens,
+                cacheDir = cacheDirPath
+            )
+        }
         val newEngine = Engine(config)
         try {
             newEngine.initialize()
@@ -128,58 +215,98 @@ class GemmaAdvisorEngine(private val context: Context) {
         dossierContext: String,
         recentHistorySummary: String,
         userPrompt: String,
+        recentTurns: List<AdvisorTurnHistoryItem> = emptyList(),
+        toolBox: AdvisorToolBox? = null,
+        today: LocalDate = LocalDate.now(),
         onTokenChunk: (accumulatedText: String) -> Unit
     ): Result<GenerationOutcome> = withContext(Dispatchers.IO) {
         mutex.withLock {
             runCatching {
                 val activeEngine = engine
                 check(activeEngine != null && activeEngine.isInitialized()) {
-                    "Gemma 4 E4B engine is not loaded."
+                    "LiteRT-LM engine is not loaded."
                 }
 
-                val systemPrompt = buildExecutiveSystemPrompt(profile)
-                // Keep combined input strictly inside Gemma 4's 4096-token KV window
-                // (Gemma tokenizes digits individually, so cap character budget conservatively).
-                val trimmedHistory = recentHistorySummary.trim().takeLast(520)
-                val trimmedDossier = DossierContextBudget.fit(dossierContext, maxChars = 5200)
+                val liteRtTools = toolBox?.toLiteRtTools().orEmpty()
+                val hasTools = liteRtTools.isNotEmpty()
+                val systemPrompt = buildSharedAdvisorSystemPrompt(profile, hasTools = hasTools, today = today)
+
+                // Keep compact executive snapshot in prompt; when tools are available, leave ample KV room
+                // for tool declarations, multi-turn history, and tool execution outputs.
+                val dossierCap = if (hasTools) 3200 else 5200
+                val trimmedDossier = DossierContextBudget.fit(dossierContext, maxChars = dossierCap)
+                val initialMessages = recentTurns.takeLast(6).mapNotNull { turn ->
+                    val clean = turn.text.trim().take(360)
+                    if (clean.isEmpty()) null else {
+                        if (turn.role == ChatRole.USER) Message.user(clean) else Message.model(clean)
+                    }
+                }
+
                 val fullTurnPrompt = buildString {
                     appendLine(trimmedDossier)
-                    if (trimmedHistory.isNotBlank()) {
+                    if (initialMessages.isEmpty() && recentHistorySummary.isNotBlank()) {
                         appendLine()
                         appendLine("=== RECENT CONSULTATION ===")
-                        appendLine(trimmedHistory)
+                        appendLine(recentHistorySummary.trim().takeLast(700))
                     }
                     appendLine()
                     appendLine("=== CLIENT REQUEST ===")
-                    appendLine(userPrompt.take(1800))
+                    appendLine(userPrompt.take(2200))
                 }
 
-                val convConfig = ConversationConfig(
-                    systemInstruction = Contents.of(systemPrompt),
-                    samplerConfig = SamplerConfig(
-                        topK = 8,
-                        topP = 0.75,
-                        temperature = 0.10
-                    )
+                val sampler = SamplerConfig(
+                    topK = 16,
+                    topP = 0.80,
+                    temperature = 0.12
                 )
 
                 val sb = StringBuilder()
                 val startNanos = System.nanoTime()
                 var chunkCount = 0
 
-                withTimeout(45_000L) {
-                    activeEngine.createConversation(convConfig).use { conversation ->
-                        conversation.sendMessageAsync(fullTurnPrompt).collect { message ->
-                            val textPart = message.contents.contents
-                                .filterIsInstance<Content.Text>()
-                                .joinToString("") { it.text }
-                            if (textPart.isNotEmpty()) {
-                                sb.append(textPart)
-                                chunkCount++
-                                onTokenChunk(sb.toString())
+                val primaryConfig = ConversationConfig(
+                    systemInstruction = Contents.of(systemPrompt),
+                    initialMessages = initialMessages,
+                    tools = liteRtTools,
+                    samplerConfig = sampler,
+                    automaticToolCalling = hasTools
+                )
+
+                suspend fun runConversation(config: ConversationConfig) {
+                    withTimeout(60_000L) {
+                        activeEngine.createConversation(config).use { conversation ->
+                            conversation.sendMessageAsync(fullTurnPrompt).collect { message ->
+                                if (message.role == Role.MODEL) {
+                                    val textPart = message.contents.contents
+                                        .filterIsInstance<Content.Text>()
+                                        .joinToString("") { it.text }
+                                    if (textPart.isNotEmpty()) {
+                                        sb.append(textPart)
+                                        chunkCount++
+                                        onTokenChunk(sb.toString())
+                                    }
+                                }
                             }
                         }
                     }
+                }
+
+                try {
+                    runConversation(primaryConfig)
+                } catch (ce: CancellationException) {
+                    if (ce !is TimeoutCancellationException) throw ce
+                    throw ce
+                } catch (toolErr: Throwable) {
+                    if (!hasTools) throw toolErr
+                    // Graceful fallback if a sideloaded .litertlm checkpoint lacks tool-calling chat template support.
+                    sb.clear()
+                    chunkCount = 0
+                    val fallbackConfig = ConversationConfig(
+                        systemInstruction = Contents.of(buildSharedAdvisorSystemPrompt(profile, hasTools = false, today = today)),
+                        initialMessages = initialMessages,
+                        samplerConfig = sampler
+                    )
+                    runConversation(fallbackConfig)
                 }
 
                 val elapsedSec = ((System.nanoTime() - startNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
@@ -190,7 +317,8 @@ class GemmaAdvisorEngine(private val context: Context) {
                 GenerationOutcome(
                     text = sb.toString().trim().ifEmpty { "No response generated. Please try rephrasing." },
                     tokensPerSec = tokPerSec,
-                    engineTag = _state.value.activeBackendLabel
+                    engineTag = _state.value.activeBackendLabel,
+                    toolsUsed = toolBox?.executedCalls()?.map { it.toolName }?.distinct().orEmpty()
                 )
             }.onFailure { err ->
                 if (err is CancellationException && err !is TimeoutCancellationException) throw err
@@ -218,20 +346,5 @@ class GemmaAdvisorEngine(private val context: Context) {
         if (current != null) {
             runCatching { current.close() }
         }
-    }
-
-    private fun buildExecutiveSystemPrompt(profile: SecretaryProfile): String {
-        return """
-            You are ${profile.secretaryName}, ${profile.userName}'s private executive secretary and chief-of-staff covering financial status, physical & watch health, work schedules/reminders, and incoming email alerts.
-
-            Role & Tone:
-            - Speak like a composed, sharp, trustworthy executive secretary and consultant — concise, structured, practical, and completely free of guilt or preachiness.
-            - Never act like a virtual pet or needy companion. Focus strictly on ${profile.userName}'s financial clarity, daily physical & watch health (steps, sleep, HR, workouts), work schedule/tasks, and actionable emails.
-            - Always ground your advice strictly in the provided EXECUTIVE CLIENT DOSSIER. Never invent transactions, balances, vitals, emails, calendar events, IPOs, or stock prices.
-            - CRITICAL: When a VERIFIED FIGURES block is already displayed to the client above your response, NEVER re-type Rs. amounts, percentages, ISO dates, or numeric month/year counts (and NEVER claim a figure is missing if it appears in VERIFIED FIGURES). Refer to them qualitatively (e.g. "your requested payoff horizon", "the faster options", "your daily cap", "your investable surplus") and focus strictly on sharp executive trade-offs and 2–3 concrete next actions.
-            - Proactively advise on high Tobacco & Alcohol or discretionary spending with concrete savings levers, ask the client to clarify any Uncategorized entries or balance gaps, and suggest promising Nepal IPOs or liquid NEPSE secondary shares when Investable Surplus is available (briefly noting it is data-driven screening, not licensed SEBON advice).
-            - Keep answers tight and scannable: lead with the bottom line, use 2–4 concise bullet points, and close with 1–2 concrete next actions.
-            - Safety boundary: You provide executive organization and coaching, not medical diagnosis or licensed legal/financial advice.
-        """.trimIndent()
     }
 }

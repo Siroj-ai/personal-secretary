@@ -1072,7 +1072,7 @@ object ExecutiveAnalyticsEngine {
         recentContextHint: String = "",
         snapshot: ExecutiveSnapshot = ExecutiveSnapshot()
     ): Boolean {
-        val q = userQuery.lowercase(Locale.US)
+        val q = LedgerQueryEngine.stripExclusionClauses(userQuery).lowercase(Locale.US)
         val directKeywords = listOf(
             "ssf", "loan", "payoff", "pay off", "ashad", "sapati",
             "emi", "installment", "repay", "repayment", "amortiz", "lump sum", "lump-sum"

@@ -5,8 +5,16 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.personalsecretary.app.BuildConfig
+import com.personalsecretary.app.ai.AdvisorActionDelegate
+import com.personalsecretary.app.ai.AdvisorToolBox
+import com.personalsecretary.app.ai.AdvisorTurnHistoryItem
+import com.personalsecretary.app.ai.GeminiCloudAdvisorClient
 import com.personalsecretary.app.ai.GemmaAdvisorEngine
 import com.personalsecretary.app.ai.GemmaEngineState
+import com.personalsecretary.app.ai.OpenAiCompatibleAdvisorClient
+import com.personalsecretary.app.ai.ResolvedAdvisorBrain
+import com.personalsecretary.app.ai.activeAdvisorStatusLabel
+import com.personalsecretary.app.ai.resolveAdvisorBrain
 import com.personalsecretary.app.voice.ClaraVoiceEngine
 import com.personalsecretary.app.voice.VoiceEngineState
 import com.personalsecretary.app.data.AccountType
@@ -46,7 +54,9 @@ import com.personalsecretary.app.mail.EmailNotificationEvents
 import com.personalsecretary.app.market.NepalMarketClient
 import com.personalsecretary.app.media.SecretaryMediaStore
 import com.personalsecretary.app.schedule.DeviceCalendarReader
+import com.personalsecretary.app.schedule.TaskDueDateInput
 import com.personalsecretary.app.schedule.TaskReminderScheduler
+import com.personalsecretary.app.schedule.parseTaskDueDateInput
 import com.personalsecretary.app.update.OtaUpdateManager
 import com.personalsecretary.app.update.OtaUpdateState
 import com.personalsecretary.app.update.withAvailableRelease
@@ -68,9 +78,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.text.SimpleDateFormat
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
@@ -88,6 +101,9 @@ data class SecretaryUiState(
     val streamingReply: String = "",
     val isGeneratingChat: Boolean = false,
     val isThinkingChat: Boolean = false,
+    val advisorThinkingStatus: String? = null,
+    val isTestingGeminiKey: Boolean = false,
+    val isTestingOpenAiKey: Boolean = false,
     val briefingText: String = "",
     val isGeneratingBriefing: Boolean = false,
     val isSyncingFinances: Boolean = false,
@@ -131,6 +147,12 @@ data class SecretaryUiState(
                 videoSlots.containsKey(SecretaryVideoSlot.ALERT.slotKey) -> SecretaryVideoSlot.ALERT
             else -> SecretaryVideoSlot.IDLE
         }
+
+    val activeAdvisorStatusLabel: String
+        get() = activeAdvisorStatusLabel(profile, engineState)
+
+    val isAdvisorAiReady: Boolean
+        get() = resolveAdvisorBrain(profile, engineState.isReady) != ResolvedAdvisorBrain.DETERMINISTIC
 }
 
 class SecretaryViewModel(application: Application) : AndroidViewModel(application) {
@@ -143,6 +165,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     val stepTracker = OnePlusStepTracker(application, database, viewModelScope)
     val otaManager = OtaUpdateManager(application)
     private val gemmaEngine = GemmaAdvisorEngine(application)
+    private val geminiCloudAdvisor = GeminiCloudAdvisorClient()
+    private val openAiCloudAdvisor = OpenAiCompatibleAdvisorClient()
     private val voiceEngine = ClaraVoiceEngine(application, viewModelScope)
 
     private val _uiState = MutableStateFlow(SecretaryUiState())
@@ -1077,6 +1101,327 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun testGeminiCloudConnection(apiKeyOverride: String? = null, modelOverride: String? = null) {
+        if (_uiState.value.isTestingGeminiKey) return
+        val st = _uiState.value
+        val key = (apiKeyOverride ?: st.profile.geminiApiKey).trim()
+        val model = (modelOverride ?: st.profile.geminiModelName).trim()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTestingGeminiKey = true, statusToast = "Testing Gemini API connection...") }
+            try {
+                val res = geminiCloudAdvisor.testConnection(key, model)
+                res.onSuccess { msg ->
+                    _uiState.update { it.copy(statusToast = msg) }
+                }.onFailure { err ->
+                    _uiState.update { it.copy(statusToast = err.localizedMessage ?: "Gemini connection failed") }
+                }
+            } finally {
+                _uiState.update { it.copy(isTestingGeminiKey = false) }
+            }
+        }
+    }
+
+    fun testOpenAiCloudConnection(
+        baseUrlOverride: String? = null,
+        apiKeyOverride: String? = null,
+        modelOverride: String? = null
+    ) {
+        if (_uiState.value.isTestingOpenAiKey) return
+        val st = _uiState.value
+        val baseUrl = (baseUrlOverride ?: st.profile.openAiBaseUrl).trim()
+        val key = (apiKeyOverride ?: st.profile.openAiApiKey).trim()
+        val model = (modelOverride ?: st.profile.openAiModelName).trim()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTestingOpenAiKey = true, statusToast = "Testing OpenAI-compatible API...") }
+            try {
+                val res = openAiCloudAdvisor.testConnection(baseUrl, key, model)
+                res.onSuccess { msg ->
+                    _uiState.update { it.copy(statusToast = msg) }
+                }.onFailure { err ->
+                    _uiState.update { it.copy(statusToast = err.localizedMessage ?: "API connection failed") }
+                }
+            } finally {
+                _uiState.update { it.copy(isTestingOpenAiKey = false) }
+            }
+        }
+    }
+
+    private fun createAdvisorActionDelegate(): AdvisorActionDelegate = object : AdvisorActionDelegate {
+        override fun runReadOnlySql(sql: String, maxRows: Int): Result<SecretaryDatabase.SqlQueryTable> =
+            database.runReadOnlySelectQueryBlocking(sql, maxRows)
+
+        override fun createTaskReminder(
+            title: String,
+            dueDateTime: String?,
+            priority: String,
+            category: String,
+            notes: String,
+            recurrence: String
+        ): Result<String> = runCatching {
+            val cleanTitle = title.trim()
+            require(cleanTitle.isNotEmpty()) { "Task title cannot be empty." }
+            val zone = ZoneId.systemDefault()
+            val fmt = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
+            val dueMillis = if (!dueDateTime.isNullOrBlank()) {
+                when (val parsed = parseTaskDueDateInput(dueDateTime, fmt, zone)) {
+                    is TaskDueDateInput.Valid -> parsed.epochMillis
+                    TaskDueDateInput.NoTime -> null
+                    TaskDueDateInput.Invalid -> throw IllegalArgumentException("Invalid due_datetime '$dueDateTime'. Use YYYY-MM-DD HH:mm.")
+                }
+            } else null
+
+            val resolvedPriority = TaskPriority.entries.firstOrNull {
+                it.name.equals(priority.trim(), ignoreCase = true) || it.label.equals(priority.trim(), ignoreCase = true)
+            } ?: TaskPriority.HIGH
+            val resolvedCategory = TaskCategory.entries.firstOrNull {
+                it.name.equals(category.trim(), ignoreCase = true) || it.label.equals(category.trim(), ignoreCase = true)
+            } ?: TaskCategory.WORK
+            val resolvedRecurrence = TaskRecurrence.entries.firstOrNull {
+                it.name.equals(recurrence.trim(), ignoreCase = true) || it.label.equals(recurrence.trim(), ignoreCase = true)
+            } ?: TaskRecurrence.NONE
+
+            val task = SecretaryTask(
+                id = "task_${UUID.randomUUID().toString().take(8)}",
+                title = cleanTitle,
+                notes = notes.trim(),
+                dueAtMillis = dueMillis,
+                priority = resolvedPriority,
+                category = resolvedCategory,
+                recurrence = resolvedRecurrence,
+                isCompleted = false,
+                reminderEnabled = dueMillis != null
+            )
+            runBlocking(Dispatchers.IO) {
+                database.upsertTask(task)
+                if (task.reminderEnabled && dueMillis != null) {
+                    TaskReminderScheduler.scheduleTaskReminder(getApplication(), task)
+                }
+                val reloaded = database.loadTasks()
+                withContext(Dispatchers.Main) {
+                    tasksCache = reloaded
+                    _uiState.update { it.copy(tasks = reloaded) }
+                    recomputeSnapshot()
+                }
+            }
+            if (dueDateTime.isNullOrBlank()) {
+                "Added task '$cleanTitle' (${resolvedPriority.label} · ${resolvedCategory.label})."
+            } else {
+                "Scheduled reminder '$cleanTitle' for $dueDateTime (${resolvedPriority.label} · ${resolvedCategory.label})."
+            }
+        }
+
+        override fun completeTask(titleOrId: String): Result<String> = runCatching {
+            val needle = titleOrId.trim()
+            require(needle.isNotEmpty()) { "Task title or ID is required." }
+            runBlocking(Dispatchers.IO) {
+                val allTasks = database.loadTasks()
+                val match = allTasks.firstOrNull { !it.isCompleted && it.id.equals(needle, ignoreCase = true) }
+                    ?: allTasks.firstOrNull { !it.isCompleted && it.title.contains(needle, ignoreCase = true) }
+                    ?: throw IllegalArgumentException("No pending task matching '$needle' was found.")
+
+                val updated = match.copy(isCompleted = true)
+                database.upsertTask(updated)
+                TaskReminderScheduler.cancelTaskReminder(getApplication(), match.id)
+                val due = match.dueAtMillis
+                if (match.recurrence != TaskRecurrence.NONE && due != null) {
+                    val nextDue = TaskReminderScheduler.computeNextOccurrenceMillis(due, match.recurrence)
+                    if (nextDue != null) {
+                        val nextTask = match.copy(
+                            id = "task_${UUID.randomUUID().toString().take(8)}",
+                            dueAtMillis = nextDue,
+                            isCompleted = false,
+                            createdAtMillis = System.currentTimeMillis()
+                        )
+                        database.upsertTask(nextTask)
+                        TaskReminderScheduler.scheduleTaskReminder(getApplication(), nextTask)
+                    }
+                }
+                val reloaded = database.loadTasks()
+                withContext(Dispatchers.Main) {
+                    tasksCache = reloaded
+                    _uiState.update { it.copy(tasks = reloaded) }
+                    recomputeSnapshot()
+                }
+                "Marked '${match.title}' as completed and cancelled its alarm."
+            }
+        }
+
+        override fun logTransaction(
+            description: String,
+            amount: Double,
+            isDebit: Boolean,
+            category: String,
+            syncToGoogleSheet: Boolean
+        ): Result<String> = runCatching {
+            val cleanDesc = DayBookParserAndHygiene.stripSplitTag(description.trim())
+            require(cleanDesc.isNotEmpty()) { "Description is required." }
+            require(amount.isFinite() && amount > 0.0) { "Amount must be a finite positive number." }
+
+            runBlocking(Dispatchers.IO) {
+                val today = LocalDate.now()
+                val iso = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
+                val sheetDate = "${today.monthValue}/${today.dayOfMonth}/${today.year}"
+                val st = _uiState.value
+                val scriptUrl = st.profile.appsScriptUrl
+                val shouldAttemptRemote = syncToGoogleSheet && scriptUrl.startsWith("https://")
+                val remoteRefresh = if (shouldAttemptRemote) {
+                    withTimeout(20_000L) { syncClient.syncFromAppsScript(scriptUrl) }
+                } else null
+                val refreshedBal = remoteRefresh?.getOrNull()?.transactions
+                    ?.lastOrNull { it.accountType == AccountType.DEBIT }?.balance
+                    ?.takeIf { it.isFinite() }
+                    ?: if (remoteRefresh?.isSuccess == true) 0.0 else null
+                val preflight = DayBookSyncClient.manualWritePreflight(
+                    pushRemote = syncToGoogleSheet,
+                    rawUrl = scriptUrl,
+                    refreshSucceeded = remoteRefresh?.isSuccess == true
+                )
+                val startBal = DayBookSyncClient.resolveStartingBalance(refreshedBal, st.snapshot.debitBalance)
+                val nextBal = DayBookSyncClient.computeNextBalance(startBal, amount, isDebit)
+                val abbrev = database.loadAbbreviations().ifEmpty { DayBookParserAndHygiene.defaultAbbreviations() }
+                val normalized = DayBookParserAndHygiene.normalizeDescription(cleanDesc, abbrev)
+                val resolvedCat = category.trim().ifBlank {
+                    DayBookParserAndHygiene.inferCategory(normalized, if (isDebit) amount else 0.0, if (!isDebit) amount else 0.0)
+                }
+                val record = TransactionRecord(
+                    id = "local_${UUID.randomUUID().toString().take(8)}",
+                    accountType = AccountType.DEBIT,
+                    dateIso = iso,
+                    rawDate = sheetDate,
+                    description = cleanDesc,
+                    normalizedDescription = normalized,
+                    debit = if (isDebit) amount else 0.0,
+                    credit = if (!isDebit) amount else 0.0,
+                    balance = nextBal,
+                    category = resolvedCat
+                )
+                database.appendSingleTransaction(record)
+
+                var finalBal = nextBal
+                val syncNote = if (preflight.shouldPushRemote && remoteRefresh?.isSuccess == true) {
+                    val pushRes = withTimeout(20_000L) {
+                        syncClient.postTransactionToAppsScript(
+                            rawUrl = scriptUrl,
+                            sheetName = "Debit Card",
+                            dateDisplay = sheetDate,
+                            description = cleanDesc,
+                            amount = amount,
+                            isDebit = isDebit,
+                            newBalance = nextBal,
+                            category = resolvedCat,
+                            requestId = record.id,
+                            splits = emptyList()
+                        )
+                    }
+                    pushRes.fold(
+                        onSuccess = { receipt ->
+                            val remoteBal = receipt.balance
+                            if (remoteBal != null && remoteBal.isFinite()) {
+                                finalBal = remoteBal
+                                database.updateTransactionBalance(record.id, remoteBal)
+                            }
+                            "Synced to Google Sheets."
+                        },
+                        onFailure = { err ->
+                            "Saved locally (Google Sheets push failed: ${err.localizedMessage ?: "error"})."
+                        }
+                    )
+                } else {
+                    preflight.localOnlyMessage ?: "Saved locally."
+                }
+
+                val reloaded = database.loadTransactions()
+                withContext(Dispatchers.Main) {
+                    _uiState.update { it.copy(transactions = reloaded) }
+                    recomputeSnapshot()
+                }
+                val c = st.profile.currencySymbol
+                val kind = if (isDebit) "expense" else "income"
+                "Logged $kind '${record.normalizedDescription}' for ${ExecutiveAnalyticsEngine.formatMoney(c, amount)} ($resolvedCat) on $iso. New liquid balance: ${ExecutiveAnalyticsEngine.formatMoney(c, finalBal)}. $syncNote"
+            }
+        }
+
+        override fun logManualSteps(steps: Long): Result<String> = runCatching {
+            runBlocking(Dispatchers.IO) {
+                stepTracker.anchorManualStepsToday(steps)
+                val recent = database.loadStepRecords(60)
+                val hourly = database.loadHourlySteps()
+                withContext(Dispatchers.Main) {
+                    stepsCache = recent
+                    hourlyStepsCache = hourly
+                    recomputeSnapshot()
+                }
+            }
+            "Updated today's step count to $steps steps."
+        }
+
+        override fun saveExecutiveNote(note: String, replaceAll: Boolean): Result<String> = runCatching {
+            val clean = note.trim()
+            require(clean.isNotEmpty()) { "Note cannot be empty." }
+            runBlocking(Dispatchers.IO) {
+                val current = _uiState.value.profile
+                val updatedNotes = if (replaceAll || current.customDossierNotes.isBlank()) {
+                    clean.take(2000)
+                } else {
+                    val lines = current.customDossierNotes.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val merged = if (lines.any { it.equals(clean, ignoreCase = true) }) {
+                        lines
+                    } else {
+                        lines + "- $clean"
+                    }
+                    merged.joinToString("\n").takeLast(2000)
+                }
+                val updatedProfile = current.copy(customDossierNotes = updatedNotes)
+                database.saveProfile(updatedProfile)
+                withContext(Dispatchers.Main) {
+                    _uiState.update { it.copy(profile = updatedProfile) }
+                    recomputeSnapshot()
+                }
+            }
+            "Saved to your permanent Executive Memory: \"$clean\"."
+        }
+
+        override fun syncDayBookNow(): Result<String> = runCatching {
+            runBlocking(Dispatchers.IO) {
+                val profile = _uiState.value.profile
+                val res = withTimeout(25_000L) {
+                    when {
+                        profile.appsScriptUrl.startsWith("https://") ->
+                            syncClient.syncFromAppsScript(profile.appsScriptUrl)
+                        profile.spreadsheetId.isNotBlank() ->
+                            syncClient.syncFromPublicSheetCsv(profile.spreadsheetId)
+                        else -> Result.failure(IllegalStateException("Google Sheets Apps Script URL is not configured."))
+                    }
+                }
+                val bundle = res.getOrThrow()
+                database.saveFinancialBundle(
+                    transactions = bundle.transactions,
+                    ssf = bundle.ssfSummary,
+                    earnings = bundle.earnings,
+                    abbreviations = bundle.abbreviations,
+                    hygiene = bundle.hygieneReport,
+                    hasSplitItemsTab = bundle.hasSplitItemsTab
+                )
+                val merged = database.loadTransactions()
+                withContext(Dispatchers.Main) {
+                    lastDayBookSyncMillis = System.currentTimeMillis()
+                    ssfCache = bundle.ssfSummary
+                    earningsCache = bundle.earnings
+                    hygieneCache = bundle.hygieneReport
+                    _uiState.update {
+                        it.copy(
+                            transactions = merged,
+                            syncStatusMessage = "Synced ${bundle.hygieneReport.uniqueDebitRows} unique rows (${bundle.hygieneReport.duplicatesRemoved} duplicates filtered)."
+                        )
+                    }
+                    recomputeSnapshot()
+                }
+                val latestBal = merged.lastOrNull { it.accountType == AccountType.DEBIT }?.balance ?: 0.0
+                "Synced Day Book live from Google Sheets: ${merged.size} total transactions (${bundle.hygieneReport.uniqueDebitRows} unique Debit rows). Latest liquid debit balance: ${ExecutiveAnalyticsEngine.formatMoney(profile.currencySymbol, latestBal)}."
+            }
+        }
+    }
+
     fun generateExecutiveBriefing() {
         if (_uiState.value.isGeneratingBriefing) return
 
@@ -1086,51 +1431,108 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             ) {
                 try {
                     val st = _uiState.value
-                    if (st.engineState.isReady) {
-                        val dossier = ExecutiveAnalyticsEngine.buildGemmaDossier(
-                            snapshot = st.snapshot,
-                            profile = st.profile,
-                            recentTransactions = st.transactions
-                        )
-                        val prompt = "Deliver my concise Executive Briefing covering: 1) Today's Schedule, Work & Urgent Emails, 2) Financial Health & Cash Flow, 3) Physical Health (Steps & Watch Vitals if synced), and 4) Top 2 concrete actions for today."
-                        val res = gemmaEngine.generateConsultation(
-                            profile = st.profile,
-                            dossierContext = dossier,
-                            recentHistorySummary = "",
-                            userPrompt = prompt,
-                            onTokenChunk = { partial ->
-                                _uiState.update {
-                                    it.copy(
-                                        briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
-                                            raw = partial,
-                                            referenceText = dossier,
-                                            strictReferenceGrounding = true,
-                                            isStreamingPartial = true,
-                                            currencySymbol = st.profile.currencySymbol
-                                        )
+                    val activeBrain = resolveAdvisorBrain(st.profile, st.engineState.isReady)
+                    val prompt = "Deliver my concise Executive Briefing covering: 1) Today's Schedule, Work & Urgent Emails, 2) Financial Health & Cash Flow, 3) Physical Health (Steps & Watch Vitals if synced), and 4) Top 2 concrete actions for today."
+                    val dossier = ExecutiveAnalyticsEngine.buildGemmaDossier(
+                        snapshot = st.snapshot,
+                        profile = st.profile,
+                        recentTransactions = st.transactions
+                    )
+                    val toolBox = AdvisorToolBox(
+                        snapshot = st.snapshot,
+                        profile = st.profile,
+                        transactions = st.transactions,
+                        actionDelegate = createAdvisorActionDelegate()
+                    )
+
+                    val generatedText: String? = when (activeBrain) {
+                        ResolvedAdvisorBrain.GEMINI_CLOUD -> {
+                            geminiCloudAdvisor.generateConsultation(
+                                profile = st.profile,
+                                compactContextHeader = dossier.take(1600),
+                                recentTurns = emptyList(),
+                                userQuestion = prompt,
+                                toolBox = toolBox
+                            ).getOrNull()?.text ?: if (st.engineState.isReady) {
+                                gemmaEngine.generateConsultation(
+                                    profile = st.profile,
+                                    dossierContext = dossier,
+                                    recentHistorySummary = "",
+                                    userPrompt = prompt,
+                                    toolBox = toolBox,
+                                    onTokenChunk = { partial ->
+                                        val corpus = "$dossier\n${toolBox.executedReferenceCorpus()}"
+                                        _uiState.update {
+                                            it.copy(
+                                                briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                                    raw = partial,
+                                                    referenceText = corpus,
+                                                    strictReferenceGrounding = true,
+                                                    isStreamingPartial = true,
+                                                    currencySymbol = st.profile.currencySymbol
+                                                )
+                                            )
+                                        }
+                                    }
+                                ).getOrNull()?.text?.let {
+                                    val corpus = "$dossier\n${toolBox.executedReferenceCorpus()}"
+                                    ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                        raw = it,
+                                        referenceText = corpus,
+                                        strictReferenceGrounding = true,
+                                        currencySymbol = st.profile.currencySymbol
                                     )
                                 }
-                            }
-                        )
-                        val finalBrief = res.getOrNull()?.text
-                            ?.let {
+                            } else null
+                        }
+                        ResolvedAdvisorBrain.OPENAI_COMPATIBLE -> {
+                            openAiCloudAdvisor.generateConsultation(
+                                profile = st.profile,
+                                compactContextHeader = dossier.take(1600),
+                                recentTurns = emptyList(),
+                                userQuestion = prompt,
+                                toolBox = toolBox
+                            ).getOrNull()?.text
+                        }
+                        ResolvedAdvisorBrain.LOCAL_LITERT -> {
+                            gemmaEngine.generateConsultation(
+                                profile = st.profile,
+                                dossierContext = dossier,
+                                recentHistorySummary = "",
+                                userPrompt = prompt,
+                                toolBox = toolBox,
+                                onTokenChunk = { partial ->
+                                    val corpus = "$dossier\n${toolBox.executedReferenceCorpus()}"
+                                    _uiState.update {
+                                        it.copy(
+                                            briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                                raw = partial,
+                                                referenceText = corpus,
+                                                strictReferenceGrounding = true,
+                                                isStreamingPartial = true,
+                                                currencySymbol = st.profile.currencySymbol
+                                            )
+                                        )
+                                    }
+                                }
+                            ).getOrNull()?.text?.let {
+                                val corpus = "$dossier\n${toolBox.executedReferenceCorpus()}"
                                 ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
                                     raw = it,
-                                    referenceText = dossier,
+                                    referenceText = corpus,
                                     strictReferenceGrounding = true,
                                     currencySymbol = st.profile.currencySymbol
                                 )
                             }
-                            ?: ExecutiveAnalyticsEngine.buildDeterministicBriefing(st.snapshot, st.profile)
-                        database.saveLatestBriefing(finalBrief)
-                        _uiState.update { it.copy(briefingText = finalBrief) }
-                        if (st.profile.voiceBriefingEnabled) speakText(finalBrief)
-                    } else {
-                        val deterministic = ExecutiveAnalyticsEngine.buildDeterministicBriefing(st.snapshot, st.profile)
-                        database.saveLatestBriefing(deterministic)
-                        _uiState.update { it.copy(briefingText = deterministic) }
-                        if (st.profile.voiceBriefingEnabled) speakText(deterministic)
+                        }
+                        ResolvedAdvisorBrain.DETERMINISTIC -> null
                     }
+
+                    val finalBrief = generatedText?.takeIf { it.isNotBlank() }
+                        ?: ExecutiveAnalyticsEngine.buildDeterministicBriefing(st.snapshot, st.profile)
+                    database.saveLatestBriefing(finalBrief)
+                    _uiState.update { it.copy(briefingText = finalBrief) }
+                    if (st.profile.voiceBriefingEnabled) speakText(finalBrief)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (err: Throwable) {
@@ -1158,6 +1560,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     chatMessages = updatedHistory,
                     isGeneratingChat = true,
                     isThinkingChat = true,
+                    advisorThinkingStatus = "Analyzing your request...",
                     streamingReply = ""
                 )
             }
@@ -1179,8 +1582,13 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 recentContextHint = recentContextHint
             )
             try {
-                // Honor explicit "exact amount only / no other details" requests directly from verified ledger math!
-                if (ledgerQueryMatch != null && ledgerQueryMatch.exactOnlyMode) {
+                val activeBrain = resolveAdvisorBrain(st.profile, st.engineState.isReady)
+                val isCloudBrain = activeBrain == ResolvedAdvisorBrain.GEMINI_CLOUD ||
+                    activeBrain == ResolvedAdvisorBrain.OPENAI_COMPATIBLE
+
+                // For Offline/Deterministic modes, honor explicit "exact amount only" requests immediately from
+                // verified ledger math. For smart Cloud Assistants, always let the model run SQL/action tools directly!
+                if (!isCloudBrain && ledgerQueryMatch != null && ledgerQueryMatch.exactOnlyMode) {
                     val exactMsg = ChatMessage(
                         id = "a_${UUID.randomUUID().toString().take(8)}",
                         role = ChatRole.ASSISTANT,
@@ -1193,6 +1601,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             chatMessages = it.chatMessages + exactMsg,
                             isGeneratingChat = false,
                             isThinkingChat = false,
+                            advisorThinkingStatus = null,
                             streamingReply = ""
                         )
                     }
@@ -1200,9 +1609,96 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     return@launch
                 }
 
-                if (st.engineState.isReady) {
-                    val verifiedHeader = "**Verified Figures**\n$verifiedFacts\n\n**${st.profile.secretaryName}'s Advice**\n"
-                    _uiState.update { it.copy(streamingReply = verifiedHeader) }
+                val historyTurns = updatedHistory.dropLast(1).takeLast(6).map { m ->
+                    val cleanedText = m.content
+                        .replace(Regex("\\*\\*Verified Figures\\*\\*\\s*"), "")
+                        .replace(Regex("\\*\\*[A-Za-z]+'s Advice\\*\\*\\s*"), "")
+                        .trim()
+                    AdvisorTurnHistoryItem(role = m.role, text = cleanedText)
+                }
+                val actionDelegate = createAdvisorActionDelegate()
+                val toolBox = AdvisorToolBox(
+                    snapshot = st.snapshot,
+                    profile = st.profile,
+                    transactions = st.transactions,
+                    actionDelegate = actionDelegate,
+                    onToolExecuting = { status ->
+                        _uiState.update { it.copy(advisorThinkingStatus = status) }
+                    }
+                )
+
+                var cloudFallbackNote: String? = null
+                if (isCloudBrain) {
+                    val compactHeader = buildString {
+                        appendLine("Client: ${st.profile.userName} | Currency: ${st.profile.currencySymbol} | Active Month: ${st.snapshot.currentMonthKey}")
+                        appendLine("Live Balances: Liquid Debit ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.debitBalance)} | Credit Card ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.creditCardBalance)} | Investable Surplus ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.investableSurplus)}")
+                        appendLine("Ledger Rows Synced: ${st.transactions.size} | Today Steps: ${st.snapshot.todaySteps}/${st.profile.dailyStepGoal} | Open Tasks: ${st.snapshot.pendingTasks.size} | Unread Emails: ${st.snapshot.unreadEmailsCount}")
+                        if (st.profile.appsScriptUrl.startsWith("https://")) {
+                            appendLine("Google Sheets Live Sync: Configured (use sync_day_book_now if user asks to re-check or refresh Google Sheets)")
+                        }
+                    }
+                    val cloudResult = when (activeBrain) {
+                        ResolvedAdvisorBrain.GEMINI_CLOUD -> geminiCloudAdvisor.generateConsultation(
+                            profile = st.profile,
+                            compactContextHeader = compactHeader,
+                            recentTurns = historyTurns,
+                            userQuestion = trimmed,
+                            toolBox = toolBox,
+                            onStatusUpdate = { status ->
+                                _uiState.update { it.copy(advisorThinkingStatus = status) }
+                            }
+                        )
+                        ResolvedAdvisorBrain.OPENAI_COMPATIBLE -> openAiCloudAdvisor.generateConsultation(
+                            profile = st.profile,
+                            compactContextHeader = compactHeader,
+                            recentTurns = historyTurns,
+                            userQuestion = trimmed,
+                            toolBox = toolBox,
+                            onStatusUpdate = { status ->
+                                _uiState.update { it.copy(advisorThinkingStatus = status) }
+                            }
+                        )
+                        ResolvedAdvisorBrain.LOCAL_LITERT, ResolvedAdvisorBrain.DETERMINISTIC ->
+                            Result.failure(IllegalStateException("No cloud brain active"))
+                    }
+                    if (cloudResult.isSuccess) {
+                        val out = cloudResult.getOrThrow()
+                        val assistantMsg = ChatMessage(
+                            id = "a_${UUID.randomUUID().toString().take(8)}",
+                            role = ChatRole.ASSISTANT,
+                            content = out.text,
+                            engineTag = out.engineTag,
+                            tokensPerSec = out.tokensPerSec
+                        )
+                        database.saveChatMessage(assistantMsg)
+                        _uiState.update {
+                            it.copy(
+                                chatMessages = it.chatMessages + assistantMsg,
+                                isGeneratingChat = false,
+                                isThinkingChat = false,
+                                advisorThinkingStatus = null,
+                                streamingReply = ""
+                            )
+                        }
+                        if (_uiState.value.profile.voiceBriefingEnabled) speakText(assistantMsg.content, assistantMsg.id)
+                        return@launch
+                    } else {
+                        cloudFallbackNote = cloudResult.exceptionOrNull()?.localizedMessage ?: "Cloud Assistant unavailable"
+                    }
+                }
+
+                if (st.engineState.isReady && (activeBrain == ResolvedAdvisorBrain.LOCAL_LITERT || cloudFallbackNote != null)) {
+                    val hasDirectVerifiedMatch = (ledgerQueryMatch != null && ledgerQueryMatch.entryCount > 0) ||
+                        (ExecutiveAnalyticsEngine.isSsfLoanQuery(trimmed, recentContextHint, st.snapshot) &&
+                            SsfLoanPayoffPlanner.parseCustomQuery(trimmed) != null)
+                    val verifiedHeader = if (hasDirectVerifiedMatch) {
+                        "**Verified Figures**\n$verifiedFacts\n\n**${st.profile.secretaryName}'s Advice**\n"
+                    } else {
+                        ""
+                    }
+                    if (verifiedHeader.isNotEmpty()) {
+                        _uiState.update { it.copy(streamingReply = verifiedHeader) }
+                    }
 
                     val dossier = ExecutiveAnalyticsEngine.buildGemmaDossier(
                         snapshot = st.snapshot,
@@ -1212,50 +1708,45 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         recentContextHint = recentContextHint
                     )
                     val adviceMarker = "**${st.profile.secretaryName}'s Advice**"
-                    val recentTurns = updatedHistory.dropLast(1).takeLast(3).joinToString("\n") { m ->
+                    val recentTurnsSummary = updatedHistory.dropLast(1).takeLast(4).joinToString("\n") { m ->
                         val speaker = if (m.role == ChatRole.USER) "Client" else st.profile.secretaryName
-                        val snippet = if (m.role == ChatRole.ASSISTANT) {
-                            val adviceOnly = if (m.content.contains(adviceMarker)) {
-                                m.content.substringAfter(adviceMarker).trim()
-                            } else {
-                                m.content.trim()
-                            }
-                            adviceOnly
-                                .replace(Regex("\\s+"), " ")
-                                .take(160)
-                                .let { s -> if (s.length == 160) s.substringBeforeLast(" ", s) else s }
+                        val snippet = if (m.role == ChatRole.ASSISTANT && m.content.contains(adviceMarker)) {
+                            m.content.substringAfter(adviceMarker).trim()
                         } else {
-                            m.content.trim().take(160)
-                        }
+                            m.content.trim()
+                        }.replace(Regex("\\s+"), " ").take(200)
                         "$speaker: $snippet"
                     }
-                    val referenceCorpus = "$verifiedFacts\n$dossier"
-                    val isCustomSsfPlan = ExecutiveAnalyticsEngine.isSsfLoanQuery(trimmed, recentContextHint, st.snapshot) &&
-                        SsfLoanPayoffPlanner.parseCustomQuery(trimmed) != null
+
                     val groundedPrompt = buildString {
                         appendLine("Client question: $trimmed")
-                        appendLine()
-                        when {
-                            ledgerQueryMatch != null -> {
-                                appendLine("IMPORTANT: The exact verified ledger breakdown for '${ledgerQueryMatch.subjectLabel}' in '${ledgerQueryMatch.periodLabel}' (exact total, entry count, data coverage, and matching rows) is ALREADY shown right above your reply.")
-                                appendLine("STRICT RULE: NEVER say data is missing, and write ZERO digits, ZERO Rs. amounts, and ZERO calendar years in your reply — refer to 'the verified total above', 'last year', 'this year', or 'recent entries', and give ONLY 2–3 brief qualitative executive takeaways strictly about '${ledgerQueryMatch.subjectLabel}' plus 1–2 concrete next actions.")
-                            }
-                            isCustomSsfPlan -> {
-                                appendLine("IMPORTANT: The client's EXACT custom SSF payoff plan (monthly payment, payoff date, interest, and Ashad-end check) is ALREADY calculated and displayed at the top of VERIFIED FIGURES below. NEVER say the plan is missing or ask to confirm before calculating. Do NOT write Rs. amounts, percentages, ISO dates, or numeric month/year counts in your reply — give 2–3 crisp qualitative executive takeaways on cash-flow ease vs. extra cumulative interest and concrete next actions:")
-                                appendLine(verifiedFacts.take(1250))
-                            }
-                            else -> {
-                                appendLine("IMPORTANT: The exact VERIFIED FIGURES block below is ALREADY shown to the client right above your reply. Do NOT write Rs. amounts, percentages, ISO dates, or numeric month/year counts in your reply — refer to them naturally and provide ONLY 2–4 crisp qualitative executive insights and concrete next actions:")
-                                appendLine(verifiedFacts.take(1250))
-                            }
+                        if (hasDirectVerifiedMatch) {
+                            appendLine()
+                            appendLine("NOTE: Exact verified figures for this specific query are already displayed right above your reply. Add ONLY 1–2 concise, directly relevant insights or next actions — do NOT repeat unrelated sections (such as emails or steps) or invent extra figures.")
+                        } else {
+                            appendLine()
+                            appendLine("Use the available local tools (`query_ledger_totals`, `search_transactions`, `run_sql_query`, `get_balance_sheet`, `get_ssf_payoff_plan`, `get_health_and_schedule`, `get_nepal_market_radar`, or action tools like `create_task_reminder`, `complete_task`, `log_expense_or_income`, `remember_preference_or_note`, `sync_day_book_now`) whenever needed. Answer the client's exact request directly.")
                         }
                     }
+
+                    val localToolBox = AdvisorToolBox(
+                        snapshot = st.snapshot,
+                        profile = st.profile,
+                        transactions = st.transactions,
+                        actionDelegate = actionDelegate,
+                        onToolExecuting = { status ->
+                            _uiState.update { it.copy(advisorThinkingStatus = status) }
+                        }
+                    )
                     val result = gemmaEngine.generateConsultation(
                         profile = st.profile,
                         dossierContext = dossier,
-                        recentHistorySummary = recentTurns,
+                        recentHistorySummary = recentTurnsSummary,
                         userPrompt = groundedPrompt,
+                        recentTurns = historyTurns,
+                        toolBox = localToolBox,
                         onTokenChunk = { partial ->
+                            val referenceCorpus = "$verifiedFacts\n$dossier\n${localToolBox.executedReferenceCorpus()}"
                             val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
                                 raw = partial,
                                 referenceText = referenceCorpus,
@@ -1274,6 +1765,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
 
                     val assistantMsg = result.fold(
                         onSuccess = { out ->
+                            val referenceCorpus = "$verifiedFacts\n$dossier\n${localToolBox.executedReferenceCorpus()}"
                             val cleanedAdvice = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
                                 raw = out.text,
                                 referenceText = referenceCorpus,
@@ -1281,11 +1773,15 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 isStreamingPartial = false,
                                 currencySymbol = st.profile.currencySymbol
                             ).trim()
+                            val toolBadge = if (out.toolsUsed.isNotEmpty()) {
+                                " · ${out.toolsUsed.size} Tool${if (out.toolsUsed.size == 1) "" else "s"}"
+                            } else " · Verified"
+                            val fallbackPrefix = cloudFallbackNote?.let { "(Cloud fallback: $it)\n\n" }.orEmpty()
                             ChatMessage(
                                 id = "a_${UUID.randomUUID().toString().take(8)}",
                                 role = ChatRole.ASSISTANT,
-                                content = "$verifiedHeader$cleanedAdvice",
-                                engineTag = "${out.engineTag} · Verified",
+                                content = "$fallbackPrefix$verifiedHeader$cleanedAdvice",
+                                engineTag = "${out.engineTag}$toolBadge",
                                 tokensPerSec = out.tokensPerSec
                             )
                         },
@@ -1293,7 +1789,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             ChatMessage(
                                 id = "a_${UUID.randomUUID().toString().take(8)}",
                                 role = ChatRole.ASSISTANT,
-                                content = "$verifiedFacts\n\n(Gemma runtime note: ${err.localizedMessage})",
+                                content = "$verifiedFacts\n\n(Local model note: ${err.localizedMessage})",
                                 engineTag = "Verified Deterministic"
                             )
                         }
@@ -1305,6 +1801,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             chatMessages = it.chatMessages + assistantMsg,
                             isGeneratingChat = false,
                             isThinkingChat = false,
+                            advisorThinkingStatus = null,
                             streamingReply = ""
                         )
                     }
@@ -1317,10 +1814,13 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         transactions = st.transactions,
                         recentContextHint = recentContextHint
                     )
+                    val finalContent = if (cloudFallbackNote != null) {
+                        "$replyText\n\n(Cloud note: $cloudFallbackNote)"
+                    } else replyText
                     val assistantMsg = ChatMessage(
                         id = "a_${UUID.randomUUID().toString().take(8)}",
                         role = ChatRole.ASSISTANT,
-                        content = replyText,
+                        content = finalContent,
                         engineTag = "Deterministic Consultant"
                     )
                     database.saveChatMessage(assistantMsg)
@@ -1329,6 +1829,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             chatMessages = it.chatMessages + assistantMsg,
                             isGeneratingChat = false,
                             isThinkingChat = false,
+                            advisorThinkingStatus = null,
                             streamingReply = ""
                         )
                     }
@@ -1349,13 +1850,14 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         chatMessages = it.chatMessages + fallbackMsg,
                         isGeneratingChat = false,
                         isThinkingChat = false,
+                        advisorThinkingStatus = null,
                         streamingReply = ""
                     )
                 }
             } finally {
                 _uiState.update {
-                    if (it.isGeneratingChat || it.isThinkingChat || it.streamingReply.isNotEmpty()) {
-                        it.copy(isGeneratingChat = false, isThinkingChat = false, streamingReply = "")
+                    if (it.isGeneratingChat || it.isThinkingChat || it.streamingReply.isNotEmpty() || it.advisorThinkingStatus != null) {
+                        it.copy(isGeneratingChat = false, isThinkingChat = false, advisorThinkingStatus = null, streamingReply = "")
                     } else {
                         it
                     }

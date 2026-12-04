@@ -1,0 +1,989 @@
+package com.personalsecretary.app.ai
+
+import com.google.ai.edge.litertlm.OpenApiTool
+import com.google.ai.edge.litertlm.ToolProvider
+import com.google.ai.edge.litertlm.tool
+import com.personalsecretary.app.data.AccountType
+import com.personalsecretary.app.data.DayBookParserAndHygiene
+import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
+import com.personalsecretary.app.data.ExecutiveSnapshot
+import com.personalsecretary.app.data.SecretaryDatabase
+import com.personalsecretary.app.data.SecretaryProfile
+import com.personalsecretary.app.data.SsfLoanPayoffPlanner
+import com.personalsecretary.app.data.TransactionRecord
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+data class AdvisorToolParamSpec(
+    val name: String,
+    val type: String, // "string", "integer", "number", "boolean"
+    val description: String,
+    val enumValues: List<String> = emptyList(),
+    val required: Boolean = false
+)
+
+data class AdvisorToolSpec(
+    val name: String,
+    val description: String,
+    val friendlyStatus: String,
+    val params: List<AdvisorToolParamSpec>,
+    val requiresActionDelegate: Boolean = false
+) {
+    fun toSchemaJsonObject(uppercaseTypes: Boolean): JsonObject = buildJsonObject {
+        put("name", name)
+        put("description", description)
+        put("parameters", buildJsonObject {
+            put("type", if (uppercaseTypes) "OBJECT" else "object")
+            put("properties", buildJsonObject {
+                params.forEach { p ->
+                    put(p.name, buildJsonObject {
+                        put("type", if (uppercaseTypes) p.type.uppercase(Locale.US) else p.type.lowercase(Locale.US))
+                        put("description", p.description)
+                        if (p.enumValues.isNotEmpty()) {
+                            put("enum", buildJsonArray { p.enumValues.forEach { add(JsonPrimitive(it)) } })
+                        }
+                    })
+                }
+            })
+            val req = params.filter { it.required }
+            if (req.isNotEmpty()) {
+                put("required", buildJsonArray { req.forEach { add(JsonPrimitive(it.name)) } })
+            }
+        })
+    }
+}
+
+data class ExecutedAdvisorToolCall(
+    val toolName: String,
+    val argumentsJson: String,
+    val resultJson: String
+)
+
+interface AdvisorActionDelegate {
+    fun runReadOnlySql(sql: String, maxRows: Int): Result<SecretaryDatabase.SqlQueryTable>
+    fun createTaskReminder(
+        title: String,
+        dueDateTime: String?,
+        priority: String,
+        category: String,
+        notes: String,
+        recurrence: String
+    ): Result<String>
+    fun completeTask(titleOrId: String): Result<String>
+    fun logTransaction(
+        description: String,
+        amount: Double,
+        isDebit: Boolean,
+        category: String,
+        syncToGoogleSheet: Boolean
+    ): Result<String>
+    fun logManualSteps(steps: Long): Result<String>
+    fun saveExecutiveNote(note: String, replaceAll: Boolean): Result<String>
+    fun syncDayBookNow(): Result<String>
+}
+
+/**
+ * Deterministic local data & executive-action tool layer shared by:
+ * 1. On-device LiteRT-LM (`OpenApiTool` via `ConversationConfig.tools`)
+ * 2. Cloud Gemini API (`functionDeclarations` / `functionResponse`)
+ * 3. OpenAI-compatible APIs (OpenAI, OpenRouter, Groq, local LAN Ollama/LM Studio)
+ *
+ * All financial math, SQL analytics, and real assistant actions execute locally on-device.
+ */
+class AdvisorToolBox(
+    private val snapshot: ExecutiveSnapshot,
+    private val profile: SecretaryProfile,
+    private val transactions: List<TransactionRecord>,
+    private val today: LocalDate = LocalDate.now(),
+    private val actionDelegate: AdvisorActionDelegate? = null,
+    private val onToolExecuting: (String) -> Unit = {}
+) {
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val executedLock = Any()
+    private val executedHistory = mutableListOf<ExecutedAdvisorToolCall>()
+
+    fun executedCalls(): List<ExecutedAdvisorToolCall> = synchronized(executedLock) {
+        executedHistory.toList()
+    }
+
+    fun executedReferenceCorpus(): String = synchronized(executedLock) {
+        executedHistory.joinToString("\n") { it.resultJson }
+    }
+
+    private fun activeToolSpecs(): List<AdvisorToolSpec> =
+        if (actionDelegate != null) TOOL_SPECS else TOOL_SPECS.filter { !it.requiresActionDelegate }
+
+    fun toOpenApiToolSchemas(): List<String> = activeToolSpecs().map { spec ->
+        spec.toSchemaJsonObject(uppercaseTypes = false).toString()
+    }
+
+    fun toLiteRtTools(): List<ToolProvider> = activeToolSpecs().map { spec ->
+        val schemaJson = spec.toSchemaJsonObject(uppercaseTypes = false).toString()
+        val openApiTool = object : OpenApiTool {
+            override fun getToolDescriptionJsonString(): String = schemaJson
+
+            override fun execute(paramsJsonString: String): String =
+                executeTool(spec.name, paramsJsonString)
+        }
+        tool(openApiTool)
+    }
+
+    fun toGeminiFunctionDeclarations(): JsonArray = buildJsonArray {
+        activeToolSpecs().forEach { spec ->
+            add(spec.toSchemaJsonObject(uppercaseTypes = true))
+        }
+    }
+
+    fun toOpenAiTools(): JsonArray = buildJsonArray {
+        activeToolSpecs().forEach { spec ->
+            add(buildJsonObject {
+                put("type", "function")
+                put("function", spec.toSchemaJsonObject(uppercaseTypes = false))
+            })
+        }
+    }
+
+    fun executeTool(name: String, rawArgsJson: String): String {
+        val spec = TOOL_SPECS.firstOrNull { it.name == name }
+        spec?.let { runCatching { onToolExecuting(it.friendlyStatus) } }
+
+        val args = parseArgsObject(rawArgsJson)
+        val resultObj = runCatching {
+            when (name) {
+                TOOL_QUERY_LEDGER_TOTALS -> runQueryLedgerTotals(args)
+                TOOL_SEARCH_TRANSACTIONS -> runSearchTransactions(args)
+                TOOL_RUN_SQL_QUERY -> runReadOnlySqlTool(args)
+                TOOL_GET_BALANCE_SHEET -> runGetBalanceSheet(args)
+                TOOL_GET_SSF_PAYOFF_PLAN -> runGetSsfPayoffPlan(args)
+                TOOL_GET_HEALTH_AND_SCHEDULE -> runGetHealthAndSchedule(args)
+                TOOL_GET_NEPAL_MARKET_RADAR -> runGetNepalMarketRadar()
+                TOOL_CREATE_TASK_REMINDER -> runCreateTaskReminder(args)
+                TOOL_COMPLETE_TASK -> runCompleteTask(args)
+                TOOL_LOG_TRANSACTION -> runLogTransaction(args)
+                TOOL_LOG_MANUAL_STEPS -> runLogManualSteps(args)
+                TOOL_REMEMBER_PREFERENCE -> runRememberPreference(args)
+                TOOL_SYNC_DAY_BOOK -> runSyncDayBookNow()
+                else -> buildJsonObject { put("error", "Unknown tool: $name") }
+            }
+        }.getOrElse { err ->
+            buildJsonObject { put("error", err.localizedMessage ?: "Tool execution failed") }
+        }
+
+        val resultStr = resultObj.toString()
+        synchronized(executedLock) {
+            executedHistory += ExecutedAdvisorToolCall(
+                toolName = name,
+                argumentsJson = rawArgsJson,
+                resultJson = resultStr
+            )
+        }
+        return resultStr
+    }
+
+    private fun parseArgsObject(raw: String): JsonObject {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed == "{}") return JsonObject(emptyMap())
+        return runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrDefault(JsonObject(emptyMap()))
+    }
+
+    private fun JsonObject.str(key: String): String? =
+        this[key]?.let { el ->
+            runCatching { el.jsonPrimitive.content.trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) } }.getOrNull()
+        }
+
+    private fun JsonObject.intVal(key: String): Int? =
+        this[key]?.let { el -> runCatching { el.jsonPrimitive.intOrNull ?: el.jsonPrimitive.doubleOrNull?.toInt() }.getOrNull() }
+
+    private fun JsonObject.doubleVal(key: String): Double? =
+        this[key]?.let { el -> runCatching { el.jsonPrimitive.doubleOrNull }.getOrNull() }
+
+    private fun JsonObject.boolVal(key: String, default: Boolean): Boolean =
+        this[key]?.let { el ->
+            runCatching {
+                el.jsonPrimitive.booleanOrNull
+                    ?: el.jsonPrimitive.content.trim().lowercase(Locale.US).let {
+                        when (it) {
+                            "true", "1", "yes" -> true
+                            "false", "0", "no" -> false
+                            else -> null
+                        }
+                    }
+            }.getOrNull()
+        } ?: default
+
+    private fun splitKeywords(raw: String?): List<String> =
+        raw.orEmpty()
+            .split(Regex("[,;|]+"))
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+
+    private fun matchesTextTerms(text: String, terms: List<String>, requireAll: Boolean): Boolean {
+        if (terms.isEmpty()) return true
+        val lower = text.lowercase(Locale.US)
+        return if (requireAll) {
+            terms.all { lower.contains(it) }
+        } else {
+            terms.any { lower.contains(it) }
+        }
+    }
+
+    private fun runQueryLedgerTotals(args: JsonObject): JsonObject {
+        val c = profile.currencySymbol
+        val direction = (args.str("direction") ?: "debit").lowercase(Locale.US)
+        val account = (args.str("account") ?: "all").lowercase(Locale.US)
+        val startDate = args.str("start_date")
+        val endDate = args.str("end_date")
+        val categoryFilter = args.str("category")
+        val includeTerms = splitKeywords(args.str("include_keywords"))
+        val excludeTerms = splitKeywords(args.str("exclude_keywords"))
+        val groupBy = (args.str("group_by") ?: "none").lowercase(Locale.US)
+        val limitEntries = (args.intVal("limit_entries") ?: 5).coerceIn(0, 15)
+
+        val validDates = transactions.mapNotNull { it.dateIso.takeIf { d -> d.length == 10 && d != "0000-00-00" } }
+        val earliestLedger = validDates.minOrNull()
+        val latestLedger = validDates.maxOrNull()
+
+        data class MatchedItem(
+            val dateIso: String,
+            val accountType: AccountType,
+            val description: String,
+            val category: String,
+            val amount: Double,
+            val isCredit: Boolean,
+            val fromSplit: Boolean
+        )
+
+        val debitMatches = mutableListOf<MatchedItem>()
+        val creditMatches = mutableListOf<MatchedItem>()
+        var excludedRowCount = 0
+
+        for (tx in transactions) {
+            if (tx.dateIso.length != 10 || tx.dateIso == "0000-00-00") continue
+            if (startDate != null && tx.dateIso < startDate) continue
+            if (endDate != null && tx.dateIso > endDate) continue
+            if (account == "debit_card" && tx.accountType != AccountType.DEBIT) continue
+            if (account == "credit_card" && tx.accountType != AccountType.CREDIT) continue
+
+            if ((direction == "debit" || direction == "both") && tx.debit > 0.0) {
+                if (tx.hasSplits) {
+                    for (part in tx.effectiveDebitParts()) {
+                        val label = part.label.ifBlank { tx.normalizedDescription.ifBlank { tx.description } }
+                        val searchable = "$label ${tx.normalizedDescription} ${tx.description} ${part.category}"
+                        if (categoryFilter != null && !part.category.contains(categoryFilter, ignoreCase = true)) continue
+                        if (!matchesTextTerms(searchable, includeTerms, requireAll = true)) continue
+                        if (excludeTerms.isNotEmpty() && matchesTextTerms(searchable, excludeTerms, requireAll = false)) {
+                            excludedRowCount++
+                            continue
+                        }
+                        debitMatches += MatchedItem(tx.dateIso, tx.accountType, label, part.category, part.amount, isCredit = false, fromSplit = true)
+                    }
+                } else {
+                    val label = tx.normalizedDescription.ifBlank { tx.description }
+                    val searchable = "$label ${tx.description} ${tx.category}"
+                    if (categoryFilter == null || tx.category.contains(categoryFilter, ignoreCase = true)) {
+                        if (matchesTextTerms(searchable, includeTerms, requireAll = true)) {
+                            if (excludeTerms.isNotEmpty() && matchesTextTerms(searchable, excludeTerms, requireAll = false)) {
+                                excludedRowCount++
+                            } else {
+                                debitMatches += MatchedItem(tx.dateIso, tx.accountType, label, tx.category, tx.debit, isCredit = false, fromSplit = false)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ((direction == "credit" || direction == "both") && tx.credit > 0.0) {
+                val label = tx.normalizedDescription.ifBlank { tx.description }
+                val searchable = "$label ${tx.description} ${tx.category}"
+                if (categoryFilter == null || tx.category.contains(categoryFilter, ignoreCase = true)) {
+                    if (matchesTextTerms(searchable, includeTerms, requireAll = true)) {
+                        if (excludeTerms.isNotEmpty() && matchesTextTerms(searchable, excludeTerms, requireAll = false)) {
+                            excludedRowCount++
+                        } else {
+                            creditMatches += MatchedItem(tx.dateIso, tx.accountType, label, tx.category, tx.credit, isCredit = true, fromSplit = false)
+                        }
+                    }
+                }
+            }
+        }
+
+        val totalDebit = DayBookParserAndHygiene.round2(debitMatches.sumOf { it.amount })
+        val totalCredit = DayBookParserAndHygiene.round2(creditMatches.sumOf { it.amount })
+        val netFlow = DayBookParserAndHygiene.round2(totalCredit - totalDebit)
+
+        val debitCardDebit = DayBookParserAndHygiene.round2(debitMatches.filter { it.accountType == AccountType.DEBIT }.sumOf { it.amount })
+        val creditCardDebit = DayBookParserAndHygiene.round2(debitMatches.filter { it.accountType == AccountType.CREDIT }.sumOf { it.amount })
+        val debitCardCredit = DayBookParserAndHygiene.round2(creditMatches.filter { it.accountType == AccountType.DEBIT }.sumOf { it.amount })
+        val creditCardCredit = DayBookParserAndHygiene.round2(creditMatches.filter { it.accountType == AccountType.CREDIT }.sumOf { it.amount })
+
+        val primaryPool = when (direction) {
+            "credit" -> creditMatches
+            "both" -> debitMatches + creditMatches
+            else -> debitMatches
+        }
+
+        return buildJsonObject {
+            put("currency", c)
+            put("direction", direction)
+            put("account_scope", account)
+            put("ledger_earliest_date", earliestLedger ?: "")
+            put("ledger_latest_date", latestLedger ?: "")
+            if (startDate != null) put("start_date", startDate)
+            if (endDate != null) put("end_date", endDate)
+            if (categoryFilter != null) put("category_filter", categoryFilter)
+            if (includeTerms.isNotEmpty()) put("include_keywords", includeTerms.joinToString(", "))
+            if (excludeTerms.isNotEmpty()) {
+                put("exclude_keywords", excludeTerms.joinToString(", "))
+                put("excluded_matching_entries", excludedRowCount)
+                if (excludeTerms.any { it.contains("ssf") }) {
+                    put("ssf_sheet_excluded", true)
+                }
+            }
+            if (direction == "debit" || direction == "both") {
+                put("total_debit", totalDebit)
+                put("total_debit_formatted", ExecutiveAnalyticsEngine.formatMoney(c, totalDebit))
+                put("debit_entry_count", debitMatches.size)
+                put("debit_card_debit_formatted", ExecutiveAnalyticsEngine.formatMoney(c, debitCardDebit))
+                put("credit_card_debit_formatted", ExecutiveAnalyticsEngine.formatMoney(c, creditCardDebit))
+            }
+            if (direction == "credit" || direction == "both") {
+                put("total_credit", totalCredit)
+                put("total_credit_formatted", ExecutiveAnalyticsEngine.formatMoney(c, totalCredit))
+                put("credit_entry_count", creditMatches.size)
+                put("debit_card_credit_formatted", ExecutiveAnalyticsEngine.formatMoney(c, debitCardCredit))
+                put("credit_card_credit_formatted", ExecutiveAnalyticsEngine.formatMoney(c, creditCardCredit))
+            }
+            if (direction == "both") {
+                put("net_cash_flow", netFlow)
+                put("net_cash_flow_formatted", ExecutiveAnalyticsEngine.formatSignedMoney(c, netFlow))
+            }
+
+            if (groupBy != "none") {
+                val grouped = when (groupBy) {
+                    "category" -> primaryPool.groupBy { it.category }
+                    "month" -> primaryPool.groupBy { it.dateIso.take(7) }
+                    "account" -> primaryPool.groupBy { if (it.accountType == AccountType.CREDIT) "Credit Card" else "Debit Card" }
+                    else -> emptyMap()
+                }
+                put("grouped_totals", buildJsonArray {
+                    grouped.entries
+                        .map { (k, items) -> Triple(k, DayBookParserAndHygiene.round2(items.sumOf { it.amount }), items.size) }
+                        .sortedByDescending { if (groupBy == "month") 0.0 else it.second }
+                        .let { list -> if (groupBy == "month") list.sortedByDescending { it.first } else list }
+                        .take(18)
+                        .forEach { (key, sum, cnt) ->
+                            add(buildJsonObject {
+                                put("group", key)
+                                put("total", sum)
+                                put("total_formatted", ExecutiveAnalyticsEngine.formatMoney(c, sum))
+                                put("count", cnt)
+                            })
+                        }
+                })
+            }
+
+            if (limitEntries > 0) {
+                put("sample_entries", buildJsonArray {
+                    primaryPool.sortedByDescending { it.dateIso }.take(limitEntries).forEach { e ->
+                        add(buildJsonObject {
+                            put("date", e.dateIso)
+                            put("account", if (e.accountType == AccountType.CREDIT) "Credit Card" else "Debit Card")
+                            put("type", if (e.isCredit) "credit" else "debit")
+                            put("description", e.description)
+                            put("category", e.category)
+                            put("amount", e.amount)
+                            put("amount_formatted", ExecutiveAnalyticsEngine.formatMoney(c, e.amount))
+                            if (e.fromSplit) put("from_split", true)
+                        })
+                    }
+                })
+            }
+        }
+    }
+
+    private fun runSearchTransactions(args: JsonObject): JsonObject {
+        val c = profile.currencySymbol
+        val query = args.str("query")?.lowercase(Locale.US)
+        val categoryFilter = args.str("category")
+        val direction = (args.str("direction") ?: "both").lowercase(Locale.US)
+        val account = (args.str("account") ?: "all").lowercase(Locale.US)
+        val startDate = args.str("start_date")
+        val endDate = args.str("end_date")
+        val minAmount = args.doubleVal("min_amount")
+        val maxAmount = args.doubleVal("max_amount")
+        val excludeTerms = splitKeywords(args.str("exclude_keywords"))
+        val sortBy = (args.str("sort_by") ?: "date_desc").lowercase(Locale.US)
+        val limit = (args.intVal("limit") ?: 10).coerceIn(1, 20)
+
+        data class RowHit(
+            val dateIso: String,
+            val account: String,
+            val description: String,
+            val category: String,
+            val debit: Double,
+            val credit: Double,
+            val primaryAmount: Double
+        )
+
+        val hits = mutableListOf<RowHit>()
+        for (tx in transactions) {
+            if (tx.dateIso.length != 10 || tx.dateIso == "0000-00-00") continue
+            if (startDate != null && tx.dateIso < startDate) continue
+            if (endDate != null && tx.dateIso > endDate) continue
+            if (account == "debit_card" && tx.accountType != AccountType.DEBIT) continue
+            if (account == "credit_card" && tx.accountType != AccountType.CREDIT) continue
+            if (direction == "debit" && tx.debit <= 0.0) continue
+            if (direction == "credit" && tx.credit <= 0.0) continue
+
+            val label = tx.normalizedDescription.ifBlank { tx.description }
+            val splitDesc = if (tx.hasSplits) tx.splits.joinToString(" ") { "${it.label} ${it.category}" } else ""
+            val searchable = "$label ${tx.description} ${tx.category} $splitDesc".lowercase(Locale.US)
+
+            if (query != null && !searchable.contains(query)) continue
+            if (categoryFilter != null && !tx.category.contains(categoryFilter, ignoreCase = true) && !splitDesc.contains(categoryFilter, ignoreCase = true)) continue
+            if (excludeTerms.isNotEmpty() && matchesTextTerms(searchable, excludeTerms, requireAll = false)) continue
+
+            val primaryAmt = when (direction) {
+                "debit" -> tx.debit
+                "credit" -> tx.credit
+                else -> maxOf(tx.debit, tx.credit)
+            }
+            if (minAmount != null && primaryAmt < minAmount) continue
+            if (maxAmount != null && primaryAmt > maxAmount) continue
+
+            hits += RowHit(
+                dateIso = tx.dateIso,
+                account = if (tx.accountType == AccountType.CREDIT) "Credit Card" else "Debit Card",
+                description = label,
+                category = tx.category,
+                debit = tx.debit,
+                credit = tx.credit,
+                primaryAmount = primaryAmt
+            )
+        }
+
+        val sorted = when (sortBy) {
+            "date_asc" -> hits.sortedBy { it.dateIso }
+            "amount_desc" -> hits.sortedByDescending { it.primaryAmount }
+            else -> hits.sortedByDescending { it.dateIso }
+        }
+        val totalMatchedAmount = DayBookParserAndHygiene.round2(hits.sumOf { it.primaryAmount })
+
+        return buildJsonObject {
+            put("currency", c)
+            put("total_matches", hits.size)
+            put("total_matched_amount", totalMatchedAmount)
+            put("total_matched_amount_formatted", ExecutiveAnalyticsEngine.formatMoney(c, totalMatchedAmount))
+            put("entries", buildJsonArray {
+                sorted.take(limit).forEach { h ->
+                    add(buildJsonObject {
+                        put("date", h.dateIso)
+                        put("account", h.account)
+                        put("description", h.description)
+                        put("category", h.category)
+                        if (h.debit > 0.0) put("debit_formatted", ExecutiveAnalyticsEngine.formatMoney(c, h.debit))
+                        if (h.credit > 0.0) put("credit_formatted", ExecutiveAnalyticsEngine.formatMoney(c, h.credit))
+                    })
+                }
+            })
+        }
+    }
+
+    private fun runGetBalanceSheet(args: JsonObject): JsonObject {
+        val c = profile.currencySymbol
+        val includeSsf = args.boolVal("include_ssf", default = true)
+        return buildJsonObject {
+            put("currency", c)
+            put("as_of_date", today.format(DateTimeFormatter.ISO_LOCAL_DATE))
+            put("liquid_debit_balance", snapshot.debitBalance)
+            put("liquid_debit_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.debitBalance))
+            put("credit_card_balance", snapshot.creditCardBalance)
+            put("credit_card_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.creditCardBalance))
+            put("investable_surplus", snapshot.investableSurplus)
+            put("investable_surplus_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.investableSurplus))
+            put("active_month", snapshot.currentMonthKey)
+            put("active_month_income_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.currentMonthIncome))
+            put("active_month_expense_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.currentMonthExpense))
+            put("monthly_budget_formatted", ExecutiveAnalyticsEngine.formatMoney(c, profile.monthlySpendBudget))
+            put("budget_used_percent", snapshot.budgetUsedPercent)
+            put("today_spend_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.todaySpend))
+            put("yesterday_spend_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.yesterdaySpend))
+            put("daily_cap_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.dailyBudgetAllowance))
+            put("avg_daily_spend_7d_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.avgDailySpend7d))
+            put("daily_burn_rate_30d_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.dailyBurnRate30d))
+            put("tobacco_alcohol_7d_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.tobaccoAlcohol7d))
+            put("tobacco_alcohol_30d_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.tobaccoAlcohol30d))
+            put("balance_anomalies_count", snapshot.hygieneReport.balanceAnomalies.size)
+            put("uncategorized_recent_count", snapshot.uncategorizedRecentCount)
+            if (includeSsf && snapshot.ssfSummary.refundableAmount > 0.0) {
+                val ssf = snapshot.ssfSummary
+                put("ssf_refundable_savings_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ssf.refundableAmount))
+                put("ssf_loan_total_due_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ssf.totalDueAmount))
+                put("ssf_net_equity_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ssf.netEquity))
+                put("combined_net_worth_estimate_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.netWorthEstimate))
+            }
+        }
+    }
+
+    private fun runGetSsfPayoffPlan(args: JsonObject): JsonObject {
+        val c = profile.currencySymbol
+        val ssf = snapshot.ssfSummary
+        val plan = snapshot.ssfPayoffPlan
+        if (plan == null || ssf.totalDueAmount <= 0.0) {
+            return buildJsonObject {
+                put("status", "No active SSF Special Loan balance found in synced Day Book.")
+                put("ssf_refundable_savings_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ssf.refundableAmount))
+            }
+        }
+
+        val targetMonths = args.intVal("target_months")
+        val monthlyPayment = args.doubleVal("monthly_payment")
+        val lumpSum = args.doubleVal("lump_sum")
+
+        val custom = if (targetMonths != null || monthlyPayment != null || lumpSum != null) {
+            val capacity = (snapshot.last30DaysIncome - snapshot.last30DaysExpense).coerceAtLeast(0.0)
+            val req = SsfLoanPayoffPlanner.CustomQueryRequest(
+                requestedMonths = targetMonths?.coerceIn(1, SsfLoanPayoffPlanner.MAX_TARGET_MONTHS),
+                requestedMonthlyPayment = monthlyPayment?.takeIf { it > 0.0 },
+                requestedLumpSum = lumpSum?.takeIf { it > 0.0 }
+            )
+            SsfLoanPayoffPlanner.evaluateCustomRequest(plan, req, c, capacity, today)
+        } else null
+
+        return buildJsonObject {
+            put("currency", c)
+            put("due_principal_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ssf.duePrincipal))
+            put("accrued_interest_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ssf.accountInterest))
+            put("total_due_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ssf.totalDueAmount))
+            put("ssf_net_equity_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ssf.netEquity))
+            put("annual_loan_rate_pct", plan.annualLoanRatePct)
+            put("annual_savings_return_pct", plan.annualSavingsReturnPct)
+            put("daily_interest_formatted", ExecutiveAnalyticsEngine.formatMoney(c, plan.dailyInterestNow))
+            put("next_ashad_end_iso", plan.nextAshadEndIso)
+            put("days_to_ashad_end", plan.daysToAshadEnd)
+            put("projected_interest_by_ashad_formatted", ExecutiveAnalyticsEngine.formatMoney(c, plan.projectedInterestByAshadEnd))
+            put("benchmarks", buildJsonArray {
+                plan.scenarios.forEach { sc ->
+                    add(buildJsonObject {
+                        put("label", sc.label)
+                        put("months", sc.months)
+                        put("monthly_payment_formatted", ExecutiveAnalyticsEngine.formatMoney(c, sc.monthlyPayment))
+                        put("payoff_date", sc.payoffDateLabel)
+                        put("total_future_interest_formatted", ExecutiveAnalyticsEngine.formatMoney(c, sc.totalFutureInterest))
+                        put("affordability", sc.affordabilityLabel)
+                    })
+                }
+            })
+            if (custom != null) {
+                put("custom_plan", buildJsonObject {
+                    put("title", custom.title)
+                    put("duration", custom.durationLabel)
+                    put("monthly_payment_formatted", ExecutiveAnalyticsEngine.formatMoney(c, custom.monthlyPayment))
+                    put("payoff_date", custom.payoffDateLabel)
+                    put("total_future_interest_formatted", ExecutiveAnalyticsEngine.formatMoney(c, custom.totalFutureInterest))
+                    put("total_cash_outlay_formatted", ExecutiveAnalyticsEngine.formatMoney(c, custom.totalCashOutlay))
+                    put("covers_monthly_interest", custom.coversMonthlyInterest)
+                    put("ashad_payment_months", custom.ashadPaymentMonths)
+                    put("projected_ashad_interest_formatted", ExecutiveAnalyticsEngine.formatMoney(c, custom.projectedAshadInterest))
+                    put("covers_ashad_interest", custom.annualPaymentCoversAshadInterest)
+                    put("affordability", custom.affordabilityLabel)
+                    put("note", custom.note)
+                })
+            }
+        }
+    }
+
+    private fun runGetHealthAndSchedule(args: JsonObject): JsonObject {
+        val includeEmails = args.boolVal("include_emails", default = true)
+        val unreadOnly = args.boolVal("unread_only", default = false)
+        val dtFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+        val zone = ZoneId.systemDefault()
+
+        return buildJsonObject {
+            put("today_steps", snapshot.todaySteps)
+            put("daily_step_goal", profile.dailyStepGoal)
+            put("distance_km", snapshot.todayMetrics.distanceKm)
+            put("calories_kcal", snapshot.todayMetrics.caloriesKcal)
+            put("avg_steps_7d", snapshot.avgSteps7d)
+            put("step_streak_days", snapshot.stepStreakDays)
+            val v = snapshot.healthVitals
+            if (v.hasAnyWatchData) {
+                put("sleep_last_night", ExecutiveAnalyticsEngine.formatDurationHoursMins(v.lastNightSleepMinutes))
+                v.restingHeartRateBpm?.let { put("resting_hr_bpm", it) }
+                v.latestHeartRateBpm?.let { put("latest_hr_bpm", it) }
+                v.latestSpo2Percent?.let { put("spo2_percent", it) }
+                put("workouts_this_week", v.workoutsThisWeek)
+                put("workout_minutes_this_week", v.workoutMinutesThisWeek)
+            }
+            put("today_events", buildJsonArray {
+                snapshot.todayEvents.take(8).forEach { ev ->
+                    add(buildJsonObject {
+                        put("title", ev.title)
+                        put("start", Instant.ofEpochMilli(ev.startMillis).atZone(zone).format(dtFmt))
+                        if (ev.location.isNotBlank()) put("location", ev.location)
+                    })
+                }
+            })
+            put("pending_tasks", buildJsonArray {
+                snapshot.pendingTasks.take(10).forEach { t ->
+                    add(buildJsonObject {
+                        put("title", t.title)
+                        put("priority", t.priority.label)
+                        put("category", t.category.label)
+                        t.dueAtMillis?.let { put("due", Instant.ofEpochMilli(it).atZone(zone).format(dtFmt)) }
+                    })
+                }
+            })
+            if (includeEmails) {
+                put("unread_emails_count", snapshot.unreadEmailsCount)
+                put("urgent_emails_count", snapshot.urgentEmailsCount)
+                val emailPool = if (unreadOnly) snapshot.recentEmails.filter { !it.isRead } else snapshot.recentEmails
+                put("recent_emails", buildJsonArray {
+                    emailPool.take(8).forEach { m ->
+                        add(buildJsonObject {
+                            put("sender", m.sender)
+                            put("subject", m.subject)
+                            put("tag", m.tag.label)
+                            put("unread", !m.isRead)
+                            put("urgent", m.isUrgent)
+                            put("received", Instant.ofEpochMilli(m.receivedAtMillis).atZone(zone).format(dtFmt))
+                        })
+                    }
+                })
+            }
+        }
+    }
+
+    private fun runGetNepalMarketRadar(): JsonObject {
+        val c = profile.currencySymbol
+        val mkt = snapshot.marketSnapshot
+        return buildJsonObject {
+            put("currency", c)
+            put("investable_surplus_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.investableSurplus))
+            put("market_as_of", mkt.marketAsOfLabel)
+            put("open_ipos", buildJsonArray {
+                mkt.openIpos.take(5).forEach { ipo ->
+                    add(buildJsonObject {
+                        put("company", ipo.companyName)
+                        put("symbol", ipo.stockSymbol)
+                        put("share_type", ipo.shareType)
+                        put("general_public", ipo.isGeneralPublic)
+                        put("min_investment_formatted", ExecutiveAnalyticsEngine.formatMoney(c, ipo.minInvestmentNpr))
+                        put("closing_date", ipo.closingDateAd)
+                        if (ipo.rating.isNotBlank()) put("rating", ipo.rating)
+                    })
+                }
+            })
+            put("upcoming_ipos", buildJsonArray {
+                mkt.upcomingIpos.take(5).forEach { ipo ->
+                    add(buildJsonObject {
+                        put("company", ipo.companyName)
+                        put("symbol", ipo.stockSymbol)
+                        put("opening_date", ipo.openingDateAd)
+                        put("closing_date", ipo.closingDateAd)
+                    })
+                }
+            })
+            put("promising_nepse_stocks", buildJsonArray {
+                mkt.promisingStocks.take(6).forEach { st ->
+                    add(buildJsonObject {
+                        put("symbol", st.symbol)
+                        put("company", st.companyName)
+                        put("ltp_formatted", ExecutiveAnalyticsEngine.formatMoney(c, st.ltp))
+                        put("percent_change", st.percentChange)
+                        put("signal_tag", st.signalTag)
+                    })
+                }
+            })
+        }
+    }
+
+    private fun runReadOnlySqlTool(args: JsonObject): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "Direct SQL execution is not available in this context.") }
+        val sql = args.str("sql")
+            ?: return buildJsonObject { put("error", "Parameter 'sql' is required.") }
+        val maxRows = (args.intVal("max_rows") ?: 30).coerceIn(1, 50)
+        return delegate.runReadOnlySql(sql, maxRows).fold(
+            onSuccess = { table ->
+                buildJsonObject {
+                    put("ok", true)
+                    put("row_count", table.rows.size)
+                    put("truncated", table.truncated)
+                    put("columns", buildJsonArray { table.columns.forEach { add(JsonPrimitive(it)) } })
+                    put("rows", buildJsonArray {
+                        table.rows.forEach { row ->
+                            add(buildJsonObject {
+                                table.columns.forEachIndexed { idx, col ->
+                                    put(col, row.getOrElse(idx) { "" })
+                                }
+                            })
+                        }
+                    })
+                }
+            },
+            onFailure = { err ->
+                buildJsonObject {
+                    put("ok", false)
+                    put("error", err.localizedMessage ?: "SQL query rejected or failed.")
+                }
+            }
+        )
+    }
+
+    private fun runCreateTaskReminder(args: JsonObject): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "Task creation is unavailable in this context.") }
+        val title = args.str("title")
+            ?: return buildJsonObject { put("error", "Parameter 'title' is required.") }
+        val dueDateTime = args.str("due_datetime")
+        val priority = args.str("priority") ?: "HIGH"
+        val category = args.str("category") ?: "WORK"
+        val notes = args.str("notes").orEmpty()
+        val recurrence = args.str("recurrence") ?: "NONE"
+        return delegate.createTaskReminder(title, dueDateTime, priority, category, notes, recurrence).fold(
+            onSuccess = { msg -> buildJsonObject { put("ok", true); put("message", msg) } },
+            onFailure = { err -> buildJsonObject { put("ok", false); put("error", err.localizedMessage ?: "Could not create task.") } }
+        )
+    }
+
+    private fun runCompleteTask(args: JsonObject): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "Task completion is unavailable in this context.") }
+        val target = args.str("task_title_or_id")
+            ?: return buildJsonObject { put("error", "Parameter 'task_title_or_id' is required.") }
+        return delegate.completeTask(target).fold(
+            onSuccess = { msg -> buildJsonObject { put("ok", true); put("message", msg) } },
+            onFailure = { err -> buildJsonObject { put("ok", false); put("error", err.localizedMessage ?: "Could not complete task.") } }
+        )
+    }
+
+    private fun runLogTransaction(args: JsonObject): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "Logging transactions is unavailable in this context.") }
+        val description = args.str("description")
+            ?: return buildJsonObject { put("error", "Parameter 'description' is required.") }
+        val amount = args.doubleVal("amount")
+            ?: return buildJsonObject { put("error", "Parameter 'amount' must be a positive number.") }
+        if (!amount.isFinite() || amount <= 0.0) {
+            return buildJsonObject { put("error", "Parameter 'amount' must be greater than zero.") }
+        }
+        val type = (args.str("type") ?: "debit").lowercase(Locale.US)
+        val isDebit = type != "credit"
+        val category = args.str("category")
+            ?: DayBookParserAndHygiene.inferCategory(description, if (isDebit) amount else 0.0, if (isDebit) 0.0 else amount)
+        val syncRemote = args.boolVal("sync_to_google_sheet", default = profile.appsScriptUrl.isNotBlank())
+        return delegate.logTransaction(description, amount, isDebit, category, syncRemote).fold(
+            onSuccess = { msg -> buildJsonObject { put("ok", true); put("message", msg) } },
+            onFailure = { err -> buildJsonObject { put("ok", false); put("error", err.localizedMessage ?: "Could not log transaction.") } }
+        )
+    }
+
+    private fun runLogManualSteps(args: JsonObject): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "Step logging is unavailable in this context.") }
+        val steps = args.intVal("steps")?.toLong()
+            ?: return buildJsonObject { put("error", "Parameter 'steps' must be a non-negative integer.") }
+        if (steps < 0L || steps > 200_000L) {
+            return buildJsonObject { put("error", "Steps must be between 0 and 200,000.") }
+        }
+        return delegate.logManualSteps(steps).fold(
+            onSuccess = { msg -> buildJsonObject { put("ok", true); put("message", msg) } },
+            onFailure = { err -> buildJsonObject { put("ok", false); put("error", err.localizedMessage ?: "Could not log steps.") } }
+        )
+    }
+
+    private fun runRememberPreference(args: JsonObject): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "Executive memory is unavailable in this context.") }
+        val note = args.str("note")
+            ?: return buildJsonObject { put("error", "Parameter 'note' is required.") }
+        val replaceAll = args.boolVal("replace_all", default = false)
+        return delegate.saveExecutiveNote(note, replaceAll).fold(
+            onSuccess = { msg -> buildJsonObject { put("ok", true); put("message", msg) } },
+            onFailure = { err -> buildJsonObject { put("ok", false); put("error", err.localizedMessage ?: "Could not save note.") } }
+        )
+    }
+
+    private fun runSyncDayBookNow(): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "Live Day Book sync is unavailable in this context.") }
+        return delegate.syncDayBookNow().fold(
+            onSuccess = { msg -> buildJsonObject { put("ok", true); put("message", msg) } },
+            onFailure = { err -> buildJsonObject { put("ok", false); put("error", err.localizedMessage ?: "Day Book sync failed.") } }
+        )
+    }
+
+    companion object {
+        const val TOOL_QUERY_LEDGER_TOTALS = "query_ledger_totals"
+        const val TOOL_SEARCH_TRANSACTIONS = "search_transactions"
+        const val TOOL_RUN_SQL_QUERY = "run_sql_query"
+        const val TOOL_GET_BALANCE_SHEET = "get_balance_sheet"
+        const val TOOL_GET_SSF_PAYOFF_PLAN = "get_ssf_payoff_plan"
+        const val TOOL_GET_HEALTH_AND_SCHEDULE = "get_health_and_schedule"
+        const val TOOL_GET_NEPAL_MARKET_RADAR = "get_nepal_market_radar"
+        const val TOOL_CREATE_TASK_REMINDER = "create_task_reminder"
+        const val TOOL_COMPLETE_TASK = "complete_task"
+        const val TOOL_LOG_TRANSACTION = "log_expense_or_income"
+        const val TOOL_LOG_MANUAL_STEPS = "log_manual_steps"
+        const val TOOL_REMEMBER_PREFERENCE = "remember_preference_or_note"
+        const val TOOL_SYNC_DAY_BOOK = "sync_day_book_now"
+
+        val TOOL_SPECS: List<AdvisorToolSpec> = listOf(
+            AdvisorToolSpec(
+                name = TOOL_QUERY_LEDGER_TOTALS,
+                description = "Compute exact debit, credit, or combined totals, counts, and optional grouped subtotals from the full synced Day Book ledger (including split receipts). Supports date ranges, account scope, category filters, and include/exclude keywords (e.g., exclude_keywords='ssf' or 'loan').",
+                friendlyStatus = "Querying Day Book ledger totals...",
+                params = listOf(
+                    AdvisorToolParamSpec("direction", "string", "Which cash-flow side to sum: 'debit' (outflows/spending), 'credit' (inflows/receipts), or 'both'. Default 'debit'.", listOf("debit", "credit", "both")),
+                    AdvisorToolParamSpec("account", "string", "Account scope: 'all', 'debit_card', or 'credit_card'. Default 'all'.", listOf("all", "debit_card", "credit_card")),
+                    AdvisorToolParamSpec("start_date", "string", "Optional inclusive start date in YYYY-MM-DD format. Omit for all-time start."),
+                    AdvisorToolParamSpec("end_date", "string", "Optional inclusive end date in YYYY-MM-DD format. Omit for latest synced date."),
+                    AdvisorToolParamSpec("category", "string", "Optional category substring filter (e.g. 'Salary & Income', 'Food & Dining', 'Alcohol', 'Cigarette', 'Transfers')."),
+                    AdvisorToolParamSpec("include_keywords", "string", "Optional comma-separated keywords that MUST appear in transaction description, split item, or category."),
+                    AdvisorToolParamSpec("exclude_keywords", "string", "Optional comma-separated keywords to EXCLUDE from description, split item, or category (e.g. 'ssf', 'loan,transfer')."),
+                    AdvisorToolParamSpec("group_by", "string", "Optional grouping for subtotals: 'none', 'category', 'month', or 'account'. Default 'none'.", listOf("none", "category", "month", "account")),
+                    AdvisorToolParamSpec("limit_entries", "integer", "Number of sample matching rows to include (0 to 15). Default 5.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_SEARCH_TRANSACTIONS,
+                description = "Search and list individual transactions from the synced Day Book ledger with keyword, category, date, amount, and exclusion filters.",
+                friendlyStatus = "Searching Day Book transactions...",
+                params = listOf(
+                    AdvisorToolParamSpec("query", "string", "Optional substring to match in description, split items, or category."),
+                    AdvisorToolParamSpec("category", "string", "Optional category substring filter."),
+                    AdvisorToolParamSpec("direction", "string", "Filter by 'debit', 'credit', or 'both'. Default 'both'.", listOf("debit", "credit", "both")),
+                    AdvisorToolParamSpec("account", "string", "Filter by 'all', 'debit_card', or 'credit_card'. Default 'all'.", listOf("all", "debit_card", "credit_card")),
+                    AdvisorToolParamSpec("start_date", "string", "Optional inclusive start date YYYY-MM-DD."),
+                    AdvisorToolParamSpec("end_date", "string", "Optional inclusive end date YYYY-MM-DD."),
+                    AdvisorToolParamSpec("min_amount", "number", "Optional minimum transaction amount."),
+                    AdvisorToolParamSpec("max_amount", "number", "Optional maximum transaction amount."),
+                    AdvisorToolParamSpec("exclude_keywords", "string", "Optional comma-separated keywords to exclude."),
+                    AdvisorToolParamSpec("sort_by", "string", "Sort order: 'date_desc', 'date_asc', or 'amount_desc'. Default 'date_desc'.", listOf("date_desc", "date_asc", "amount_desc")),
+                    AdvisorToolParamSpec("limit", "integer", "Max rows to return (1 to 20). Default 10.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_GET_BALANCE_SHEET,
+                description = "Get current liquid debit balance, credit card balance, investable surplus, monthly budget usage, 7d/30d burn rates, data hygiene anomalies, and optional SSF net equity.",
+                friendlyStatus = "Checking live balances & budget...",
+                params = listOf(
+                    AdvisorToolParamSpec("include_ssf", "boolean", "Whether to include SSF savings, loan, and combined net worth. Set false when user excludes SSF.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_GET_SSF_PAYOFF_PLAN,
+                description = "Compute SSF Special Loan payoff benchmarks, Ashad-end interest clearance status, or a custom payoff scenario (by months, monthly payment, or lump sum).",
+                friendlyStatus = "Calculating SSF payoff plan...",
+                params = listOf(
+                    AdvisorToolParamSpec("target_months", "integer", "Optional custom payoff horizon in months (1 to 180)."),
+                    AdvisorToolParamSpec("monthly_payment", "number", "Optional custom monthly payment amount."),
+                    AdvisorToolParamSpec("lump_sum", "number", "Optional upfront lump-sum payment amount.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_GET_HEALTH_AND_SCHEDULE,
+                description = "Get today's step count, 7d average, watch vitals (sleep, heart rate, SpO2, workouts), calendar events, pending tasks, and recent email alerts.",
+                friendlyStatus = "Reading health, schedule & inbox...",
+                params = listOf(
+                    AdvisorToolParamSpec("include_emails", "boolean", "Include recent captured email notifications. Default true."),
+                    AdvisorToolParamSpec("unread_only", "boolean", "When true, return only unread emails. Default false.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_GET_NEPAL_MARKET_RADAR,
+                description = "Get open and upcoming Nepal IPOs/FPOs and screened NEPSE secondary-market stock picks alongside investable surplus.",
+                friendlyStatus = "Checking Nepal IPO & NEPSE radar...",
+                params = emptyList()
+            ),
+            AdvisorToolSpec(
+                name = TOOL_RUN_SQL_QUERY,
+                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read). Filter out date_iso='0000-00-00' in financial queries.",
+                friendlyStatus = "Running SQLite analytics query...",
+                requiresActionDelegate = true,
+                params = listOf(
+                    AdvisorToolParamSpec("sql", "string", "Single read-only SQLite SELECT (or WITH ... SELECT) statement.", required = true),
+                    AdvisorToolParamSpec("max_rows", "integer", "Optional row cap (1 to 50). Default 30.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_CREATE_TASK_REMINDER,
+                description = "Create a real scheduled task & push-notification reminder in the user's Schedule tab and Android AlarmManager.",
+                friendlyStatus = "Scheduling task reminder...",
+                requiresActionDelegate = true,
+                params = listOf(
+                    AdvisorToolParamSpec("title", "string", "Concise task or reminder title.", required = true),
+                    AdvisorToolParamSpec("due_datetime", "string", "Optional exact local date & time in 'YYYY-MM-DD HH:mm' 24-hour format (e.g. '2026-12-05 09:00'). Omit if no deadline."),
+                    AdvisorToolParamSpec("priority", "string", "Priority level: 'HIGH', 'MEDIUM', or 'LOW'. Default 'HIGH'.", listOf("HIGH", "MEDIUM", "LOW")),
+                    AdvisorToolParamSpec("category", "string", "Category: 'WORK', 'MEETING', 'FINANCE', 'PERSONAL', or 'HEALTH'. Default 'WORK'.", listOf("WORK", "MEETING", "FINANCE", "PERSONAL", "HEALTH")),
+                    AdvisorToolParamSpec("notes", "string", "Optional short notes for the reminder."),
+                    AdvisorToolParamSpec("recurrence", "string", "Recurrence: 'NONE', 'DAILY', 'WEEKLY', or 'MONTHLY'. Default 'NONE'.", listOf("NONE", "DAILY", "WEEKLY", "MONTHLY"))
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_COMPLETE_TASK,
+                description = "Mark an existing pending task/reminder as completed and cancel its alarm.",
+                friendlyStatus = "Updating task status...",
+                requiresActionDelegate = true,
+                params = listOf(
+                    AdvisorToolParamSpec("task_title_or_id", "string", "Task ID or distinctive substring of the pending task title.", required = true)
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_LOG_TRANSACTION,
+                description = "Log a new expense (debit) or income/receipt (credit) into the local Day Book ledger and optionally push it to Google Sheets.",
+                friendlyStatus = "Logging transaction to Day Book...",
+                requiresActionDelegate = true,
+                params = listOf(
+                    AdvisorToolParamSpec("description", "string", "Merchant or item description (e.g. 'Khaja & Coffee', 'Petrol').", required = true),
+                    AdvisorToolParamSpec("amount", "number", "Positive transaction amount in the user's currency.", required = true),
+                    AdvisorToolParamSpec("type", "string", "'debit' for expense/outflow, or 'credit' for income/inflow. Default 'debit'.", listOf("debit", "credit")),
+                    AdvisorToolParamSpec("category", "string", "Optional category (e.g. 'Food & Dining', 'Groceries', 'Transportation', 'Alcohol', 'Cigarette', 'Utilities & Subscriptions', 'Healthcare', 'Transfers', 'Salary & Income', 'Financial & Investments', 'Other')."),
+                    AdvisorToolParamSpec("sync_to_google_sheet", "boolean", "Whether to also append this entry to Google Sheets via Apps Script. Default true if configured.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_LOG_MANUAL_STEPS,
+                description = "Record or override today's step count in the Physical Health tracker.",
+                friendlyStatus = "Updating today's step count...",
+                requiresActionDelegate = true,
+                params = listOf(
+                    AdvisorToolParamSpec("steps", "integer", "Total steps for today (0 to 200000).", required = true)
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_REMEMBER_PREFERENCE,
+                description = "Save a persistent preference, rule, goal, or fact into the user's Executive Memory so you remember it across all future conversations.",
+                friendlyStatus = "Saving to Executive Memory...",
+                requiresActionDelegate = true,
+                params = listOf(
+                    AdvisorToolParamSpec("note", "string", "Concise rule, preference, or standing instruction to remember permanently.", required = true),
+                    AdvisorToolParamSpec("replace_all", "boolean", "If true, replaces existing notes; if false (default), appends cleanly.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_SYNC_DAY_BOOK,
+                description = "Immediately pull the latest Google Sheets Day Book data via Apps Script and refresh local SQLite balances and transactions.",
+                friendlyStatus = "Syncing live Google Sheets Day Book...",
+                requiresActionDelegate = true,
+                params = emptyList()
+            )
+        )
+    }
+}
