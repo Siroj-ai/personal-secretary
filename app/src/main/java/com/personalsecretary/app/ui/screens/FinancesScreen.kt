@@ -29,6 +29,8 @@ import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -52,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +81,7 @@ import com.personalsecretary.app.data.SsfLoanPayoffPlanner
 import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.data.TransactionRecord
 import com.personalsecretary.app.data.TransactionSplitItem
+import com.personalsecretary.app.ui.components.BalanceGapListSection
 import com.personalsecretary.app.ui.components.ExecutiveCard
 import com.personalsecretary.app.ui.components.MonthlyCashFlowChart
 import com.personalsecretary.app.ui.components.SectionHeader
@@ -119,6 +123,7 @@ fun FinancesScreen(
     var filterMode by remember { mutableStateOf("ALL") } // ALL, UNCAT, DEBIT, CREDIT, ANOMALY
     var selectedCategory by remember { mutableStateOf<String?>(null) }
     var showAllTimeCategories by remember { mutableStateOf(false) }
+    var showBalanceGapsExpanded by rememberSaveable { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var editingTx by remember { mutableStateOf<TransactionRecord?>(null) }
 
@@ -338,6 +343,61 @@ fun FinancesScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
+                    if (snapshot.hygieneReport.balanceAnomalies.isNotEmpty()) {
+                        val gapCount = snapshot.hygieneReport.balanceAnomalies.size
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = { showBalanceGapsExpanded = !showBalanceGapsExpanded },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = if (showBalanceGapsExpanded) {
+                                        "Hide Balance Gaps"
+                                    } else {
+                                        "View $gapCount Balance Gap${if (gapCount == 1) "" else "s"}"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AccentGold
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = if (showBalanceGapsExpanded) {
+                                        Icons.Default.KeyboardArrowUp
+                                    } else {
+                                        Icons.Default.KeyboardArrowDown
+                                    },
+                                    contentDescription = null,
+                                    tint = AccentGold,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            FilterChip(
+                                selected = filterMode == "ANOMALY",
+                                onClick = {
+                                    filterMode = if (filterMode == "ANOMALY") "ALL" else "ANOMALY"
+                                },
+                                label = {
+                                    Text(
+                                        text = if (filterMode == "ANOMALY") "Showing Gaps" else "Filter Ledger",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            )
+                        }
+                        if (showBalanceGapsExpanded) {
+                            Spacer(Modifier.height(10.dp))
+                            BalanceGapListSection(
+                                anomalies = snapshot.hygieneReport.balanceAnomalies,
+                                currencySymbol = cur
+                            )
+                        }
+                    }
                 }
             }
         }

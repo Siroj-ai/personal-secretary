@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
+import com.personalsecretary.app.ui.components.BalanceGapDetailsDialog
 import com.personalsecretary.app.ui.screens.AdvisorScreen
 import com.personalsecretary.app.ui.screens.BriefingScreen
 import com.personalsecretary.app.ui.screens.FinancesScreen
@@ -169,6 +170,19 @@ private fun PersonalSecretaryAppRoot(
         stateSaver = enumStateSaver(HubSubTab.entries.toTypedArray(), HubSubTab.STEPS)
     ) { mutableStateOf(HubSubTab.STEPS) }
     var pendingVideoSlotName by rememberSaveable { mutableStateOf("") }
+    var showBalanceGapsDialog by rememberSaveable { mutableStateOf(false) }
+
+    val handleActiveAlertClick: (() -> Unit)? = uiState.activeAlertReason?.let { reason ->
+        {
+            when {
+                reason == "Balance Gap Alert" && uiState.snapshot.hygieneReport.balanceAnomalies.isNotEmpty() ->
+                    showBalanceGapsDialog = true
+                reason.contains("Task", ignoreCase = true) || reason.contains("Email", ignoreCase = true) ->
+                    currentTab = TopDestination.SCHEDULE
+                else -> currentTab = TopDestination.FINANCES
+            }
+        }
+    }
 
     LaunchedEffect(pendingTab) {
         when (pendingTab) {
@@ -284,7 +298,9 @@ private fun PersonalSecretaryAppRoot(
                     onOpenPhysical = {
                         healthSubTab = HubSubTab.STEPS
                         currentTab = TopDestination.HEALTH_SETUP
-                    }
+                    },
+                    onAlertBadgeClick = handleActiveAlertClick,
+                    onOpenBalanceGaps = { showBalanceGapsDialog = true }
                 )
 
                 TopDestination.SCHEDULE -> ScheduleScreen(
@@ -360,7 +376,8 @@ private fun PersonalSecretaryAppRoot(
                     onOpenBrainSetup = {
                         healthSubTab = HubSubTab.SETUP
                         currentTab = TopDestination.HEALTH_SETUP
-                    }
+                    },
+                    onAlertBadgeClick = handleActiveAlertClick
                 )
 
                 TopDestination.FINANCES -> FinancesScreen(
@@ -490,5 +507,20 @@ private fun PersonalSecretaryAppRoot(
                 )
             }
         }
+    }
+
+    if (showBalanceGapsDialog && uiState.snapshot.hygieneReport.balanceAnomalies.isNotEmpty()) {
+        BalanceGapDetailsDialog(
+            anomalies = uiState.snapshot.hygieneReport.balanceAnomalies,
+            currencySymbol = uiState.profile.currencySymbol,
+            onDismiss = { showBalanceGapsDialog = false },
+            onOpenFinances = { currentTab = TopDestination.FINANCES },
+            onAskAdvisor = {
+                currentTab = TopDestination.ADVISOR
+                viewModel.sendConsultationMessage(
+                    "List all my running-balance gaps with dates, expected vs recorded balances, and tell me which transactions to verify on my bank statement."
+                )
+            }
+        )
     }
 }

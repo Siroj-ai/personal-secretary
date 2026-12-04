@@ -90,7 +90,8 @@ fun AdvisorScreen(
     onSpeakMessage: (String, String) -> Unit,
     onStopSpeaking: () -> Unit,
     onToggleVideoMute: () -> Unit,
-    onOpenBrainSetup: () -> Unit
+    onOpenBrainSetup: () -> Unit,
+    onAlertBadgeClick: (() -> Unit)? = null
 ) {
     var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -186,6 +187,7 @@ fun AdvisorScreen(
                 },
                 isMuted = profile.videoMuted,
                 onToggleMute = onToggleVideoMute,
+                onStatusBadgeClick = if (activeVideoSlot == SecretaryVideoSlot.ALERT) onAlertBadgeClick else null,
                 height = 132.dp
             )
         }

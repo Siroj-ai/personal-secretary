@@ -89,7 +89,9 @@ fun BriefingScreen(
     onOpenAdvisor: (String?) -> Unit,
     onOpenSchedule: () -> Unit,
     onOpenFinances: () -> Unit,
-    onOpenPhysical: () -> Unit
+    onOpenPhysical: () -> Unit,
+    onAlertBadgeClick: (() -> Unit)? = null,
+    onOpenBalanceGaps: (() -> Unit)? = null
 ) {
     val cur = profile.currencySymbol
     val hour = LocalTime.now().hour
@@ -194,6 +196,7 @@ fun BriefingScreen(
                     },
                     isMuted = profile.videoMuted,
                     onToggleMute = onToggleMute,
+                    onStatusBadgeClick = if (activeVideoSlot == SecretaryVideoSlot.ALERT) onAlertBadgeClick else null,
                     height = 196.dp
                 )
             }
@@ -488,7 +491,16 @@ fun BriefingScreen(
                 )
             }
             items(snapshot.insights, key = { it.id }) { insight ->
-                InsightCard(insight = insight)
+                if (insight.id == "balance_gap" && onOpenBalanceGaps != null && snapshot.hygieneReport.balanceAnomalies.isNotEmpty()) {
+                    val gapCount = snapshot.hygieneReport.balanceAnomalies.size
+                    InsightCard(
+                        insight = insight,
+                        actionHint = "Tap to view all $gapCount flagged balance gap${if (gapCount == 1) "" else "s"} ›",
+                        onClick = onOpenBalanceGaps
+                    )
+                } else {
+                    InsightCard(insight = insight)
+                }
             }
         }
     }

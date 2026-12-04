@@ -137,18 +137,18 @@ fun ProgressRing(
 }
 
 @Composable
-fun InsightCard(insight: ExecutiveInsight, modifier: Modifier = Modifier) {
+fun InsightCard(
+    insight: ExecutiveInsight,
+    modifier: Modifier = Modifier,
+    actionHint: String? = null,
+    onClick: (() -> Unit)? = null
+) {
     val accent = when (insight.severity) {
         InsightSeverity.POSITIVE -> EmeraldAccent
         InsightSeverity.CAUTION -> CoralAccent
         InsightSeverity.INFO -> AccentGold
     }
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = CardSurfaceElevated,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f))
-    ) {
+    val cardContent: @Composable () -> Unit = {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -182,7 +182,33 @@ fun InsightCard(insight: ExecutiveInsight, modifier: Modifier = Modifier) {
                 style = MaterialTheme.typography.bodySmall,
                 color = AccentGold
             )
+            if (!actionHint.isNullOrBlank()) {
+                Text(
+                    text = actionHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = accent,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = CardSurfaceElevated,
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+            content = cardContent
+        )
+    } else {
+        Surface(
+            modifier = modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = CardSurfaceElevated,
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+            content = cardContent
+        )
     }
 }
 

@@ -17,10 +17,12 @@ import com.personalsecretary.app.ai.formatLiteRtModelDisplayName
 import com.personalsecretary.app.ai.normalizeOpenAiChatCompletionsUrl
 import com.personalsecretary.app.ai.resolveAdvisorBrain
 import com.personalsecretary.app.data.AccountType
+import com.personalsecretary.app.data.BalanceAnomaly
 import com.personalsecretary.app.data.ChatRole
 import com.personalsecretary.app.data.DayBookParserAndHygiene
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.ExecutiveSnapshot
+import com.personalsecretary.app.data.FinancialHygieneReport
 import com.personalsecretary.app.data.LedgerQueryEngine
 import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
@@ -550,5 +552,53 @@ class AdvisorToolAndHybridBrainTest {
         assertTrue(actionsRecorded.contains("task:Pay Credit Card@2026-12-05 09:00"))
         assertTrue(outcome.text.contains("Pay Credit Card"))
         assertEquals(listOf("create_task_reminder"), outcome.toolsUsed)
+    }
+
+    @Test
+    fun getBalanceSheetExposesDetailedBalanceAnomaliesNewestFirst() {
+        val olderGap = BalanceAnomaly(
+            dateIso = "2026-11-18",
+            description = "ATM Withdrawal",
+            expectedBalance = 25_000.0,
+            actualBalance = 23_500.0,
+            difference = -1_500.0
+        )
+        val newerGap = BalanceAnomaly(
+            dateIso = "2026-12-02",
+            description = "Fonepay Transfer",
+            expectedBalance = 21_000.0,
+            actualBalance = 24_200.0,
+            difference = 3_200.0
+        )
+        val snapshot = ExecutiveSnapshot(
+            hygieneReport = FinancialHygieneReport(
+                balanceAnomalies = listOf(olderGap, newerGap)
+            )
+        )
+        val toolBox = AdvisorToolBox(
+            snapshot = snapshot,
+            profile = SecretaryProfile(currencySymbol = "Rs."),
+            transactions = sampleTransactions(),
+            today = today
+        )
+
+        val result = Json.parseToJsonElement(
+            toolBox.executeTool(AdvisorToolBox.TOOL_GET_BALANCE_SHEET, "{}")
+        ).jsonObject
+
+        assertEquals(2, result["balance_anomalies_count"]?.jsonPrimitive?.int)
+        val gaps = result["balance_anomalies"]?.jsonArray!!
+        assertEquals(2, gaps.size)
+
+        val first = gaps[0].jsonObject
+        assertEquals("2026-12-02", first["date"]?.jsonPrimitive?.content)
+        assertEquals("Fonepay Transfer", first["description"]?.jsonPrimitive?.content)
+        assertEquals("+Rs. 3,200.00", first["difference_formatted"]?.jsonPrimitive?.content)
+        assertEquals("credit", first["likely_missing"]?.jsonPrimitive?.content)
+
+        val second = gaps[1].jsonObject
+        assertEquals("2026-11-18", second["date"]?.jsonPrimitive?.content)
+        assertEquals("-Rs. 1,500.00", second["difference_formatted"]?.jsonPrimitive?.content)
+        assertEquals("debit", second["likely_missing"]?.jsonPrimitive?.content)
     }
 }

@@ -529,6 +529,21 @@ class AdvisorToolBox(
             put("tobacco_alcohol_7d_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.tobaccoAlcohol7d))
             put("tobacco_alcohol_30d_formatted", ExecutiveAnalyticsEngine.formatMoney(c, snapshot.tobaccoAlcohol30d))
             put("balance_anomalies_count", snapshot.hygieneReport.balanceAnomalies.size)
+            put("balance_anomalies", buildJsonArray {
+                snapshot.hygieneReport.balanceAnomalies.asReversed().forEach { anomaly ->
+                    add(buildJsonObject {
+                        put("date", anomaly.dateIso)
+                        put("description", anomaly.description)
+                        put("expected_balance", anomaly.expectedBalance)
+                        put("expected_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, anomaly.expectedBalance))
+                        put("actual_balance", anomaly.actualBalance)
+                        put("actual_balance_formatted", ExecutiveAnalyticsEngine.formatMoney(c, anomaly.actualBalance))
+                        put("difference", anomaly.difference)
+                        put("difference_formatted", ExecutiveAnalyticsEngine.formatSignedMoney(c, anomaly.difference))
+                        put("likely_missing", if (anomaly.difference < 0.0) "debit" else "credit")
+                    })
+                }
+            })
             put("uncategorized_recent_count", snapshot.uncategorizedRecentCount)
             if (includeSsf && snapshot.ssfSummary.refundableAmount > 0.0) {
                 val ssf = snapshot.ssfSummary
@@ -881,7 +896,7 @@ class AdvisorToolBox(
             ),
             AdvisorToolSpec(
                 name = TOOL_GET_BALANCE_SHEET,
-                description = "Get current liquid debit balance, credit card balance, investable surplus, monthly budget usage, 7d/30d burn rates, data hygiene anomalies, and optional SSF net equity.",
+                description = "Get current liquid debit balance, credit card balance, investable surplus, monthly budget usage, 7d/30d burn rates, full list of running-balance gaps/anomalies (dates, expected vs recorded balances, differences), and optional SSF net equity.",
                 friendlyStatus = "Checking live balances & budget...",
                 params = listOf(
                     AdvisorToolParamSpec("include_ssf", "boolean", "Whether to include SSF savings, loan, and combined net worth. Set false when user excludes SSF.")

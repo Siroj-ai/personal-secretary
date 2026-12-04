@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -88,6 +89,7 @@ fun SecretaryPresenceBanner(
     statusBadge: String,
     isMuted: Boolean,
     onToggleMute: () -> Unit,
+    onStatusBadgeClick: (() -> Unit)? = null,
     height: Dp = 188.dp,
     modifier: Modifier = Modifier
 ) {
@@ -142,14 +144,11 @@ fun SecretaryPresenceBanner(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Surface(
-                color = ObsidianBg.copy(alpha = 0.78f),
-                shape = RoundedCornerShape(50),
-                border = androidx.compose.foundation.BorderStroke(
-                    1.dp,
-                    if (activeSlot == SecretaryVideoSlot.ALERT) Color(0xFFF87171).copy(alpha = 0.7f) else AccentGold.copy(alpha = 0.45f)
-                )
-            ) {
+            val pillBorder = androidx.compose.foundation.BorderStroke(
+                1.dp,
+                if (activeSlot == SecretaryVideoSlot.ALERT) Color(0xFFF87171).copy(alpha = 0.7f) else AccentGold.copy(alpha = 0.45f)
+            )
+            val pillContent: @Composable () -> Unit = {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -174,7 +173,31 @@ fun SecretaryPresenceBanner(
                         color = TextPrimary,
                         fontWeight = FontWeight.Medium
                     )
+                    if (onStatusBadgeClick != null) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "View alert details",
+                            tint = if (activeSlot == SecretaryVideoSlot.ALERT) Color(0xFFF87171) else AccentGold,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                 }
+            }
+            if (onStatusBadgeClick != null) {
+                Surface(
+                    onClick = onStatusBadgeClick,
+                    color = ObsidianBg.copy(alpha = 0.84f),
+                    shape = RoundedCornerShape(50),
+                    border = pillBorder,
+                    content = pillContent
+                )
+            } else {
+                Surface(
+                    color = ObsidianBg.copy(alpha = 0.78f),
+                    shape = RoundedCornerShape(50),
+                    border = pillBorder,
+                    content = pillContent
+                )
             }
         }
 
