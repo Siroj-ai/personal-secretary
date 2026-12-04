@@ -138,7 +138,9 @@ object LedgerQueryEngine {
         "value", "values", "summary", "report", "history", "data", "kindly", "also", "there", "here", "any", "some",
         "every", "everything", "anything", "much", "many",
         "today", "yesterday", "ytd", "during", "over", "between", "and", "or", "as", "per", "again", "rs", "npr", "rupees",
-        "income", "earned", "earn", "received", "receive", "credited", "credit", "credits", "debit", "debits",
+        "income", "earned", "earn", "received", "receive", "credited", "credit", "credits", "crediting", "deposited",
+        "debit", "debits", "debited", "debiting", "withdrawn", "deducted",
+        "recorded", "statement", "statements", "book", "books", "sheet", "sheets",
         "inflow", "inflows", "outflow", "outflows", "excluding", "exclude", "except", "without", "minus",
         "clara", "brief", "short", "answer"
     )
@@ -148,7 +150,7 @@ object LedgerQueryEngine {
         RegexOption.IGNORE_CASE
     )
     private val dataSourcePhraseRegex = Regex(
-        "\\b(?:as\\s+per\\s+|from\\s+|in\\s+|on\\s+|check\\s+)?(?:my\\s+|the\\s+)?(?:google\\s+sheets?|day\\s*book|database|ledger)(?:\\s+again)?\\b",
+        "\\b(?:as\\s+per\\s+|from\\s+|in\\s+|on\\s+|check\\s+)?(?:my\\s+|the\\s+)?(?:google\\s+sheets?|day\\s*book|database|ledger|records?|books?|sheets?|statements?)(?:\\s+again)?\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -199,6 +201,21 @@ object LedgerQueryEngine {
             )
     }
 
+    fun isPureFactualLookupRequest(userQuery: String): Boolean {
+        val q = userQuery
+            .replace(Regex("[()\\[\\]]"), " ")
+            .replace(Regex("\\s{2,}"), " ")
+            .lowercase(Locale.US)
+        val analyticalOrActionCues = listOf(
+            "advice", "advise", "analy", "suggest", "recommend", "plan", "strategy",
+            "why", "how can", "how do i", "how to", "reduce", "cut", "save more",
+            "compare", "versus", " vs ", "trend", "breakdown", "category wise", "by category",
+            "top ", "highest", "biggest", "most expensive", "average", "avg", "forecast",
+            "remind", "schedule", "task", "log ", "add ", "sync", "refresh", "remember"
+        )
+        return analyticalOrActionCues.none { q.contains(it) }
+    }
+
     fun tryAnswerQuery(
         userQuery: String,
         transactions: List<TransactionRecord>,
@@ -233,15 +250,15 @@ object LedgerQueryEngine {
         val isBalanceQuestion = Regex("\\b(?:balance|net\\s+worth|net\\s+position|equity|remaining\\s+balance|current\\s+balance)\\b")
             .containsMatchIn(qWithoutCreditCard)
         val mentionsDebitTotal = !isBalanceQuestion &&
-            Regex("\\b(?:debit|debits|outflow|outflows)\\b").containsMatchIn(qWithoutCreditCard)
+            Regex("\\b(?:debit|debits|debited|debiting|outflow|outflows|withdrawn|deducted)\\b").containsMatchIn(qWithoutCreditCard)
         val mentionsCreditTotal = !isBalanceQuestion &&
-            Regex("\\b(?:credit|credits|inflow|inflows)\\b").containsMatchIn(qWithoutCreditCard)
+            Regex("\\b(?:credit|credits|credited|crediting|inflow|inflows|deposited)\\b").containsMatchIn(qWithoutCreditCard)
 
         val isIncomeQuery = mentionsCreditTotal ||
             listOf("salary", "income", "earned", "earning", "received", "credited").any { q.contains(it) }
         val isSpendingQuery = mentionsDebitTotal || listOf(
             "spend", "spent", "spending", "expense", "expenses", "expenditure",
-            "money", "cost", "paid", "bought", "purchase", "how much"
+            "money", "cost", "paid", "bought", "purchase", "how much", "debited"
         ).any { q.contains(it) }
         val hasNamedItemPhrase = q.contains("item named") || q.contains("named ") || q.contains("called ")
 
@@ -271,7 +288,7 @@ object LedgerQueryEngine {
                 RegexOption.IGNORE_CASE
             ).containsMatchIn(queryForExtraction)
         val asksAggregateLedgerTotals = mentionsDebitTotal || mentionsCreditTotal ||
-            Regex("\\b(?:whole\\s+total|grand\\s+total|total\\s+amount|total\\s+spend|total\\s+spending|total\\s+expense|total\\s+income|total\\s+debit|total\\s+credit)\\b")
+            Regex("\\b(?:whole\\s+total|grand\\s+total|total\\s+amount|total\\s+spend|total\\s+spending|total\\s+expense|total\\s+income|total\\s+debit(?:ed)?|total\\s+credit(?:ed)?)\\b")
                 .containsMatchIn(q)
 
         val defaultAllInPeriodTarget = TargetFilter.AllInPeriod(

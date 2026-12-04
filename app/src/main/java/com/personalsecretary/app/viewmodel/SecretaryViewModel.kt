@@ -1586,9 +1586,14 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 val isCloudBrain = activeBrain == ResolvedAdvisorBrain.GEMINI_CLOUD ||
                     activeBrain == ResolvedAdvisorBrain.OPENAI_COMPATIBLE
 
-                // For Offline/Deterministic modes, honor explicit "exact amount only" requests immediately from
-                // verified ledger math. For smart Cloud Assistants, always let the model run SQL/action tools directly!
-                if (!isCloudBrain && ledgerQueryMatch != null && ledgerQueryMatch.exactOnlyMode) {
+                // For Offline/Deterministic modes, answer explicit "exact amount only" and pure factual
+                // ledger total lookups immediately from verified local ledger math (instant, zero FP16
+                // digit glitches). For Cloud Assistants, let the frontier model run SQL/action tools directly!
+                if (!isCloudBrain &&
+                    ledgerQueryMatch != null &&
+                    ledgerQueryMatch.entryCount > 0 &&
+                    (ledgerQueryMatch.exactOnlyMode || LedgerQueryEngine.isPureFactualLookupRequest(trimmed))
+                ) {
                     val exactMsg = ChatMessage(
                         id = "a_${UUID.randomUUID().toString().take(8)}",
                         role = ChatRole.ASSISTANT,
@@ -1752,7 +1757,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 referenceText = referenceCorpus,
                                 strictReferenceGrounding = true,
                                 isStreamingPartial = true,
-                                currencySymbol = st.profile.currencySymbol
+                                currencySymbol = st.profile.currencySymbol,
+                                hasVerifiedHeaderAbove = hasDirectVerifiedMatch
                             )
                             _uiState.update {
                                 it.copy(
@@ -1766,24 +1772,69 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     val assistantMsg = result.fold(
                         onSuccess = { out ->
                             val referenceCorpus = "$verifiedFacts\n$dossier\n${localToolBox.executedReferenceCorpus()}"
-                            val cleanedAdvice = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                            val audit = ExecutiveAnalyticsEngine.auditAndSanitizeGemmaOutput(
                                 raw = out.text,
                                 referenceText = referenceCorpus,
                                 strictReferenceGrounding = true,
                                 isStreamingPartial = false,
-                                currencySymbol = st.profile.currencySymbol
-                            ).trim()
-                            val toolBadge = if (out.toolsUsed.isNotEmpty()) {
-                                " · ${out.toolsUsed.size} Tool${if (out.toolsUsed.size == 1) "" else "s"}"
-                            } else " · Verified"
-                            val fallbackPrefix = cloudFallbackNote?.let { "(Cloud fallback: $it)\n\n" }.orEmpty()
-                            ChatMessage(
-                                id = "a_${UUID.randomUUID().toString().take(8)}",
-                                role = ChatRole.ASSISTANT,
-                                content = "$fallbackPrefix$verifiedHeader$cleanedAdvice",
-                                engineTag = "${out.engineTag}$toolBadge",
-                                tokensPerSec = out.tokensPerSec
+                                currencySymbol = st.profile.currencySymbol,
+                                hasVerifiedHeaderAbove = hasDirectVerifiedMatch,
+                                maxPlausibleEntryCount = (st.transactions.size * 2).coerceAtLeast(250)
                             )
+                            val fallbackPrefix = cloudFallbackNote?.let { "(Cloud fallback: $it)\n\n" }.orEmpty()
+                            val guardedMessage = when {
+                                audit.hasIntegrityFailure && localToolBox.executedCalls().isNotEmpty() -> {
+                                    val exactToolsSummary = localToolBox.formatExecutedCallsForUser()
+                                    ChatMessage(
+                                        id = "a_${UUID.randomUUID().toString().take(8)}",
+                                        role = ChatRole.ASSISTANT,
+                                        content = "$fallbackPrefix$exactToolsSummary",
+                                        engineTag = "Verified Local Tool Output",
+                                        tokensPerSec = out.tokensPerSec
+                                    )
+                                }
+                                audit.hasIntegrityFailure && hasDirectVerifiedMatch -> {
+                                    ChatMessage(
+                                        id = "a_${UUID.randomUUID().toString().take(8)}",
+                                        role = ChatRole.ASSISTANT,
+                                        content = "$fallbackPrefix**Verified Figures**\n$verifiedFacts",
+                                        engineTag = "Verified Exact Ledger",
+                                        tokensPerSec = out.tokensPerSec
+                                    )
+                                }
+                                audit.hasIntegrityFailure -> {
+                                    val detReply = ExecutiveAnalyticsEngine.buildDeterministicReply(
+                                        userQuery = trimmed,
+                                        snapshot = st.snapshot,
+                                        profile = st.profile,
+                                        transactions = st.transactions,
+                                        recentContextHint = recentContextHint
+                                    )
+                                    ChatMessage(
+                                        id = "a_${UUID.randomUUID().toString().take(8)}",
+                                        role = ChatRole.ASSISTANT,
+                                        content = "$fallbackPrefix$detReply",
+                                        engineTag = "Verified Deterministic"
+                                    )
+                                }
+                                else -> {
+                                    val cleanedAdvice = audit.sanitizedText.trim()
+                                    val toolBadge = when {
+                                        out.toolsUsed.isNotEmpty() ->
+                                            " · ${out.toolsUsed.size} Tool${if (out.toolsUsed.size == 1) "" else "s"}"
+                                        hasDirectVerifiedMatch -> " · Grounded"
+                                        else -> ""
+                                    }
+                                    ChatMessage(
+                                        id = "a_${UUID.randomUUID().toString().take(8)}",
+                                        role = ChatRole.ASSISTANT,
+                                        content = "$fallbackPrefix$verifiedHeader$cleanedAdvice",
+                                        engineTag = "${out.engineTag}$toolBadge",
+                                        tokensPerSec = out.tokensPerSec
+                                    )
+                                }
+                            }
+                            guardedMessage
                         },
                         onFailure = { err ->
                             ChatMessage(

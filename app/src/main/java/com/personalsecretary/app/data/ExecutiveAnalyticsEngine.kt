@@ -1150,6 +1150,16 @@ object ExecutiveAnalyticsEngine {
             category.contains("Alcohol", ignoreCase = true) ||
             category.contains("Cigarette", ignoreCase = true)
 
+    data class GemmaGroundingAudit(
+        val sanitizedText: String,
+        val unverifiedCurrencyCount: Int,
+        val hasCorruptedNumericToken: Boolean,
+        val hasImpossibleEntryCount: Boolean
+    ) {
+        val hasIntegrityFailure: Boolean
+            get() = unverifiedCurrencyCount > 0 || hasCorruptedNumericToken || hasImpossibleEntryCount
+    }
+
     /**
      * Repairs quantized GPU FP16 digit-token stutters (e.g. "Rs. 1,7300.00" -> "Rs. 1,730.00",
      * "Rs.1,1666.7" -> "Rs. 1,166.67", "2026-1111-25" -> "2026-11-25", "Rs. 0.000.00" -> "Rs. 0.00")
@@ -1161,10 +1171,36 @@ object ExecutiveAnalyticsEngine {
         referenceText: String = "",
         strictReferenceGrounding: Boolean = false,
         isStreamingPartial: Boolean = false,
-        currencySymbol: String = "Rs."
-    ): String {
-        if (raw.isBlank()) return raw
+        currencySymbol: String = "Rs.",
+        hasVerifiedHeaderAbove: Boolean = true
+    ): String = auditAndSanitizeGemmaOutput(
+        raw = raw,
+        referenceText = referenceText,
+        strictReferenceGrounding = strictReferenceGrounding,
+        isStreamingPartial = isStreamingPartial,
+        currencySymbol = currencySymbol,
+        hasVerifiedHeaderAbove = hasVerifiedHeaderAbove
+    ).sanitizedText
+
+    fun auditAndSanitizeGemmaOutput(
+        raw: String,
+        referenceText: String = "",
+        strictReferenceGrounding: Boolean = false,
+        isStreamingPartial: Boolean = false,
+        currencySymbol: String = "Rs.",
+        hasVerifiedHeaderAbove: Boolean = true,
+        maxPlausibleEntryCount: Int = 0
+    ): GemmaGroundingAudit {
+        if (raw.isBlank()) {
+            return GemmaGroundingAudit(
+                sanitizedText = raw,
+                unverifiedCurrencyCount = 0,
+                hasCorruptedNumericToken = false,
+                hasImpossibleEntryCount = false
+            )
+        }
         var out = raw
+        var unverifiedCount = 0
 
         // 0. Strip redundant echoed "Verified Figures" header/preamble if Gemma mimics prior turn format
         if (strictReferenceGrounding) {
@@ -1239,6 +1275,12 @@ object ExecutiveAnalyticsEngine {
 
         // 2. Context-aware, strict reference-grounded & structural fix for the active profile currency
         val currency = currencySymbol.trim().ifBlank { "Rs." }
+        // Re-join GPU FP16 space-split currency stutters like "Rs. 12,34 02.5.0" or "Rs. 12,340 .50"
+        // before matching amounts so no broken tail like "02.5.0" is left dangling after replacement.
+        out = out.replace(
+            Regex("(${Regex.escape(currency)}\\s*[\\d,]+)\\s+(\\d+(?:\\.\\d+)+\\b|\\.[\\d.]+\\b)"),
+            "$1$2"
+        )
         val amountRegex = Regex("${Regex.escape(currency)}\\s*([\\d,]+(?:\\.\\d+)*)")
         val knownAmounts = if (referenceText.isNotBlank()) {
             amountRegex.findAll(referenceText).map { it.groupValues[1] }.distinct().toList()
@@ -1298,6 +1340,7 @@ object ExecutiveAnalyticsEngine {
                     return@replace "$currency $bestKnown"
                 }
                 if (strictReferenceGrounding && knownAmounts.isNotEmpty()) {
+                    unverifiedCount++
                     return@replace unverifiedPlaceholder
                 }
                 return@replace "$currency ${repairMalformedAmountStructurally(rawNum)}"
@@ -1305,21 +1348,28 @@ object ExecutiveAnalyticsEngine {
 
             // (b) Well-formatted but fabricated/merged configured-currency figure absent from the dossier
             if (strictReferenceGrounding && knownAmounts.isNotEmpty()) {
+                unverifiedCount++
                 return@replace unverifiedPlaceholder
             }
             m.value
         }
 
-        // Cleanly phrase blocked currency figures so prose reads naturally without contradicting Verified Figures
+        // Cleanly phrase blocked currency figures only when a Verified Figures header is shown above.
+        // When no header exists above, callers inspect unverifiedCurrencyCount and fall back to verified
+        // tool/deterministic output instead of emitting nonsensical "the verified figure above" prose.
         if (out.contains(unverifiedPlaceholder)) {
-            // Strip parenthetical unverified amounts like "(Rs. 99,888.00)"
-            out = out.replace(Regex("\\s*\\(\\s*$unverifiedPlaceholder\\s*\\)"), "")
-            // Collapse "of __UNVERIFIED_CURRENCY__" or "was __UNVERIFIED_CURRENCY__ across 111 entries" cleanly
-            out = out.replace(Regex("$unverifiedPlaceholder\\s+across\\s+\\d+\\s+entries", RegexOption.IGNORE_CASE), "the verified figure above")
-            out = out.replace(Regex("\\bof\\s+$unverifiedPlaceholder\\b", RegexOption.IGNORE_CASE), "shown in the verified figures above")
-            out = out.replace(unverifiedPlaceholder, "the verified figure above")
-            // Prevent doubled phrasing like "was the verified figure above" followed by extra spaces
-            out = out.replace(Regex(" {2,}"), " ")
+            if (hasVerifiedHeaderAbove) {
+                // Strip parenthetical unverified amounts like "(Rs. 99,888.00)"
+                out = out.replace(Regex("\\s*\\(\\s*$unverifiedPlaceholder\\s*\\)"), "")
+                // Collapse "of __UNVERIFIED_CURRENCY__" or "was __UNVERIFIED_CURRENCY__ across 111 entries" cleanly
+                out = out.replace(Regex("$unverifiedPlaceholder\\s+across\\s+\\d+\\s+entries", RegexOption.IGNORE_CASE), "the verified figure above")
+                out = out.replace(Regex("\\bof\\s+$unverifiedPlaceholder\\b", RegexOption.IGNORE_CASE), "shown in the verified figures above")
+                out = out.replace(unverifiedPlaceholder, "the verified figure above")
+                // Prevent doubled phrasing like "was the verified figure above" followed by extra spaces
+                out = out.replace(Regex(" {2,}"), " ")
+            } else {
+                out = out.replace(unverifiedPlaceholder, "[unverified figure]")
+            }
         }
 
         // 3. Generic double-decimal & 3-zero decimal cleanup outside configured-currency tokens
@@ -1393,7 +1443,27 @@ object ExecutiveAnalyticsEngine {
                 out = out.replace(Regex("\\b3(-day\\s+spending\\b)", RegexOption.IGNORE_CASE), "30$1")
             }
         }
-        return out
+
+        // 6. Integrity audit for residual GPU FP16 numeric corruption (e.g. "02.5.0" or "across 90667 entries")
+        // Ignore legitimate semantic version strings like "v1.8.10" by checking negative lookbehind for "v"/"V".
+        val hasCorruptedNumericToken = Regex("(?<![vV])\\b\\d[\\d,]*\\.\\d+\\.\\d+\\b")
+            .findAll(out)
+            .any { m -> referenceText.isBlank() || !referenceText.contains(m.value) }
+
+        val hasImpossibleEntryCount = maxPlausibleEntryCount > 0 &&
+            Regex("\\b(?:across|over|from|in|total\\s+of)\\s+(\\d{3,})\\s+(?:entries|transactions|rows|records)\\b", RegexOption.IGNORE_CASE)
+                .findAll(out)
+                .any { m ->
+                    val claimed = m.groupValues[1].toIntOrNull() ?: 0
+                    claimed > maxPlausibleEntryCount && !referenceText.contains(m.groupValues[1])
+                }
+
+        return GemmaGroundingAudit(
+            sanitizedText = out,
+            unverifiedCurrencyCount = unverifiedCount,
+            hasCorruptedNumericToken = hasCorruptedNumericToken,
+            hasImpossibleEntryCount = hasImpossibleEntryCount
+        )
     }
 
     private fun collapseDatePartToInt(rawDigits: String, minVal: Int, maxVal: Int): Int? {

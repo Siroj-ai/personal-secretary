@@ -601,4 +601,49 @@ class AdvisorToolAndHybridBrainTest {
         assertEquals("-Rs. 1,500.00", second["difference_formatted"]?.jsonPrimitive?.content)
         assertEquals("debit", second["likely_missing"]?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun debitedAsPerRecordQueryMatchesExactLedgerAndIntegrityAuditCatchesFp16Corruption() {
+        val txns = sampleTransactions()
+        val match = LedgerQueryEngine.tryAnswerQuery(
+            userQuery = "total debited amount of all time as per record",
+            transactions = txns,
+            currency = "Rs.",
+            today = today
+        )
+        assertNotNull("Expected debited all-time record query to match", match)
+        assertEquals(11_920.0, match!!.totalAmount, 0.01)
+        assertEquals(4, match.entryCount)
+        assertTrue(LedgerQueryEngine.isPureFactualLookupRequest("total debited amount of all time as per record"))
+        assertFalse(LedgerQueryEngine.isPureFactualLookupRequest("total debited amount of all time and analyze how to reduce spend"))
+
+        // Reproduce the exact screenshot failure mode: space-split GPU FP16 currency stutter + bogus entry count
+        val corrupted = "The total debit amount across all time, as per the record, is Rs. 11,92 02.5.0 across 90667 entries."
+        val reference = "Liquid Debit Balance: Rs. 50,000.00"
+        val audit = ExecutiveAnalyticsEngine.auditAndSanitizeGemmaOutput(
+            raw = corrupted,
+            referenceText = reference,
+            strictReferenceGrounding = true,
+            currencySymbol = "Rs.",
+            hasVerifiedHeaderAbove = false,
+            maxPlausibleEntryCount = 250
+        )
+        assertTrue("Must flag integrity failure on corrupted GPU digits", audit.hasIntegrityFailure)
+        assertTrue("Must flag unverified currency", audit.unverifiedCurrencyCount > 0)
+        assertTrue("Must flag impossible entry count 90667", audit.hasImpossibleEntryCount)
+        assertFalse("Must never emit 'the verified figure above' when no header exists", audit.sanitizedText.contains("the verified figure above"))
+        assertFalse("Must not leave dangling '02.5.0' numeric tail", audit.sanitizedText.contains("02.5.0"))
+
+        // Verify local tool fallback renders exact clean figures when Gemma glitches
+        val toolBox = AdvisorToolBox(
+            snapshot = ExecutiveSnapshot(),
+            profile = SecretaryProfile(currencySymbol = "Rs."),
+            transactions = txns,
+            today = today
+        )
+        toolBox.executeTool(AdvisorToolBox.TOOL_QUERY_LEDGER_TOTALS, """{"direction":"debit"}""")
+        val fallbackSummary = toolBox.formatExecutedCallsForUser()
+        assertTrue(fallbackSummary.contains("Rs. 11,920.00"))
+        assertTrue(fallbackSummary.contains("across 4 entries"))
+    }
 }

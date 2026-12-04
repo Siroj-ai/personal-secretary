@@ -125,6 +125,89 @@ class AdvisorToolBox(
         executedHistory.joinToString("\n") { it.resultJson }
     }
 
+    /**
+     * Renders a clean, 100%-exact Markdown summary straight from locally executed tool outputs.
+     * Used as an automatic safety fallback when an on-device quantized model corrupts digits while
+     * narrating its own tool call.
+     */
+    fun formatExecutedCallsForUser(): String {
+        val calls = executedCalls()
+        if (calls.isEmpty()) return ""
+        return buildString {
+            appendLine("**Verified Local Tool Output**")
+            for (call in calls) {
+                val obj = runCatching { json.parseToJsonElement(call.resultJson).jsonObject }.getOrNull() ?: continue
+                when (call.toolName) {
+                    TOOL_QUERY_LEDGER_TOTALS -> {
+                        val range = obj.str("date_range") ?: "synced ledger"
+                        val scope = obj.str("account_scope") ?: "all accounts"
+                        appendLine("• Scope: $scope ($range)")
+                        obj.str("total_debit_formatted")?.let { amt ->
+                            val cnt = obj.intVal("debit_entry_count") ?: 0
+                            appendLine("• Total Debit: **$amt** across $cnt entries")
+                        }
+                        obj.str("total_credit_formatted")?.let { amt ->
+                            val cnt = obj.intVal("credit_entry_count") ?: 0
+                            appendLine("• Total Credit: **$amt** across $cnt entries")
+                        }
+                        obj.str("net_cash_flow_formatted")?.let { net ->
+                            appendLine("• Net Cash Flow: **$net**")
+                        }
+                        val groups = obj["grouped_totals"] as? JsonArray
+                        if (!groups.isNullOrEmpty()) {
+                            groups.take(8).forEach { el ->
+                                val g = el as? JsonObject ?: return@forEach
+                                val name = g.str("group") ?: return@forEach
+                                val tot = g.str("total_formatted") ?: return@forEach
+                                val cnt = g.intVal("count") ?: 0
+                                appendLine("  - $name: $tot ($cnt entries)")
+                            }
+                        }
+                    }
+                    TOOL_GET_BALANCE_SHEET -> {
+                        obj.str("liquid_debit_balance_formatted")?.let { appendLine("• Liquid Debit Balance: **$it**") }
+                        obj.str("credit_card_balance_formatted")?.let { appendLine("• Credit Card Balance: **$it**") }
+                        obj.str("investable_surplus_formatted")?.let { appendLine("• Investable Surplus: **$it**") }
+                        obj.str("active_month_expense_formatted")?.let { exp ->
+                            val month = obj.str("active_month") ?: "active month"
+                            appendLine("• $month Spend: **$exp**")
+                        }
+                        val gapCount = obj.intVal("balance_anomalies_count") ?: 0
+                        if (gapCount > 0) {
+                            appendLine("• Flagged Balance Gaps: $gapCount")
+                        }
+                    }
+                    TOOL_RUN_SQL_QUERY -> {
+                        val cols = (obj["columns"] as? JsonArray)?.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }.orEmpty()
+                        val rows = obj["rows"] as? JsonArray
+                        if (cols.isNotEmpty() && !rows.isNullOrEmpty()) {
+                            rows.take(12).forEach { rowEl ->
+                                val cells = (rowEl as? JsonArray)?.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }.orEmpty()
+                                val paired = cols.zip(cells).joinToString(" · ") { (k, v) -> "$k: $v" }
+                                appendLine("• $paired")
+                            }
+                        } else {
+                            obj.str("error")?.let { appendLine("• SQL note: $it") }
+                                ?: appendLine("• SQL query returned 0 rows.")
+                        }
+                    }
+                    else -> {
+                        val msg = obj.str("message") ?: obj.str("status") ?: obj.str("error")
+                        if (msg != null) {
+                            appendLine("• $msg")
+                        } else {
+                            val pairs = obj.entries
+                                .filter { (_, v) -> v is JsonPrimitive }
+                                .take(6)
+                                .joinToString(" · ") { (k, v) -> "$k: ${(v as JsonPrimitive).content}" }
+                            if (pairs.isNotEmpty()) appendLine("• $pairs")
+                        }
+                    }
+                }
+            }
+        }.trim()
+    }
+
     private fun activeToolSpecs(): List<AdvisorToolSpec> =
         if (actionDelegate != null) TOOL_SPECS else TOOL_SPECS.filter { !it.requiresActionDelegate }
 
