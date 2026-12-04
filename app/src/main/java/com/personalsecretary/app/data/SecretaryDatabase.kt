@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.personalsecretary.app.mail.preserveEmailReadState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -591,28 +592,40 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     suspend fun upsertEmailAlert(alert: EmailAlertItem) = withContext(Dispatchers.IO) {
         val db = writableDatabase
-        val cv = ContentValues().apply {
-            put("id", alert.id)
-            put("package_name", alert.packageName)
-            put("app_label", alert.appLabel)
-            put("sender", alert.sender)
-            put("subject", alert.subject)
-            put("snippet", alert.snippet)
-            put("received_at_millis", alert.receivedAtMillis)
-            put("tag", alert.tag.name)
-            put("is_urgent", if (alert.isUrgent) 1 else 0)
-            put("is_read", if (alert.isRead) 1 else 0)
-        }
-        db.insertWithOnConflict("email_alerts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        // Keep local inbox lean (latest 120 alerts)
-        db.execSQL(
-            """
-            DELETE FROM email_alerts
-            WHERE id NOT IN (
-                SELECT id FROM email_alerts ORDER BY received_at_millis DESC LIMIT 120
+        db.beginTransaction()
+        try {
+            val existingIsRead = db.rawQuery(
+                "SELECT is_read FROM email_alerts WHERE id = ?",
+                arrayOf(alert.id)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getInt(0) == 1 else null
+            }
+            val cv = ContentValues().apply {
+                put("id", alert.id)
+                put("package_name", alert.packageName)
+                put("app_label", alert.appLabel)
+                put("sender", alert.sender)
+                put("subject", alert.subject)
+                put("snippet", alert.snippet)
+                put("received_at_millis", alert.receivedAtMillis)
+                put("tag", alert.tag.name)
+                put("is_urgent", if (alert.isUrgent) 1 else 0)
+                put("is_read", if (preserveEmailReadState(existingIsRead, alert.isRead)) 1 else 0)
+            }
+            db.insertWithOnConflict("email_alerts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            // Keep local inbox lean (latest 120 alerts)
+            db.execSQL(
+                """
+                DELETE FROM email_alerts
+                WHERE id NOT IN (
+                    SELECT id FROM email_alerts ORDER BY received_at_millis DESC LIMIT 120
+                )
+                """.trimIndent()
             )
-            """.trimIndent()
-        )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     suspend fun loadEmailAlerts(limit: Int = 100): List<EmailAlertItem> = withContext(Dispatchers.IO) {

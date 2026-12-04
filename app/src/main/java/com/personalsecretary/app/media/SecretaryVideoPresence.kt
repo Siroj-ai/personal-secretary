@@ -69,6 +69,16 @@ import com.personalsecretary.app.ui.theme.TextMuted
 import com.personalsecretary.app.ui.theme.TextPrimary
 import java.io.File
 
+internal data class VideoFileIdentity(
+    val absolutePath: String,
+    val lastModifiedMillis: Long,
+    val lengthBytes: Long
+)
+
+internal fun videoFileIdentity(file: File?): VideoFileIdentity? = file
+    ?.takeIf { it.exists() && it.length() > 1024L }
+    ?.let { VideoFileIdentity(it.absolutePath, it.lastModified(), it.length()) }
+
 @OptIn(UnstableApi::class)
 @Composable
 fun SecretaryPresenceBanner(
@@ -81,10 +91,12 @@ fun SecretaryPresenceBanner(
     height: Dp = 188.dp,
     modifier: Modifier = Modifier
 ) {
-    val validFile = remember(videoPath) {
-        videoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 1024L }
+    val candidateFile = remember(videoPath) { videoPath?.let(::File) }
+    val fileIdentity = remember(videoPath) { videoFileIdentity(candidateFile) }
+    val validFile = remember(videoPath, fileIdentity) {
+        candidateFile?.takeIf { fileIdentity != null }
     }
-    var playbackFailed by remember(videoPath) { mutableStateOf(false) }
+    var playbackFailed by remember(fileIdentity) { mutableStateOf(false) }
 
     Box(
         modifier = modifier
@@ -242,7 +254,7 @@ private fun GoogleFlowVideoSurface(
         }
     }
 
-    LaunchedEffect(file.absolutePath) {
+    LaunchedEffect(file.absolutePath, file.lastModified(), file.length()) {
         runCatching {
             exoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
             exoPlayer.prepare()

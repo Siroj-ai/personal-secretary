@@ -36,6 +36,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -51,6 +52,8 @@ import com.personalsecretary.app.ui.screens.FinancesScreen
 import com.personalsecretary.app.ui.screens.HealthAndSetupScreen
 import com.personalsecretary.app.ui.screens.HubSubTab
 import com.personalsecretary.app.ui.screens.ScheduleScreen
+import com.personalsecretary.app.ui.enumStateSaver
+import com.personalsecretary.app.ui.enumValueOrNull
 import com.personalsecretary.app.ui.theme.AccentGold
 import com.personalsecretary.app.ui.theme.AccentGoldSoft
 import com.personalsecretary.app.ui.theme.CardSurface
@@ -159,9 +162,13 @@ private fun PersonalSecretaryAppRoot(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val pendingTab by requestedTabFlow.collectAsState()
-    var currentTab by remember { mutableStateOf(TopDestination.BRIEFING) }
-    var healthSubTab by remember { mutableStateOf(HubSubTab.STEPS) }
-    var pendingVideoSlot by remember { mutableStateOf<SecretaryVideoSlot?>(null) }
+    var currentTab by rememberSaveable(
+        stateSaver = enumStateSaver(TopDestination.entries.toTypedArray(), TopDestination.BRIEFING)
+    ) { mutableStateOf(TopDestination.BRIEFING) }
+    var healthSubTab by rememberSaveable(
+        stateSaver = enumStateSaver(HubSubTab.entries.toTypedArray(), HubSubTab.STEPS)
+    ) { mutableStateOf(HubSubTab.STEPS) }
+    var pendingVideoSlotName by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(pendingTab) {
         when (pendingTab) {
@@ -210,8 +217,8 @@ private fun PersonalSecretaryAppRoot(
     val videoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        val slot = pendingVideoSlot
-        pendingVideoSlot = null
+        val slot = enumValueOrNull(SecretaryVideoSlot.entries.toTypedArray(), pendingVideoSlotName)
+        pendingVideoSlotName = ""
         if (uri != null && slot != null) {
             viewModel.importGoogleFlowVideo(slot, uri)
         }
@@ -459,7 +466,7 @@ private fun PersonalSecretaryAppRoot(
                     onLoadGemma = { viewModel.loadGemmaModel() },
                     onUnloadGemma = { viewModel.unloadGemmaModel() },
                     onPickFlowVideo = { slot ->
-                        pendingVideoSlot = slot
+                        pendingVideoSlotName = slot.name
                         videoPickerLauncher.launch(arrayOf("video/mp4", "video/*"))
                     },
                     onRemoveFlowVideo = { viewModel.removeGoogleFlowVideo(it) },

@@ -6,6 +6,18 @@ import com.personalsecretary.app.data.FinancialHygieneReport
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.mail.EmailNotificationClassifier
+import com.personalsecretary.app.mail.closeAfterJobsFinish
+import com.personalsecretary.app.mail.preserveEmailReadState
+import com.personalsecretary.app.mail.stableEmailAlertId
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -13,8 +25,54 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
+import java.time.ZoneId
 
 class EmailNotificationClassifierTest {
+
+    @Test
+    fun emailDedupUsesNormalizedSenderSubjectAndLocalDay() {
+        val zone = ZoneId.of("Asia/Kathmandu")
+        val firstPost = LocalDate.of(2026, 11, 24).atStartOfDay(zone).toInstant().toEpochMilli() + 4 * 60_000L
+        val nextBucket = firstPost + 12 * 60_000L
+        val nextDay = firstPost + 24 * 60 * 60_000L
+
+        val firstId = stableEmailAlertId("com.google.android.gm", " City Bank  Cards ", "Monthly   Statement", firstPost, zone)
+        val refreshedId = stableEmailAlertId("com.google.android.gm", "city bank cards", "monthly statement", nextBucket, zone)
+        val nextDayId = stableEmailAlertId("com.google.android.gm", "City Bank Cards", "Monthly Statement", nextDay, zone)
+
+        assertEquals(firstId, refreshedId)
+        assertFalse(firstId == nextDayId)
+        assertFalse(firstId == stableEmailAlertId("com.microsoft.office.outlook", "City Bank Cards", "Monthly Statement", firstPost, zone))
+    }
+
+    @Test
+    fun emailUpsertPreservesReadStateAndClosesAfterListenerJobsDrain() = runTest {
+        assertTrue(preserveEmailReadState(existingIsRead = true, incomingIsRead = false))
+        assertFalse(preserveEmailReadState(existingIsRead = false, incomingIsRead = false))
+        assertFalse(preserveEmailReadState(existingIsRead = null, incomingIsRead = false))
+
+        val serviceJob = SupervisorJob()
+        val serviceScope = CoroutineScope(coroutineContext + serviceJob)
+        var writeFinished = false
+        val writeJob = serviceScope.launch {
+            try {
+                delay(100)
+            } finally {
+                withContext(NonCancellable) { delay(10) }
+                writeFinished = true
+            }
+        }
+        runCurrent()
+        serviceJob.cancel()
+
+        var databaseClosed = false
+        closeAfterJobsFinish(serviceJob) {
+            assertTrue(writeFinished)
+            databaseClosed = true
+        }
+        writeJob.join()
+        assertTrue(databaseClosed)
+    }
 
     @Test
     fun blocksNonEmailAppsOtpsAndSyncSummaries() {

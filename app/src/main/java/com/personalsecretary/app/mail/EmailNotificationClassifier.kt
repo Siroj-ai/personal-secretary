@@ -9,7 +9,6 @@ import com.personalsecretary.app.data.EmailAlertTag
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -105,9 +104,8 @@ object EmailNotificationClassifier {
         val tag = classifyTag(lower)
         val isUrgent = detectUrgency(lower, tag)
 
-        // Deterministic deduplication ID bucketed per 10-minute window so notification re-posts don't duplicate
-        val timeBucket = postTimeMillis / (10L * 60L * 1000L)
-        val stableId = "mail_" + sha256Short("$packageName|$sender|$subject|$timeBucket")
+        // Deduplicate reconnect sweeps by email identity and local received day, not a short time bucket.
+        val stableId = stableEmailAlertId(packageName, sender, subject, postTimeMillis)
 
         return EmailAlertItem(
             id = stableId,
@@ -154,10 +152,6 @@ object EmailNotificationClassifier {
         return tag == EmailAlertTag.BILL_FINANCE && (lower.contains("due") || lower.contains("failed") || lower.contains("declined"))
     }
 
-    private fun sha256Short(input: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return bytes.take(8).joinToString("") { "%02x".format(it) }
-    }
 }
 
 /**

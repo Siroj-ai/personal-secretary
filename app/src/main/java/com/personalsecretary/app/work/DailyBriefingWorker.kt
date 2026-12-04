@@ -21,12 +21,17 @@ import com.personalsecretary.app.MainActivity
 import com.personalsecretary.app.R
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.SecretaryDatabase
+import com.personalsecretary.app.data.preserveUsableMarketSnapshot
 import com.personalsecretary.app.health.OnePlusStepTracker
 import com.personalsecretary.app.market.NepalMarketClient
 import com.personalsecretary.app.schedule.DeviceCalendarReader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.time.LocalDate
+import java.time.LocalTime
 import java.util.concurrent.TimeUnit
 
 class DailyBriefingWorker(
@@ -36,6 +41,7 @@ class DailyBriefingWorker(
 
     override suspend fun doWork(): Result {
         val db = SecretaryDatabase(applicationContext)
+        return withResourceCleanup(db, { it.close() }) {
         val profile = db.loadProfile()
 
         // 1. Refresh Day Book from Google Sheets silently if auto-sync is enabled
@@ -47,13 +53,19 @@ class DailyBriefingWorker(
 
         // 2. Refresh Health Connect steps + watch vitals silently if background permission was granted
         val tracker = OnePlusStepTracker(applicationContext, db, CoroutineScope(Dispatchers.IO))
-        tracker.syncStepsFromHealthConnect(days = 7)
+        withResourceCleanup(tracker, { tracker ->
+            withContext(NonCancellable) { tracker.stopAndDrainPersistence() }
+        }) {
+            tracker.syncStepsFromHealthConnect(days = 7)
+        }
 
         // 3. Refresh live Nepal IPOs & NEPSE secondary market snapshot from NepaliPaisa
         val marketClient = NepalMarketClient()
-        val marketSnap = marketClient.fetchMarketSnapshot().getOrNull()?.also {
-            db.saveMarketSnapshot(it)
-        } ?: db.loadMarketSnapshot()
+        val cachedMarketSnap = db.loadMarketSnapshot()
+        val fetchedMarketSnap = marketClient.fetchMarketSnapshot().getOrNull()
+        val marketSnap = fetchedMarketSnap?.let { preserveUsableMarketSnapshot(it, cachedMarketSnap) }
+            ?: cachedMarketSnap
+        if (fetchedMarketSnap?.hasMarketData == true) db.saveMarketSnapshot(fetchedMarketSnap)
 
         val calReader = DeviceCalendarReader(applicationContext)
         val events = calReader.loadUpcomingEvents(daysAhead = 7)
@@ -94,6 +106,7 @@ class DailyBriefingWorker(
             }
         }
         postNotification(
+                database = db,
             channelId = CHANNEL_BRIEFING,
             channelName = "Executive Briefings",
             channelDesc = "Scheduled financial, schedule, and daily step check-ins",
@@ -108,6 +121,7 @@ class DailyBriefingWorker(
         val spendingAlert = buildSpendingCoachAlert(snapshot, profile, transactions)
         if (spendingAlert != null) {
             postNotification(
+                database = db,
                 channelId = CHANNEL_SPENDING,
                 channelName = "Spending & Clarity Alerts",
                 channelDesc = "Tobacco/alcohol alerts, budget pace coaching, and prompts to clarify uncategorized entries",
@@ -123,6 +137,7 @@ class DailyBriefingWorker(
         val investAlert = buildInvestmentOpportunityAlert(snapshot, profile)
         if (investAlert != null) {
             postNotification(
+                database = db,
                 channelId = CHANNEL_INVESTING,
                 channelName = "Nepal IPO & NEPSE Radar",
                 channelDesc = "Open/upcoming Nepal IPO alerts and promising liquid NEPSE stock setups when surplus cash is available",
@@ -134,7 +149,8 @@ class DailyBriefingWorker(
             )
         }
 
-        return Result.success()
+            Result.success()
+        }
     }
 
     private fun buildSpendingCoachAlert(
@@ -220,7 +236,8 @@ class DailyBriefingWorker(
         }
     }
 
-    private fun postNotification(
+    private suspend fun postNotification(
+        database: SecretaryDatabase,
         channelId: String,
         channelName: String,
         channelDesc: String,
@@ -230,6 +247,13 @@ class DailyBriefingWorker(
         title: String,
         body: String
     ) {
+        val localTime = LocalTime.now()
+        if (isDailyBriefingQuietHours(localTime)) return
+        val fingerprint = dailyBriefingAlertFingerprint(title, body, LocalDate.now())
+        val fingerprintKey = "daily_briefing_alert_$notifId"
+        val previousFingerprint = database.getStringValue(fingerprintKey)
+        if (!shouldPostDailyBriefingAlert(localTime, fingerprint, previousFingerprint)) return
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 applicationContext,
@@ -275,9 +299,10 @@ class DailyBriefingWorker(
             .setAutoCancel(true)
             .build()
 
-        runCatching {
+        val posted = runCatching {
             NotificationManagerCompat.from(applicationContext).notify(notifId, notif)
-        }
+        }.isSuccess
+        if (posted) database.putStringValue(fingerprintKey, fingerprint)
     }
 
     companion object {
@@ -290,16 +315,20 @@ class DailyBriefingWorker(
         private const val WORK_NAME = "personal_secretary_periodic_briefing"
 
         fun schedule(context: Context) {
-            val req = PeriodicWorkRequestBuilder<DailyBriefingWorker>(6, TimeUnit.HOURS).build()
+            val req = PeriodicWorkRequestBuilder<DailyBriefingWorker>(6, TimeUnit.HOURS)
+                .setConstraints(dailyBriefingNetworkConstraints())
+                .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 req
             )
         }
 
         fun runNow(context: Context) {
-            val req = OneTimeWorkRequestBuilder<DailyBriefingWorker>().build()
+            val req = OneTimeWorkRequestBuilder<DailyBriefingWorker>()
+                .setConstraints(dailyBriefingNetworkConstraints())
+                .build()
             WorkManager.getInstance(context).enqueue(req)
         }
     }

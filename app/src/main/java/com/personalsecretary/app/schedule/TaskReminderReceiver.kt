@@ -15,6 +15,8 @@ import androidx.core.content.ContextCompat
 import com.personalsecretary.app.MainActivity
 import com.personalsecretary.app.R
 import com.personalsecretary.app.data.SecretaryDatabase
+import com.personalsecretary.app.work.acceptsReminderRescheduleAction
+import com.personalsecretary.app.work.withResourceCleanup
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -89,13 +91,15 @@ class TaskReminderReceiver : BroadcastReceiver() {
 
 class BootReminderRescheduler : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        if (!acceptsReminderRescheduleAction(intent.action)) return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val db = SecretaryDatabase(context.applicationContext)
-                val tasks = db.loadTasks()
-                TaskReminderScheduler.rescheduleAllPending(context.applicationContext, tasks)
+                withResourceCleanup(db, { it.close() }) { database ->
+                    val tasks = database.loadTasks()
+                    TaskReminderScheduler.rescheduleAllPending(context.applicationContext, tasks)
+                }
             } finally {
                 pending.finish()
             }

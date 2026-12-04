@@ -16,7 +16,8 @@ import kotlinx.coroutines.launch
  */
 class EmailNotificationListenerService : NotificationListenerService() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceJob = SupervisorJob()
+    private val scope = CoroutineScope(serviceJob + Dispatchers.IO)
     private lateinit var database: SecretaryDatabase
 
     override fun onCreate() {
@@ -72,7 +73,13 @@ class EmailNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         scope.cancel()
+        if (::database.isInitialized) {
+            val databaseToClose = database
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                closeAfterJobsFinish(serviceJob) { databaseToClose.close() }
+            }
+        }
+        super.onDestroy()
     }
 }

@@ -24,9 +24,11 @@ class DayBookAutoSyncWorker(
 
     override suspend fun doWork(): Result {
         val db = SecretaryDatabase(applicationContext)
-        val profile = db.loadProfile()
-        syncDayBookIfConfigured(db, profile)
-        return Result.success()
+        return withResourceCleanup(db, { it.close() }) { database ->
+            val profile = database.loadProfile()
+            syncDayBookIfConfigured(database, profile)
+            Result.success()
+        }
     }
 
     companion object {

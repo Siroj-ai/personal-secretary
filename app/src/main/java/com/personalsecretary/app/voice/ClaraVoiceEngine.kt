@@ -20,6 +20,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -120,19 +121,27 @@ class ClaraVoiceEngine(
                 if (status == TextToSpeech.SUCCESS) {
                     onGoogleTtsInitialized()
                 } else {
-                    googleTts = TextToSpeech(appContext) { fallbackStatus ->
-                        if (fallbackStatus == TextToSpeech.SUCCESS) {
-                            onGoogleTtsInitialized()
+                    googleTts = replaceFailedEngine(
+                        failedEngine = googleTts,
+                        shutdown = { it.shutdown() },
+                        createFallback = {
+                            TextToSpeech(appContext) { fallbackStatus ->
+                                if (fallbackStatus == TextToSpeech.SUCCESS) onGoogleTtsInitialized()
+                            }
                         }
-                    }
+                    )
                 }
             }, GOOGLE_TTS_ENGINE)
         } catch (_: Throwable) {
-            googleTts = TextToSpeech(appContext) { fallbackStatus ->
-                if (fallbackStatus == TextToSpeech.SUCCESS) {
-                    onGoogleTtsInitialized()
+            googleTts = replaceFailedEngine(
+                failedEngine = googleTts,
+                shutdown = { it.shutdown() },
+                createFallback = {
+                    TextToSpeech(appContext) { fallbackStatus ->
+                        if (fallbackStatus == TextToSpeech.SUCCESS) onGoogleTtsInitialized()
+                    }
                 }
-            }
+            )
         }
     }
 
@@ -213,8 +222,8 @@ class ClaraVoiceEngine(
         val sentences = SpeechTextFormatter.prepareSpokenSentences(rawText)
         if (sentences.isEmpty()) return
 
+        val previousSpeakJob = activeSpeakJob
         stop()
-        stopRequested.set(false)
 
         val useKokoro = when (profile.voiceEngineMode) {
             MODE_GOOGLE_HD -> false
@@ -224,6 +233,8 @@ class ClaraVoiceEngine(
 
         if (useKokoro) {
             activeSpeakJob = scope.launch(Dispatchers.IO) {
+                previousSpeakJob?.join()
+                stopRequested.set(false)
                 val dir = locateKokoroModelDir()
                 if (dir == null) {
                     speakWithGoogleHd(sentences, profile)
@@ -238,7 +249,14 @@ class ClaraVoiceEngine(
                 }
                 speakWithKokoroStreaming(sentences, profile)
             }
+        } else if (previousSpeakJob != null) {
+            activeSpeakJob = scope.launch(Dispatchers.Main.immediate) {
+                previousSpeakJob.join()
+                stopRequested.set(false)
+                speakWithGoogleHd(sentences, profile)
+            }
         } else {
+            stopRequested.set(false)
             speakWithGoogleHd(sentences, profile)
         }
     }
@@ -251,7 +269,6 @@ class ClaraVoiceEngine(
     fun stop() {
         stopRequested.set(true)
         activeSpeakJob?.cancel()
-        activeSpeakJob = null
         try {
             activeTrack?.let { tr ->
                 if (tr.playState == AudioTrack.PLAYSTATE_PLAYING) {
@@ -259,11 +276,8 @@ class ClaraVoiceEngine(
                 }
                 tr.flush()
                 tr.stop()
-                tr.release()
             }
         } catch (_: Throwable) {
-        } finally {
-            activeTrack = null
         }
         runCatching { googleTts?.stop() }
         releaseAudioFocus()
@@ -287,6 +301,7 @@ class ClaraVoiceEngine(
             val targetDir = File(appContext.filesDir, KOKORO_DIR_NAME)
 
             val result = runCatching {
+                withKokoroDownloadCleanup(tempArchive, stagingDir) {
                 val req = Request.Builder()
                     .url(KOKORO_MODEL_URL)
                     .header("User-Agent", "PersonalSecretary-Android")
@@ -323,6 +338,10 @@ class ClaraVoiceEngine(
                     }
                 }
 
+                check(matchesSha256(tempArchive, KOKORO_ARCHIVE_SHA256)) {
+                    "Kokoro archive SHA-256 verification failed."
+                }
+
                 _state.update {
                     it.copy(
                         downloadProgress = 0.78f,
@@ -339,9 +358,10 @@ class ClaraVoiceEngine(
                     "voices.bin",
                     "tokens.txt",
                     "lexicon-us-en.txt",
-                    "lexicon-gb-en.txt"
+                    "lexicon-gb-en.txt",
+                    "lexicon.txt"
                 )
-                var extractedCount = 0
+                val extractedNames = mutableSetOf<String>()
                 FileInputStream(tempArchive).use { fis ->
                     BufferedInputStream(fis, 64 * 1024).use { bis ->
                         BZip2CompressorInputStream(bis).use { bzis ->
@@ -351,7 +371,7 @@ class ClaraVoiceEngine(
                                 while (entry != null) {
                                     if (!entry.isDirectory) {
                                         val baseName = File(entry.name).name
-                                        if (baseName in neededFiles) {
+                                        if (baseName in neededFiles && baseName !in extractedNames) {
                                             val dest = File(stagingDir, baseName)
                                             FileOutputStream(dest).use { out ->
                                                 while (true) {
@@ -360,16 +380,16 @@ class ClaraVoiceEngine(
                                                     out.write(buf, 0, n)
                                                 }
                                             }
-                                            extractedCount++
-                                            val progress = (0.78f + (extractedCount * 0.04f)).coerceAtMost(0.96f)
+                                            extractedNames += baseName
+                                            val progress = (0.78f + (extractedNames.size * 0.04f)).coerceAtMost(0.96f)
                                             _state.update {
                                                 it.copy(
                                                     downloadProgress = progress,
                                                     downloadStatus = "Extracted $baseName..."
                                                 )
                                             }
-                                            if (extractedCount >= 5) {
-                                                // All 5 core files extracted; stop early to skip 500+ unused files!
+                                            if (hasAllMultiLangKokoroFiles(extractedNames)) {
+                                                // The bundled multi-language archive needs both locale lexicons.
                                                 break
                                             }
                                         }
@@ -381,8 +401,8 @@ class ClaraVoiceEngine(
                     }
                 }
 
-                if (!isValidKokoroDir(stagingDir)) {
-                    throw IllegalStateException("Extracted archive was missing required Kokoro voice files.")
+                if (!hasAllMultiLangKokoroFiles(extractedNames) || !isValidKokoroDir(stagingDir)) {
+                    throw IllegalStateException("Extracted archive was missing required Kokoro files or locale lexicons.")
                 }
 
                 targetDir.deleteRecursively()
@@ -390,12 +410,9 @@ class ClaraVoiceEngine(
                     stagingDir.copyRecursively(targetDir, overwrite = true)
                     stagingDir.deleteRecursively()
                 }
-                tempArchive.delete()
                 "Kokoro-82M neural voice installed and ready!"
+                }
             }
-
-            tempArchive.delete()
-            stagingDir.deleteRecursively()
 
             result.onSuccess { msg ->
                 val installedDir = refreshKokoroModelPresence()
@@ -525,6 +542,7 @@ class ClaraVoiceEngine(
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setBufferSizeInBytes(minBuf * 2)
                 .build()
+            val releaseTrack = ReleaseOnce { track.release() }
 
             activeTrack = track
             requestAudioFocus()
@@ -564,14 +582,17 @@ class ClaraVoiceEngine(
                     Log.e(TAG, "Kokoro playback error", t)
                 }
             } finally {
-                try {
+                runCatching {
                     if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                         track.stop()
                     }
-                    track.release()
-                } catch (_: Throwable) {
                 }
-                if (activeTrack === track) activeTrack = null
+                clearActiveBeforeRelease(
+                    active = activeTrack,
+                    target = track,
+                    clearActive = { if (activeTrack === track) activeTrack = null },
+                    release = { runCatching { releaseTrack.release() } }
+                )
                 releaseAudioFocus()
                 _state.update { it.copy(isSpeaking = false) }
             }
@@ -625,12 +646,8 @@ class ClaraVoiceEngine(
         engine.setPitch(profile.voicePitch.coerceIn(0.85f, 1.15f))
 
         val voices = engine.voices.orEmpty()
-        val selectedVoice: Voice? = if (profile.googleVoiceName.isNotBlank()) {
-            voices.firstOrNull { it.name == profile.googleVoiceName }
-        } else {
-            val topOption = _state.value.availableGoogleVoices.firstOrNull()
-            voices.firstOrNull { it.name == topOption?.name }
-        }
+        val selectedName = selectGoogleVoiceName(_state.value.availableGoogleVoices, profile.googleVoiceName)
+        val selectedVoice: Voice? = voices.firstOrNull { it.name == selectedName }
 
         if (selectedVoice != null) {
             runCatching { engine.voice = selectedVoice }
@@ -646,13 +663,14 @@ class ClaraVoiceEngine(
             "en-gb-x-gba", "en-gb-x-gbc", "en-gb-x-rjs",
             "en-in-x-ena", "en-in-x-enc", "en-au-x-afa"
         )
-        return voices
+        val options = voices
             .filter { v ->
                 v.locale?.language.equals("en", ignoreCase = true) &&
                     (v.features == null || !v.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
             }
             .sortedWith(
-                compareByDescending<Voice> { it.quality }
+                compareBy<Voice> { it.isNetworkConnectionRequired }
+                    .thenByDescending { it.quality }
                     .thenByDescending { v ->
                         val lower = v.name.lowercase(Locale.US)
                         preferredCodes.any { lower.contains(it) }
@@ -671,6 +689,7 @@ class ClaraVoiceEngine(
                     requiresNetwork = v.isNetworkConnectionRequired
                 )
             }
+        return rankDefaultGoogleVoices(options)
     }
 
     private fun formatGoogleVoiceLabel(voice: Voice): String {
@@ -713,13 +732,7 @@ class ClaraVoiceEngine(
 
     private fun isValidKokoroDir(dir: File): Boolean {
         if (!dir.exists() || !dir.isDirectory) return false
-        val hasModel = File(dir, "model.int8.onnx").exists() || File(dir, "model.onnx").exists()
-        val hasVoices = File(dir, "voices.bin").exists()
-        val hasTokens = File(dir, "tokens.txt").exists()
-        val hasLexicon = File(dir, "lexicon-us-en.txt").exists() ||
-            File(dir, "lexicon-gb-en.txt").exists() ||
-            File(dir, "lexicon.txt").exists()
-        return hasModel && hasVoices && hasTokens && hasLexicon
+        return hasRequiredKokoroFiles(dir.list()?.toSet().orEmpty())
     }
 
     private fun resolveLexiconPaths(modelDir: File, speakerId: Int): String {
@@ -768,13 +781,20 @@ class ClaraVoiceEngine(
         }
     }
 
-    fun release() {
+    suspend fun release() {
+        val speakJob = activeSpeakJob
         stop()
-        downloadJob?.cancel()
-        runCatching { kokoroTts?.release() }
-        kokoroTts = null
+        speakJob?.join()
+        downloadJob?.cancelAndJoin()
+        releaseUnderMutex(kokoroMutex) {
+            runCatching { kokoroTts?.release() }
+            kokoroTts = null
+            loadedKokoroDir = ""
+            loadedKokoroLexicon = ""
+        }
         runCatching { googleTts?.shutdown() }
         googleTts = null
+        googleTtsReady = false
     }
 
     companion object {

@@ -26,6 +26,7 @@ import com.personalsecretary.app.data.HealthVitalsSummary
 import com.personalsecretary.app.data.InsightSeverity
 import com.personalsecretary.app.data.LedgerQueryEngine
 import com.personalsecretary.app.data.NepalMarketSnapshot
+import com.personalsecretary.app.data.preserveUsableMarketSnapshot
 import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SecretaryTask
@@ -54,7 +55,9 @@ import com.personalsecretary.app.update.updateAndGetResult
 import com.personalsecretary.app.work.DailyBriefingWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -537,15 +540,17 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
             val result = marketClient.fetchMarketSnapshot()
-            result.onSuccess { snap ->
+            result.onSuccess { fetched ->
+                val cached = marketSnapshotCache.takeIf { it.hasMarketData } ?: database.loadMarketSnapshot()
+                val snap = preserveUsableMarketSnapshot(fetched, cached)
                 marketSnapshotCache = snap
-                database.saveMarketSnapshot(snap)
+                if (fetched.hasMarketData) database.saveMarketSnapshot(fetched)
                 _uiState.update {
                     it.copy(
                         isScanningMarket = false,
-                        statusToast = if (silent) it.statusToast else {
-                            "Scanned ${snap.openIpos.size} open IPO(s), ${snap.upcomingIpos.size} upcoming & ${snap.promisingStocks.size} NEPSE setups."
-                        }
+                        statusToast = if (silent) it.statusToast else if (fetched.hasMarketData) {
+                            "Scanned ${fetched.openIpos.size} open IPO(s), ${fetched.upcomingIpos.size} upcoming & ${fetched.promisingStocks.size} NEPSE setups."
+                        } else "No usable market rows returned; kept the last valid snapshot."
                     )
                 }
                 recomputeSnapshot()
@@ -710,41 +715,51 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun importCsvOrTsvFile(uri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             _uiState.update { it.copy(isSyncingFinances = true, statusToast = "Importing spreadsheet file...") }
-            runCatching {
-                val text = getApplication<Application>().contentResolver.openInputStream(uri)
-                    ?.bufferedReader()?.use { it.readText() }
-                    ?: throw IllegalStateException("Unable to read selected file.")
-                val ts = SimpleDateFormat("MMM d, hh:mm a", Locale.getDefault()).format(Date())
-                val cleanText = DayBookParserAndHygiene.stripBomAndWhitespace(text)
-                val bundle = if (DayBookParserAndHygiene.looksLikeJson(cleanText)) {
-                    DayBookParserAndHygiene.parseAppsScriptBootstrapJson(cleanText, "Imported JSON ($ts)")
-                } else {
-                    DayBookParserAndHygiene.parseCsvOrTsvDebitSheet(cleanText, "Imported CSV/TSV ($ts)")
-                }
-                database.saveFinancialBundle(
-                    transactions = bundle.transactions,
-                    ssf = bundle.ssfSummary,
-                    earnings = bundle.earnings,
-                    abbreviations = bundle.abbreviations,
-                    hygiene = bundle.hygieneReport,
-                    hasSplitItemsTab = bundle.hasSplitItemsTab
+            try {
+                loadOnIoThenApply(
+                    load = {
+                        val text = getApplication<Application>().contentResolver.openInputStream(uri)
+                            ?.bufferedReader()?.use { it.readText() }
+                            ?: throw IllegalStateException("Unable to read selected file.")
+                        val ts = SimpleDateFormat("MMM d, hh:mm a", Locale.getDefault()).format(Date())
+                        val cleanText = DayBookParserAndHygiene.stripBomAndWhitespace(text)
+                        val bundle = if (DayBookParserAndHygiene.looksLikeJson(cleanText)) {
+                            DayBookParserAndHygiene.parseAppsScriptBootstrapJson(cleanText, "Imported JSON ($ts)")
+                        } else {
+                            DayBookParserAndHygiene.parseCsvOrTsvDebitSheet(cleanText, "Imported CSV/TSV ($ts)")
+                        }
+                        database.saveFinancialBundle(
+                            transactions = bundle.transactions,
+                            ssf = bundle.ssfSummary,
+                            earnings = bundle.earnings,
+                            abbreviations = bundle.abbreviations,
+                            hygiene = bundle.hygieneReport,
+                            hasSplitItemsTab = bundle.hasSplitItemsTab
+                        )
+                        bundle to database.loadTransactions()
+                    },
+                    applyOnCaller = { (bundle, mergedTransactions) ->
+                        // viewModelScope.launch uses Main; cache/state/snapshot updates stay serialized there.
+                        ssfCache = bundle.ssfSummary
+                        earningsCache = bundle.earnings
+                        hygieneCache = bundle.hygieneReport
+                        _uiState.update {
+                            it.copy(
+                                transactions = mergedTransactions,
+                                isSyncingFinances = false,
+                                syncStatusMessage = "Imported ${bundle.hygieneReport.uniqueDebitRows} unique rows (${bundle.hygieneReport.duplicatesRemoved} duplicates removed).",
+                                statusToast = "Spreadsheet imported successfully."
+                            )
+                        }
+                        recomputeSnapshot()
+                    }
                 )
-                val mergedTransactions = database.loadTransactions()
-                ssfCache = bundle.ssfSummary
-                earningsCache = bundle.earnings
-                hygieneCache = bundle.hygieneReport
-                _uiState.update {
-                    it.copy(
-                        transactions = mergedTransactions,
-                        isSyncingFinances = false,
-                        syncStatusMessage = "Imported ${bundle.hygieneReport.uniqueDebitRows} unique rows (${bundle.hygieneReport.duplicatesRemoved} duplicates removed).",
-                        statusToast = "Spreadsheet imported successfully."
-                    )
-                }
-                recomputeSnapshot()
-            }.onFailure { err ->
+            } catch (cancelled: CancellationException) {
+                _uiState.update { it.copy(isSyncingFinances = false) }
+                throw cancelled
+            } catch (err: Throwable) {
                 _uiState.update {
                     it.copy(
                         isSyncingFinances = false,
@@ -1022,18 +1037,31 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     fun importGoogleFlowVideo(slot: SecretaryVideoSlot, uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(statusToast = "Importing Google Flow video for ${slot.title}...") }
+            val previousPath = _uiState.value.videoSlots[slot.slotKey]
             val result = mediaStore.importGoogleFlowVideo(slot, uri)
-            result.onSuccess { path ->
-                database.saveVideoSlotPath(slot, path)
-                val slots = database.loadVideoSlots()
-                _uiState.update {
-                    it.copy(
-                        videoSlots = slots,
-                        statusToast = "Google Flow video assigned to ${slot.title}."
-                    )
+            val path = result.getOrNull()
+            if (path != null) {
+                try {
+                    database.saveVideoSlotPath(slot, path)
+                    mediaStore.deleteSlotVideo(previousPath)
+                    _uiState.update {
+                        it.copy(
+                            videoSlots = it.videoSlots + (slot.slotKey to path),
+                            statusToast = "Google Flow video assigned to ${slot.title}."
+                        )
+                    }
+                } catch (err: Throwable) {
+                    handleVideoImportFailure(err) {
+                        val persistedPath = runCatching { database.loadVideoSlots()[slot.slotKey] }
+                        if (persistedPath.isSuccess && persistedPath.getOrNull() != path) {
+                            mediaStore.deleteSlotVideo(path)
+                        }
+                    }
+                    _uiState.update { it.copy(statusToast = "Video import failed: ${err.localizedMessage}") }
                 }
-            }.onFailure { err ->
-                _uiState.update { it.copy(statusToast = "Video import failed: ${err.localizedMessage}") }
+            } else {
+                val err = result.exceptionOrNull()
+                _uiState.update { it.copy(statusToast = "Video import failed: ${err?.localizedMessage}") }
             }
         }
     }
@@ -1041,46 +1069,71 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     fun removeGoogleFlowVideo(slot: SecretaryVideoSlot) {
         viewModelScope.launch {
             val existing = _uiState.value.videoSlots[slot.slotKey]
-            mediaStore.deleteSlotVideo(existing)
             database.saveVideoSlotPath(slot, null)
-            val slots = database.loadVideoSlots()
-            _uiState.update { it.copy(videoSlots = slots, statusToast = "Removed video from ${slot.title}.") }
+            mediaStore.deleteSlotVideo(existing)
+            _uiState.update {
+                it.copy(videoSlots = it.videoSlots - slot.slotKey, statusToast = "Removed video from ${slot.title}.")
+            }
         }
     }
 
     fun generateExecutiveBriefing() {
-        val st = _uiState.value
-        if (st.isGeneratingBriefing) return
+        if (_uiState.value.isGeneratingBriefing) return
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isGeneratingBriefing = true) }
-            if (st.engineState.isReady) {
-                val dossier = ExecutiveAnalyticsEngine.buildGemmaDossier(
-                    snapshot = st.snapshot,
-                    profile = st.profile,
-                    recentTransactions = st.transactions
-                )
-                val prompt = "Deliver my concise Executive Briefing covering: 1) Today's Schedule, Work & Urgent Emails, 2) Financial Health & Cash Flow, 3) Physical Health (Steps & Watch Vitals if synced), and 4) Top 2 concrete actions for today."
-                val res = gemmaEngine.generateConsultation(
-                    profile = st.profile,
-                    dossierContext = dossier,
-                    recentHistorySummary = "",
-                    userPrompt = prompt,
-                    onTokenChunk = { partial ->
-                        _uiState.update { it.copy(briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(partial, dossier)) }
+            runWithBusyFlag(
+                setBusy = { busy -> _uiState.update { it.copy(isGeneratingBriefing = busy) } }
+            ) {
+                try {
+                    val st = _uiState.value
+                    if (st.engineState.isReady) {
+                        val dossier = ExecutiveAnalyticsEngine.buildGemmaDossier(
+                            snapshot = st.snapshot,
+                            profile = st.profile,
+                            recentTransactions = st.transactions
+                        )
+                        val prompt = "Deliver my concise Executive Briefing covering: 1) Today's Schedule, Work & Urgent Emails, 2) Financial Health & Cash Flow, 3) Physical Health (Steps & Watch Vitals if synced), and 4) Top 2 concrete actions for today."
+                        val res = gemmaEngine.generateConsultation(
+                            profile = st.profile,
+                            dossierContext = dossier,
+                            recentHistorySummary = "",
+                            userPrompt = prompt,
+                            onTokenChunk = { partial ->
+                                _uiState.update {
+                                    it.copy(
+                                        briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                            raw = partial,
+                                            referenceText = dossier,
+                                            strictReferenceGrounding = true,
+                                            isStreamingPartial = true
+                                        )
+                                    )
+                                }
+                            }
+                        )
+                        val finalBrief = res.getOrNull()?.text
+                            ?.let {
+                                ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                    raw = it,
+                                    referenceText = dossier,
+                                    strictReferenceGrounding = true
+                                )
+                            }
+                            ?: ExecutiveAnalyticsEngine.buildDeterministicBriefing(st.snapshot, st.profile)
+                        database.saveLatestBriefing(finalBrief)
+                        _uiState.update { it.copy(briefingText = finalBrief) }
+                        if (st.profile.voiceBriefingEnabled) speakText(finalBrief)
+                    } else {
+                        val deterministic = ExecutiveAnalyticsEngine.buildDeterministicBriefing(st.snapshot, st.profile)
+                        database.saveLatestBriefing(deterministic)
+                        _uiState.update { it.copy(briefingText = deterministic) }
+                        if (st.profile.voiceBriefingEnabled) speakText(deterministic)
                     }
-                )
-                val finalBrief = res.getOrNull()?.text
-                    ?.let { ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(it, dossier) }
-                    ?: ExecutiveAnalyticsEngine.buildDeterministicBriefing(st.snapshot, st.profile)
-                database.saveLatestBriefing(finalBrief)
-                _uiState.update { it.copy(briefingText = finalBrief, isGeneratingBriefing = false) }
-                if (st.profile.voiceBriefingEnabled) speakText(finalBrief)
-            } else {
-                val deterministic = ExecutiveAnalyticsEngine.buildDeterministicBriefing(st.snapshot, st.profile)
-                database.saveLatestBriefing(deterministic)
-                _uiState.update { it.copy(briefingText = deterministic, isGeneratingBriefing = false) }
-                if (st.profile.voiceBriefingEnabled) speakText(deterministic)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (err: Throwable) {
+                    _uiState.update { it.copy(statusToast = "Briefing failed: ${err.localizedMessage ?: "Unknown error"}") }
+                }
             }
         }
     }
@@ -1550,7 +1603,13 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         super.onCleared()
         stepTracker.stopHardwareSensor()
-        voiceEngine.release()
-        viewModelScope.launch { gemmaEngine.unload() }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            shutdownViewModelResources(
+                stopAndDrainSteps = { stepTracker.stopAndDrainPersistence() },
+                releaseVoice = { voiceEngine.release() },
+                unloadGemma = { gemmaEngine.unload() },
+                closeDatabase = { database.close() }
+            )
+        }
     }
 }
