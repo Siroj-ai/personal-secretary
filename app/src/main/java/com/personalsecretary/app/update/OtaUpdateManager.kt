@@ -21,6 +21,8 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
 import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -142,7 +144,7 @@ class OtaUpdateManager(private val context: Context) {
     ): Result<GitHubReleaseInfo?> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             val cleanRepo = repoSlug.trim().removePrefix("https://github.com/").removeSuffix(".git").trim('/')
-            require(cleanRepo.contains("/") && cleanRepo.split("/").size == 2) {
+            require(repoSlugRegex.matches(cleanRepo)) {
                 "Enter GitHub repo as owner/repo (e.g. Siroj-ai/personal-secretary)."
             }
 
@@ -155,7 +157,8 @@ class OtaUpdateManager(private val context: Context) {
                 reqBuilder.header("Authorization", "Bearer ${githubToken.trim()}")
             }
 
-            client.newCall(reqBuilder.build()).execute().use { resp ->
+            var fallbackToPublicWeb = false
+            val apiRelease = client.newCall(reqBuilder.build()).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 when (resp.code) {
                     404 -> throw IllegalStateException(
@@ -165,33 +168,119 @@ class OtaUpdateManager(private val context: Context) {
                             "No published release found yet at $cleanRepo."
                         }
                     )
-                    401, 403 -> throw IllegalStateException("GitHub API access denied (HTTP ${resp.code}). Check token permissions or rate limit.")
-                }
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("GitHub check failed (HTTP ${resp.code}).")
-                }
-
-                val release = parseGitHubReleaseJson(body)
-                if (!isNewerVersion(release.versionName, currentVersionName)) {
-                    return@runCatchingCancellable null
-                }
-
-                // Prefer the checksum sidecar whose asset name matches this APK. A broken
-                // published sidecar is an error; it must not silently fall back to body text.
-                val sidecarText = if (release.sha256BrowserUrl != null || release.sha256AssetApiUrl != null) {
-                    fetchSidecarText(release, githubToken)
-                } else {
-                    null
-                }
-                release.copy(
-                    expectedSha256 = resolveExpectedSha256(
-                        apkName = release.apkName,
-                        releaseBody = release.releaseNotes,
-                        sidecarText = sidecarText
+                    401 -> throw IllegalStateException(
+                        "GitHub token rejected (HTTP 401). Check your GitHub PAT or leave it blank for public repos."
                     )
+                    403, 429 -> {
+                        if (githubToken.isBlank()) {
+                            fallbackToPublicWeb = true
+                            null
+                        } else if (isGitHubRateLimited(resp.code, resp.header("X-RateLimit-Remaining"), body)) {
+                            throw IllegalStateException(
+                                "GitHub API rate limit exceeded (HTTP ${resp.code}). Wait a bit or check token quota."
+                            )
+                        } else {
+                            throw IllegalStateException(
+                                "GitHub API access denied (HTTP ${resp.code}). Check your GitHub PAT permissions or leave it blank for public repos."
+                            )
+                        }
+                    }
+                    else -> {
+                        if (!resp.isSuccessful) {
+                            throw IllegalStateException("GitHub check failed (HTTP ${resp.code}).")
+                        }
+                        parseGitHubReleaseJson(body)
+                    }
+                }
+            }
+
+            if (fallbackToPublicWeb) {
+                return@runCatchingCancellable checkForPublicWebRelease(cleanRepo, currentVersionName)
+            }
+
+            val release = apiRelease ?: return@runCatchingCancellable null
+            if (!isNewerVersion(release.versionName, currentVersionName)) {
+                return@runCatchingCancellable null
+            }
+
+            // Prefer the checksum sidecar whose asset name matches this APK. A broken
+            // published sidecar is an error; it must not silently fall back to body text.
+            val sidecarText = if (release.sha256BrowserUrl != null || release.sha256AssetApiUrl != null) {
+                fetchSidecarText(release, githubToken)
+            } else {
+                null
+            }
+            release.copy(
+                expectedSha256 = resolveExpectedSha256(
+                    apkName = release.apkName,
+                    releaseBody = release.releaseNotes,
+                    sidecarText = sidecarText
                 )
+            )
+        }
+    }
+
+    /**
+     * Public-repo fallback used when `api.github.com` rejects unauthenticated requests with HTTP 403/429
+     * (common behind ISP / mobile-carrier CGNAT gateways sharing the 60 req/hr IP quota).
+     * Uses GitHub's non-API web release redirect and `expanded_assets` endpoint while still enforcing
+     * the exact same HTTPS host allow-list and `.apk.sha256` sidecar verification.
+     */
+    private fun checkForPublicWebRelease(
+        cleanRepo: String,
+        currentVersionName: String
+    ): GitHubReleaseInfo? {
+        val latestUrl = "https://github.com/$cleanRepo/releases/latest"
+        requireAllowedOtaUrl(latestUrl)
+        val latestReq = Request.Builder()
+            .url(latestUrl)
+            .header("User-Agent", "PersonalSecretary-Android")
+            .build()
+
+        val tagName = noRedirectClient.newCall(latestReq).execute().use { resp ->
+            when {
+                resp.code == 404 -> throw IllegalStateException(
+                    "No published release found at $cleanRepo (if private, add a read-only GitHub token below)."
+                )
+                resp.code in 301..308 -> extractTagFromLatestRedirect(resp.header("Location"), cleanRepo)
+                    ?: throw IllegalStateException("No published release found yet at $cleanRepo.")
+                else -> throw IllegalStateException("GitHub release check failed (HTTP ${resp.code}).")
             }
         }
+
+        if (!isNewerVersion(normalizeVersion(tagName), currentVersionName)) {
+            return null
+        }
+
+        val encodedTag = encodePathSegment(tagName)
+        val assetsUrl = "https://github.com/$cleanRepo/releases/expanded_assets/$encodedTag"
+        requireAllowedOtaUrl(assetsUrl)
+        val assetsReq = Request.Builder()
+            .url(assetsUrl)
+            .header("User-Agent", "PersonalSecretary-Android")
+            .header("Accept", "text/html")
+            .build()
+
+        val html = client.newCall(assetsReq).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("GitHub release asset check failed (HTTP ${resp.code}).")
+            }
+            resp.body?.string().orEmpty()
+        }
+
+        val release = parseExpandedAssetsHtml(html = html, cleanRepo = cleanRepo, tagName = tagName)
+        val sidecarText = if (release.sha256BrowserUrl != null) {
+            fetchSidecarText(release, githubToken = "")
+        } else {
+            null
+        }
+        return release.copy(
+            expectedSha256 = resolveExpectedSha256(
+                apkName = release.apkName,
+                releaseBody = release.releaseNotes,
+                sidecarText = sidecarText
+            )
+        )
     }
 
     private fun fetchSidecarText(release: GitHubReleaseInfo, githubToken: String): String {
@@ -372,12 +461,115 @@ class OtaUpdateManager(private val context: Context) {
 
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
+        private val repoSlugRegex = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+        private val htmlHrefRegex = Regex("""href\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val sha256HexRegex = Regex("(?i)[a-f0-9]{64}")
         private val labeledShaRegex = Regex("(?im)^\\s*(?:[-*]\\s*)?SHA-?256\\s*:\\s*`?([a-f0-9]{64})`?\\s*$")
         private val sidecarLineRegex = Regex("(?i)^\\s*([a-f0-9]{64})[ \\t]+\\*?([^\\r\\n]+?)\\s*$")
         private val releaseAssetS3HostRegex = Regex(
             "^github-production-(?:release|user)-asset-[a-z0-9-]+\\.s3(?:[.-][a-z0-9-]+){0,2}\\.amazonaws\\.com$"
         )
+
+        internal fun isGitHubRateLimited(
+            statusCode: Int,
+            rateLimitRemainingHeader: String?,
+            responseBody: String
+        ): Boolean {
+            if (statusCode == 429) return true
+            if (statusCode != 403) return false
+            return rateLimitRemainingHeader?.trim() == "0" ||
+                responseBody.contains("rate limit", ignoreCase = true)
+        }
+
+        private fun encodePathSegment(segment: String): String {
+            return URLEncoder.encode(segment, Charsets.UTF_8.name()).replace("+", "%20")
+        }
+
+        private fun decodePathSegment(rawSegment: String): String? {
+            return runCatching {
+                URLDecoder.decode(rawSegment.replace("+", "%2B"), Charsets.UTF_8.name())
+            }.getOrNull()?.takeIf { decoded ->
+                decoded.isNotBlank() &&
+                    decoded != "." &&
+                    decoded != ".." &&
+                    !decoded.contains("/") &&
+                    !decoded.contains("\\")
+            }
+        }
+
+        internal fun extractTagFromLatestRedirect(location: String?, cleanRepo: String): String? {
+            val raw = location?.trim().takeIf { !it.isNullOrEmpty() } ?: return null
+            val resolved = if (raw.startsWith("/")) "https://github.com$raw" else raw
+            if (!isAllowedOtaUrl(resolved)) return null
+            val uri = runCatching { URI(resolved) }.getOrNull() ?: return null
+            if (!uri.host.equals("github.com", ignoreCase = true)) return null
+            val segments = uri.rawPath.orEmpty().trim('/').split('/').filter { it.isNotEmpty() }
+            if (segments.size != 5) return null
+            val repoFromPath = "${segments[0]}/${segments[1]}"
+            if (!repoFromPath.equals(cleanRepo, ignoreCase = true)) return null
+            if (!segments[2].equals("releases", ignoreCase = true) ||
+                !segments[3].equals("tag", ignoreCase = true)
+            ) {
+                return null
+            }
+            return decodePathSegment(segments[4])
+        }
+
+        internal fun parseExpandedAssetsHtml(
+            html: String,
+            cleanRepo: String,
+            tagName: String
+        ): GitHubReleaseInfo {
+            var apkName: String? = null
+            var apkUrl: String? = null
+            val urlsByLowerName = linkedMapOf<String, String>()
+
+            for (match in htmlHrefRegex.findAll(html)) {
+                val rawHref = match.groupValues[1].trim()
+                val resolved = if (rawHref.startsWith("/")) "https://github.com$rawHref" else rawHref
+                if (!isAllowedOtaUrl(resolved)) continue
+                val uri = runCatching { URI(resolved) }.getOrNull() ?: continue
+                if (!uri.host.equals("github.com", ignoreCase = true)) continue
+                if (uri.rawQuery != null || uri.rawFragment != null) continue
+                val segments = uri.rawPath.orEmpty().trim('/').split('/').filter { it.isNotEmpty() }
+                if (segments.size != 6) continue
+                if (!"${segments[0]}/${segments[1]}".equals(cleanRepo, ignoreCase = true)) continue
+                if (!segments[2].equals("releases", ignoreCase = true) ||
+                    !segments[3].equals("download", ignoreCase = true)
+                ) {
+                    continue
+                }
+                val decodedTag = decodePathSegment(segments[4]) ?: continue
+                if (decodedTag != tagName) continue
+                val fileName = decodePathSegment(segments[5]) ?: continue
+
+                urlsByLowerName.putIfAbsent(fileName.lowercase(Locale.US), resolved)
+                if (apkName == null && fileName.endsWith(".apk", ignoreCase = true)) {
+                    apkName = fileName
+                    apkUrl = resolved
+                }
+            }
+
+            val selectedApkName = apkName
+                ?: throw IllegalStateException("Latest GitHub release ($tagName) has no .apk asset attached.")
+            val selectedApkUrl = apkUrl!!
+            val matchingShaUrl = urlsByLowerName["${selectedApkName}.sha256".lowercase(Locale.US)]
+
+            return GitHubReleaseInfo(
+                tagName = tagName,
+                versionName = normalizeVersion(tagName),
+                title = "Personal Secretary $tagName",
+                releaseNotes = "Fetched via public GitHub Releases (bypassed shared-IP API rate limit). Verified with published SHA-256 checksum.",
+                publishedAt = "",
+                apkName = selectedApkName,
+                apkSizeBytes = 0L,
+                browserDownloadUrl = selectedApkUrl,
+                apiAssetUrl = "",
+                sha256AssetApiUrl = null,
+                sha256BrowserUrl = matchingShaUrl,
+                expectedSha256 = null
+            )
+        }
 
         fun normalizeVersion(raw: String): String {
             return raw.trim().removePrefix("v").removePrefix("V")

@@ -304,6 +304,105 @@ class OtaUpdateManagerTest {
         }
     }
 
+    @Test
+    fun detectsGitHubApiRateLimitResponsesAccurately() {
+        assertTrue(OtaUpdateManager.isGitHubRateLimited(429, null, ""))
+        assertTrue(OtaUpdateManager.isGitHubRateLimited(403, "0", ""))
+        assertTrue(
+            OtaUpdateManager.isGitHubRateLimited(
+                403,
+                null,
+                """{"message":"API rate limit exceeded for 27.34.66.63."}"""
+            )
+        )
+        assertFalse(OtaUpdateManager.isGitHubRateLimited(403, "4999", """{"message":"Resource not accessible"}"""))
+        assertFalse(OtaUpdateManager.isGitHubRateLimited(401, "0", "Bad credentials"))
+    }
+
+    @Test
+    fun extractsTagOnlyFromValidSameRepoGithubLatestRedirects() {
+        assertEquals(
+            "v1.8.8",
+            OtaUpdateManager.extractTagFromLatestRedirect(
+                "https://github.com/Siroj-ai/personal-secretary/releases/tag/v1.8.8",
+                "Siroj-ai/personal-secretary"
+            )
+        )
+        assertEquals(
+            "v1.8.8",
+            OtaUpdateManager.extractTagFromLatestRedirect(
+                "/siroj-ai/personal-secretary/releases/tag/v1.8.8",
+                "Siroj-ai/personal-secretary"
+            )
+        )
+        assertEquals(
+            "v1.8.8-rc+1",
+            OtaUpdateManager.extractTagFromLatestRedirect(
+                "https://github.com/Siroj-ai/personal-secretary/releases/tag/v1.8.8-rc%2B1",
+                "Siroj-ai/personal-secretary"
+            )
+        )
+        assertNull(
+            OtaUpdateManager.extractTagFromLatestRedirect(
+                "https://github.com/Siroj-ai/personal-secretary/releases",
+                "Siroj-ai/personal-secretary"
+            )
+        )
+        assertNull(
+            OtaUpdateManager.extractTagFromLatestRedirect(
+                "https://github.com/other-owner/personal-secretary/releases/tag/v9.9.9",
+                "Siroj-ai/personal-secretary"
+            )
+        )
+        assertNull(
+            OtaUpdateManager.extractTagFromLatestRedirect(
+                "https://evil.example/Siroj-ai/personal-secretary/releases/tag/v9.9.9",
+                "Siroj-ai/personal-secretary"
+            )
+        )
+        assertNull(
+            OtaUpdateManager.extractTagFromLatestRedirect(
+                "https://github.com/Siroj-ai/personal-secretary/releases/tag/..%2Fevil",
+                "Siroj-ai/personal-secretary"
+            )
+        )
+    }
+
+    @Test
+    fun parsesPublicExpandedAssetsHtmlAndEnforcesMatchingSidecar() {
+        val html = """
+            <ul>
+              <li><a href="https://evil.example/Siroj-ai/personal-secretary/releases/download/v1.8.8/malware.apk">bad host</a></li>
+              <li><a href="/other/repo/releases/download/v1.8.8/other.apk">other repo</a></li>
+              <li><a href="/Siroj-ai/personal-secretary/releases/download/v1.8.7/PersonalSecretary-v1.8.7.apk">old tag</a></li>
+              <li><a href="/Siroj-ai/personal-secretary/releases/download/v1.8.8/PersonalSecretary-v1.8.8.apk">apk</a></li>
+              <li><a href="/Siroj-ai/personal-secretary/releases/download/v1.8.8/other.apk.sha256">wrong sidecar</a></li>
+              <li><a href="/Siroj-ai/personal-secretary/releases/download/v1.8.8/PersonalSecretary-v1.8.8.apk.sha256">sha</a></li>
+            </ul>
+        """.trimIndent()
+
+        val parsed = OtaUpdateManager.parseExpandedAssetsHtml(
+            html = html,
+            cleanRepo = "Siroj-ai/personal-secretary",
+            tagName = "v1.8.8"
+        )
+        assertEquals("v1.8.8", parsed.tagName)
+        assertEquals("1.8.8", parsed.versionName)
+        assertEquals("PersonalSecretary-v1.8.8.apk", parsed.apkName)
+        assertEquals(
+            "https://github.com/Siroj-ai/personal-secretary/releases/download/v1.8.8/PersonalSecretary-v1.8.8.apk",
+            parsed.browserDownloadUrl
+        )
+        assertEquals(
+            "https://github.com/Siroj-ai/personal-secretary/releases/download/v1.8.8/PersonalSecretary-v1.8.8.apk.sha256",
+            parsed.sha256BrowserUrl
+        )
+        assertNull(parsed.expectedSha256)
+        assertSecurityFailure {
+            OtaUpdateManager.resolveExpectedSha256(parsed.apkName, parsed.releaseNotes, null)
+        }
+    }
+
     private fun release(tag: String, sha: String) = GitHubReleaseInfo(
         tagName = tag,
         versionName = tag.removePrefix("v"),

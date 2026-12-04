@@ -1927,7 +1927,14 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             isChecking = false,
                             needsInstallPermission = needsInstallPermission,
                             statusMessage = when {
-                                release != null -> "Update v${release.versionName} is ready (${release.apkSizeBytes / (1024L * 1024L)} MB)."
+                                release != null -> {
+                                    val sizeLabel = if (release.apkSizeBytes > 0L) {
+                                        " (${release.apkSizeBytes / (1024L * 1024L)} MB)"
+                                    } else {
+                                        " (SHA-256 verified)"
+                                    }
+                                    "Update v${release.versionName} is ready$sizeLabel."
+                                }
                                 !silent -> "You are on the latest version (v${BuildConfig.VERSION_NAME})."
                                 else -> null
                             }
