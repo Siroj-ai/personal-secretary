@@ -11,7 +11,8 @@ internal sealed interface SqlValidationResult {
  * Strict read-only SQL validator for local assistant analytics.
  *
  * Only single-statement SELECT / WITH ... SELECT queries against non-secret tables
- * (transactions, transaction_splits, daily_steps, secretary_tasks, email_alerts) are permitted.
+ * (transactions, transaction_splits, daily_steps, secretary_tasks, email_alerts,
+ * work_projects, work_documents) are permitted.
  * Blocks all mutating statements, PRAGMAs, multi-statement semicolons, comments, and any access
  * to `app_kv` (which stores user tokens/API keys) or `chat_messages`.
  */

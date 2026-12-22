@@ -20,10 +20,10 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
-import androidx.compose.material.icons.automirrored.filled.EventNote
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.SupportAgent
+import androidx.compose.material.icons.filled.WorkOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -53,6 +53,7 @@ import com.personalsecretary.app.ui.screens.FinancesScreen
 import com.personalsecretary.app.ui.screens.HealthAndSetupScreen
 import com.personalsecretary.app.ui.screens.HubSubTab
 import com.personalsecretary.app.ui.screens.ScheduleScreen
+import com.personalsecretary.app.ui.screens.WorkHubSubTab
 import com.personalsecretary.app.ui.enumStateSaver
 import com.personalsecretary.app.ui.enumValueOrNull
 import com.personalsecretary.app.ui.theme.AccentGold
@@ -66,7 +67,7 @@ import com.personalsecretary.app.viewmodel.SecretaryViewModel
 private enum class TopDestination(val label: String, val icon: ImageVector) {
     BRIEFING("Briefing", Icons.Default.Dashboard),
     ADVISOR("Advisor", Icons.Default.SupportAgent),
-    SCHEDULE("Schedule", Icons.AutoMirrored.Filled.EventNote),
+    WORK("Work", Icons.Default.WorkOutline),
     FINANCES("Finances", Icons.Default.AccountBalanceWallet),
     HEALTH_SETUP("Health", Icons.AutoMirrored.Filled.DirectionsWalk)
 }
@@ -169,6 +170,9 @@ private fun PersonalSecretaryAppRoot(
     var healthSubTab by rememberSaveable(
         stateSaver = enumStateSaver(HubSubTab.entries.toTypedArray(), HubSubTab.STEPS)
     ) { mutableStateOf(HubSubTab.STEPS) }
+    var workSubTab by rememberSaveable(
+        stateSaver = enumStateSaver(WorkHubSubTab.entries.toTypedArray(), WorkHubSubTab.PROJECTS)
+    ) { mutableStateOf(WorkHubSubTab.PROJECTS) }
     var pendingVideoSlotName by rememberSaveable { mutableStateOf("") }
     var showBalanceGapsDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -177,8 +181,18 @@ private fun PersonalSecretaryAppRoot(
             when {
                 reason == "Balance Gap Alert" && uiState.snapshot.hygieneReport.balanceAnomalies.isNotEmpty() ->
                     showBalanceGapsDialog = true
-                reason.contains("Task", ignoreCase = true) || reason.contains("Email", ignoreCase = true) ->
-                    currentTab = TopDestination.SCHEDULE
+                reason.contains("Project", ignoreCase = true) -> {
+                    workSubTab = WorkHubSubTab.PROJECTS
+                    currentTab = TopDestination.WORK
+                }
+                reason.contains("Email", ignoreCase = true) -> {
+                    workSubTab = WorkHubSubTab.INBOX
+                    currentTab = TopDestination.WORK
+                }
+                reason.contains("Task", ignoreCase = true) -> {
+                    workSubTab = WorkHubSubTab.SCHEDULE
+                    currentTab = TopDestination.WORK
+                }
                 else -> currentTab = TopDestination.FINANCES
             }
         }
@@ -187,7 +201,10 @@ private fun PersonalSecretaryAppRoot(
     LaunchedEffect(pendingTab) {
         when (pendingTab) {
             MainActivity.TAB_BRIEFING -> currentTab = TopDestination.BRIEFING
-            MainActivity.TAB_SCHEDULE -> currentTab = TopDestination.SCHEDULE
+            MainActivity.TAB_SCHEDULE -> {
+                workSubTab = WorkHubSubTab.SCHEDULE
+                currentTab = TopDestination.WORK
+            }
             MainActivity.TAB_FINANCES -> currentTab = TopDestination.FINANCES
             MainActivity.TAB_HEALTH -> {
                 healthSubTab = HubSubTab.STEPS
@@ -293,7 +310,10 @@ private fun PersonalSecretaryAppRoot(
                         currentTab = TopDestination.ADVISOR
                         if (!preset.isNullOrBlank()) viewModel.sendConsultationMessage(preset)
                     },
-                    onOpenSchedule = { currentTab = TopDestination.SCHEDULE },
+                    onOpenSchedule = {
+                        workSubTab = if (uiState.workProjects.isNotEmpty()) WorkHubSubTab.PROJECTS else WorkHubSubTab.SCHEDULE
+                        currentTab = TopDestination.WORK
+                    },
                     onOpenFinances = { currentTab = TopDestination.FINANCES },
                     onOpenPhysical = {
                         healthSubTab = HubSubTab.STEPS
@@ -303,10 +323,17 @@ private fun PersonalSecretaryAppRoot(
                     onOpenBalanceGaps = { showBalanceGapsDialog = true }
                 )
 
-                TopDestination.SCHEDULE -> ScheduleScreen(
+                TopDestination.WORK -> ScheduleScreen(
                     snapshot = uiState.snapshot,
                     tasks = uiState.tasks,
                     emailAlerts = uiState.emailAlerts,
+                    workProjects = uiState.workProjects,
+                    workDocuments = uiState.workDocuments,
+                    currencySymbol = uiState.profile.currencySymbol,
+                    isSyncingWork = uiState.isSyncingWork,
+                    workWorkspaceConfigured = uiState.profile.workWorkspaceUrl.trim().startsWith("https://"),
+                    activeSubTab = workSubTab,
+                    onSelectSubTab = { workSubTab = it },
                     calendarPermissionGranted = uiState.calendarPermissionGranted,
                     notificationAccessGranted = uiState.notificationAccessGranted,
                     statusToast = uiState.statusToast,
@@ -324,6 +351,17 @@ private fun PersonalSecretaryAppRoot(
                     onRefreshSchedule = {
                         viewModel.refreshScheduleAndCalendar()
                         viewModel.refreshEmailInbox()
+                    },
+                    onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
+                    onOpenWorkWorkspaceSetup = {
+                        healthSubTab = HubSubTab.SETUP
+                        currentTab = TopDestination.HEALTH_SETUP
+                    },
+                    onUpsertWorkProject = { viewModel.upsertWorkProject(it) },
+                    onDeleteWorkProject = { viewModel.deleteWorkProject(it) },
+                    onAskClaraAboutWork = { prompt ->
+                        currentTab = TopDestination.ADVISOR
+                        viewModel.sendConsultationMessage(prompt)
                     },
                     onAddTask = { title, notes, dueMillis, priority, category, recurrence, reminder ->
                         viewModel.addSecretaryTask(
@@ -446,6 +484,8 @@ private fun PersonalSecretaryAppRoot(
                     voiceState = uiState.voiceState,
                     otaState = uiState.otaState,
                     statusToast = uiState.statusToast,
+                    isSyncingWork = uiState.isSyncingWork,
+                    lastWorkSyncLabel = uiState.snapshot.workPortfolio.lastWorkspaceSyncLabel,
                     onRequestHealthConnectPermissions = {
                         if (uiState.stepPermissions.healthConnectAvailable) {
                             runCatching {
@@ -476,6 +516,7 @@ private fun PersonalSecretaryAppRoot(
                     onLogManualSteps = { viewModel.logManualSteps(it) },
                     onSaveProfile = { viewModel.updateProfile(it) },
                     onSyncDayBook = { viewModel.syncDayBook() },
+                    onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
                     onImportCsvPicker = {
                         csvPickerLauncher.launch(arrayOf("text/*", "application/json", "*/*"))
                     },

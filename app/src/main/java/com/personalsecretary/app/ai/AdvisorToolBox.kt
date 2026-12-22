@@ -11,6 +11,10 @@ import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SsfLoanPayoffPlanner
 import com.personalsecretary.app.data.TransactionRecord
+import com.personalsecretary.app.data.WorkDocumentSummary
+import com.personalsecretary.app.data.WorkProject
+import com.personalsecretary.app.data.WorkProjectStatus
+import com.personalsecretary.app.data.WorkWorkspaceSyncClient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -95,6 +99,18 @@ interface AdvisorActionDelegate {
     fun logManualSteps(steps: Long): Result<String>
     fun saveExecutiveNote(note: String, replaceAll: Boolean): Result<String>
     fun syncDayBookNow(): Result<String>
+    fun upsertWorkProject(
+        name: String,
+        clientOrOrg: String?,
+        category: String?,
+        status: WorkProjectStatus?,
+        completionPercent: Int?,
+        pendingItems: String?,
+        estimatedRevenue: Double?,
+        directCost: Double?,
+        dueDateIso: String?,
+        notes: String?
+    ): Result<String> = Result.failure(UnsupportedOperationException("Work project updates are unavailable in this context."))
 }
 
 /**
@@ -111,6 +127,8 @@ class AdvisorToolBox(
     private val transactions: List<TransactionRecord>,
     private val today: LocalDate = LocalDate.now(),
     private val actionDelegate: AdvisorActionDelegate? = null,
+    private val workProjects: List<WorkProject> = snapshot.activeProjects,
+    private val workDocuments: List<WorkDocumentSummary> = snapshot.recentWorkDocs,
     private val onToolExecuting: (String) -> Unit = {}
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -191,6 +209,40 @@ class AdvisorToolBox(
                                 ?: appendLine("• SQL query returned 0 rows.")
                         }
                     }
+                    TOOL_GET_WORK_PROJECTS -> {
+                        obj.str("total_profit_formatted")?.let { prof ->
+                            val margin = obj.doubleVal("overall_margin_pct") ?: 0.0
+                            appendLine("• Portfolio Net Profit: **$prof** (${String.format(Locale.US, "%.1f%%", margin)} margin)")
+                        }
+                        obj.str("total_revenue_formatted")?.let { rev ->
+                            val cost = obj.str("total_cost_formatted") ?: ""
+                            appendLine("• Revenue: **$rev** | Cost: $cost")
+                        }
+                        val projectsArr = obj["projects"] as? JsonArray
+                        projectsArr?.take(8)?.forEach { el ->
+                            val p = el as? JsonObject ?: return@forEach
+                            val nm = p.str("name") ?: return@forEach
+                            val st = p.str("status") ?: ""
+                            val pct = p.intVal("completion_pct") ?: 0
+                            val pf = p.str("net_profit_formatted") ?: ""
+                            val mg = p.doubleVal("margin_pct") ?: 0.0
+                            appendLine("  - [$st $pct%] $nm: $pf (${String.format(Locale.US, "%.1f%%", mg)})")
+                        }
+                    }
+                    TOOL_SEARCH_WORK_DOCUMENTS -> {
+                        val docsArr = obj["documents"] as? JsonArray
+                        if (docsArr.isNullOrEmpty()) {
+                            appendLine("• No matching synced Google Docs or Sheets found.")
+                        } else {
+                            docsArr.take(6).forEach { el ->
+                                val d = el as? JsonObject ?: return@forEach
+                                val title = d.str("title") ?: return@forEach
+                                val kind = d.str("type") ?: "file"
+                                val mod = d.str("last_modified") ?: ""
+                                appendLine("• [$kind $mod] $title")
+                            }
+                        }
+                    }
                     else -> {
                         val msg = obj.str("message") ?: obj.str("status") ?: obj.str("error")
                         if (msg != null) {
@@ -255,6 +307,9 @@ class AdvisorToolBox(
                 TOOL_GET_SSF_PAYOFF_PLAN -> runGetSsfPayoffPlan(args)
                 TOOL_GET_HEALTH_AND_SCHEDULE -> runGetHealthAndSchedule(args)
                 TOOL_GET_NEPAL_MARKET_RADAR -> runGetNepalMarketRadar()
+                TOOL_GET_WORK_PROJECTS -> runGetWorkProjects(args)
+                TOOL_SEARCH_WORK_DOCUMENTS -> runSearchWorkDocuments(args)
+                TOOL_UPSERT_WORK_PROJECT -> runUpsertWorkProject(args)
                 TOOL_CREATE_TASK_REMINDER -> runCreateTaskReminder(args)
                 TOOL_COMPLETE_TASK -> runCompleteTask(args)
                 TOOL_LOG_TRANSACTION -> runLogTransaction(args)
@@ -927,6 +982,143 @@ class AdvisorToolBox(
         )
     }
 
+    private fun runGetWorkProjects(args: JsonObject): JsonObject {
+        val c = profile.currencySymbol
+        val statusFilter = (args.str("status") ?: "all").lowercase(Locale.US)
+        val query = args.str("query")?.lowercase(Locale.US)
+        val sortBy = (args.str("sort_by") ?: "due_date").lowercase(Locale.US)
+        val wp = snapshot.workPortfolio
+
+        val filtered = workProjects.filter { p ->
+            val okStatus = when (statusFilter) {
+                "active", "in_progress" -> p.status == WorkProjectStatus.ACTIVE
+                "upcoming", "planned" -> p.status == WorkProjectStatus.UPCOMING
+                "on_hold", "hold" -> p.status == WorkProjectStatus.ON_HOLD
+                "completed", "done" -> p.status == WorkProjectStatus.COMPLETED
+                else -> true
+            }
+            val okQuery = query == null ||
+                p.name.contains(query, ignoreCase = true) ||
+                p.clientOrOrg.contains(query, ignoreCase = true) ||
+                p.category.contains(query, ignoreCase = true) ||
+                p.pendingItems.contains(query, ignoreCase = true) ||
+                p.notes.contains(query, ignoreCase = true)
+            okStatus && okQuery
+        }.let { list ->
+            when (sortBy) {
+                "profit" -> list.sortedByDescending { it.netProfit }
+                "margin" -> list.sortedByDescending { it.marginPercent }
+                "completion" -> list.sortedByDescending { it.completionPercent }
+                else -> list.sortedBy { if (it.dueDateIso.isBlank()) "9999-12-31" else it.dueDateIso }
+            }
+        }
+
+        return buildJsonObject {
+            put("currency", c)
+            put("total_projects", wp.totalProjects)
+            put("active_count", wp.activeCount)
+            put("upcoming_count", wp.upcomingCount)
+            put("completed_count", wp.completedCount)
+            put("on_hold_count", wp.onHoldCount)
+            put("total_pending_items", wp.totalPendingItems)
+            put("overdue_projects_count", wp.overdueProjectsCount)
+            put("avg_active_completion_pct", wp.avgActiveCompletionPct)
+            put("total_revenue", wp.totalRevenue)
+            put("total_revenue_formatted", ExecutiveAnalyticsEngine.formatMoney(c, wp.totalRevenue))
+            put("total_cost", wp.totalCost)
+            put("total_cost_formatted", ExecutiveAnalyticsEngine.formatMoney(c, wp.totalCost))
+            put("total_profit", wp.totalProfit)
+            put("total_profit_formatted", ExecutiveAnalyticsEngine.formatSignedMoney(c, wp.totalProfit))
+            put("overall_margin_pct", wp.overallMarginPct)
+            put("matched_count", filtered.size)
+            put("projects", buildJsonArray {
+                filtered.take(25).forEach { p ->
+                    add(buildJsonObject {
+                        put("id", p.id)
+                        put("name", p.name)
+                        put("client", p.clientOrOrg)
+                        put("category", p.category)
+                        put("status", p.status.label)
+                        put("completion_pct", p.completionPercent)
+                        put("pending_count", p.pendingCount)
+                        put("pending_items", buildJsonArray { p.pendingItemsList.forEach { add(JsonPrimitive(it)) } })
+                        put("revenue", p.estimatedRevenue)
+                        put("revenue_formatted", ExecutiveAnalyticsEngine.formatMoney(c, p.estimatedRevenue))
+                        put("direct_cost", p.directCost)
+                        put("direct_cost_formatted", ExecutiveAnalyticsEngine.formatMoney(c, p.directCost))
+                        put("net_profit", p.netProfit)
+                        put("net_profit_formatted", ExecutiveAnalyticsEngine.formatSignedMoney(c, p.netProfit))
+                        put("margin_pct", p.marginPercent)
+                        put("due_date", p.dueDateIso)
+                        if (p.notes.isNotBlank()) put("notes", p.notes.take(240))
+                    })
+                }
+            })
+        }
+    }
+
+    private fun runSearchWorkDocuments(args: JsonObject): JsonObject {
+        val query = args.str("query")?.lowercase(Locale.US)
+        val docType = (args.str("type") ?: "all").lowercase(Locale.US)
+        val limit = (args.intVal("limit") ?: 10).coerceIn(1, 25)
+
+        val matched = workDocuments.filter { d ->
+            val okType = when (docType) {
+                "google_doc", "doc", "docs" -> d.mimeType == "google_doc"
+                "google_sheet", "sheet", "sheets" -> d.mimeType == "google_sheet"
+                else -> true
+            }
+            val okQuery = query == null ||
+                d.title.contains(query, ignoreCase = true) ||
+                d.snippet.contains(query, ignoreCase = true) ||
+                d.folderName.contains(query, ignoreCase = true) ||
+                d.linkedProjectName.contains(query, ignoreCase = true)
+            okType && okQuery
+        }.take(limit)
+
+        return buildJsonObject {
+            put("total_synced_documents", workDocuments.size)
+            put("matched_count", matched.size)
+            put("last_sync", snapshot.workPortfolio.lastWorkspaceSyncLabel)
+            put("documents", buildJsonArray {
+                matched.forEach { d ->
+                    add(buildJsonObject {
+                        put("title", d.title)
+                        put("type", d.mimeType)
+                        put("folder", d.folderName)
+                        put("last_modified", d.lastModifiedIso)
+                        if (d.linkedProjectName.isNotBlank()) put("linked_project", d.linkedProjectName)
+                        put("snippet", d.snippet.take(600))
+                    })
+                }
+            })
+        }
+    }
+
+    private fun runUpsertWorkProject(args: JsonObject): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "Work project updates are unavailable in this context.") }
+        val name = args.str("name")
+            ?: return buildJsonObject { put("error", "Parameter 'name' is required.") }
+        val status = args.str("status")?.let { WorkWorkspaceSyncClient.parseProjectStatus(it) }
+        val pct = args.intVal("completion_pct")?.coerceIn(0, 100)
+        return delegate.upsertWorkProject(
+            name = name,
+            clientOrOrg = args.str("client"),
+            category = args.str("category"),
+            status = status,
+            completionPercent = pct,
+            pendingItems = args.str("pending_items"),
+            estimatedRevenue = args.doubleVal("revenue")?.coerceAtLeast(0.0),
+            directCost = args.doubleVal("direct_cost")?.coerceAtLeast(0.0),
+            dueDateIso = args.str("due_date"),
+            notes = args.str("notes")
+        ).fold(
+            onSuccess = { msg -> buildJsonObject { put("ok", true); put("message", msg) } },
+            onFailure = { err -> buildJsonObject { put("ok", false); put("error", err.localizedMessage ?: "Failed to update project.") } }
+        )
+    }
+
     companion object {
         const val TOOL_QUERY_LEDGER_TOTALS = "query_ledger_totals"
         const val TOOL_SEARCH_TRANSACTIONS = "search_transactions"
@@ -935,6 +1127,9 @@ class AdvisorToolBox(
         const val TOOL_GET_SSF_PAYOFF_PLAN = "get_ssf_payoff_plan"
         const val TOOL_GET_HEALTH_AND_SCHEDULE = "get_health_and_schedule"
         const val TOOL_GET_NEPAL_MARKET_RADAR = "get_nepal_market_radar"
+        const val TOOL_GET_WORK_PROJECTS = "get_work_projects"
+        const val TOOL_SEARCH_WORK_DOCUMENTS = "search_work_documents"
+        const val TOOL_UPSERT_WORK_PROJECT = "upsert_work_project"
         const val TOOL_CREATE_TASK_REMINDER = "create_task_reminder"
         const val TOOL_COMPLETE_TASK = "complete_task"
         const val TOOL_LOG_TRANSACTION = "log_expense_or_income"
@@ -1012,12 +1207,50 @@ class AdvisorToolBox(
             ),
             AdvisorToolSpec(
                 name = TOOL_RUN_SQL_QUERY,
-                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read). Filter out date_iso='0000-00-00' in financial queries.",
+                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions, project margins). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read), work_projects(id, name, client_or_org, category, status, completion_pct, pending_items, estimated_revenue, direct_cost, net_profit, margin_pct, start_date_iso, due_date_iso, notes), work_documents(id, title, mime_type, folder_name, last_modified_iso, snippet, linked_project_name). Filter out date_iso='0000-00-00' in financial queries.",
                 friendlyStatus = "Running SQLite analytics query...",
                 requiresActionDelegate = true,
                 params = listOf(
                     AdvisorToolParamSpec("sql", "string", "Single read-only SQLite SELECT (or WITH ... SELECT) statement.", required = true),
                     AdvisorToolParamSpec("max_rows", "integer", "Optional row cap (1 to 50). Default 30.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_GET_WORK_PROJECTS,
+                description = "Get active, upcoming, on-hold, and completed work projects with exact completion %, pending deliverables, revenue, direct cost, net profit, gross margin %, and overdue deadlines.",
+                friendlyStatus = "Reviewing work projects & margins...",
+                params = listOf(
+                    AdvisorToolParamSpec("status", "string", "Filter by status: 'all', 'active', 'upcoming', 'on_hold', or 'completed'. Default 'all'.", listOf("all", "active", "upcoming", "on_hold", "completed")),
+                    AdvisorToolParamSpec("query", "string", "Optional keyword to match project name, client, category, pending items, or notes."),
+                    AdvisorToolParamSpec("sort_by", "string", "Sort order: 'due_date', 'profit', 'margin', or 'completion'. Default 'due_date'.", listOf("due_date", "profit", "margin", "completion"))
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_SEARCH_WORK_DOCUMENTS,
+                description = "Search synced Google Docs and Google Sheets from the user's Work Drive folder (titles, folders, last-modified dates, and extracted text/table snippets) to understand what the user is actively working on.",
+                friendlyStatus = "Reading synced Google Docs & Sheets...",
+                params = listOf(
+                    AdvisorToolParamSpec("query", "string", "Optional keyword to search titles, snippets, folders, or linked project names."),
+                    AdvisorToolParamSpec("type", "string", "Filter by file type: 'all', 'google_doc', or 'google_sheet'. Default 'all'.", listOf("all", "google_doc", "google_sheet")),
+                    AdvisorToolParamSpec("limit", "integer", "Max files to return (1 to 25). Default 10.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_UPSERT_WORK_PROJECT,
+                description = "Create a new work project or update an existing project's status, completion %, pending deliverables, revenue, direct cost, due date, or notes in the Work tab (and sync to Google Sheets if configured).",
+                friendlyStatus = "Updating work project...",
+                requiresActionDelegate = true,
+                params = listOf(
+                    AdvisorToolParamSpec("name", "string", "Project name (matches existing project by name or creates a new one).", required = true),
+                    AdvisorToolParamSpec("client", "string", "Optional client or organization name."),
+                    AdvisorToolParamSpec("category", "string", "Optional category (e.g. 'Client Work', 'Consulting', 'Product', 'Operations', 'Internal')."),
+                    AdvisorToolParamSpec("status", "string", "Optional status: 'Upcoming', 'In Progress', 'On Hold', or 'Completed'."),
+                    AdvisorToolParamSpec("completion_pct", "integer", "Optional completion percentage (0 to 100)."),
+                    AdvisorToolParamSpec("pending_items", "string", "Optional pending deliverables (newline or semicolon separated)."),
+                    AdvisorToolParamSpec("revenue", "number", "Optional estimated/contract revenue amount."),
+                    AdvisorToolParamSpec("direct_cost", "number", "Optional direct project cost amount."),
+                    AdvisorToolParamSpec("due_date", "string", "Optional target/due date in 'YYYY-MM-DD' format."),
+                    AdvisorToolParamSpec("notes", "string", "Optional short project notes.")
                 )
             ),
             AdvisorToolSpec(

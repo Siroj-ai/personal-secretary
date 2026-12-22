@@ -110,6 +110,8 @@ fun HealthAndSetupScreen(
     voiceState: VoiceEngineState,
     otaState: OtaUpdateState,
     statusToast: String?,
+    isSyncingWork: Boolean = false,
+    lastWorkSyncLabel: String = "Not synced yet",
     onRequestHealthConnectPermissions: () -> Unit,
     onRequestActivityRecognition: () -> Unit,
     onOpenColorOsBatterySettings: () -> Unit,
@@ -118,6 +120,7 @@ fun HealthAndSetupScreen(
     onLogManualSteps: (Long) -> Unit,
     onSaveProfile: (SecretaryProfile) -> Unit,
     onSyncDayBook: () -> Unit,
+    onSyncWorkWorkspace: () -> Unit = {},
     onImportCsvPicker: () -> Unit,
     onPickLiteRtModel: () -> Unit,
     onScanModels: () -> Unit,
@@ -193,8 +196,11 @@ fun HealthAndSetupScreen(
                 modelImportProgress = modelImportProgress,
                 voiceState = voiceState,
                 otaState = otaState,
+                isSyncingWork = isSyncingWork,
+                lastWorkSyncLabel = lastWorkSyncLabel,
                 onSaveProfile = onSaveProfile,
                 onSyncDayBook = onSyncDayBook,
+                onSyncWorkWorkspace = onSyncWorkWorkspace,
                 onImportCsvPicker = onImportCsvPicker,
                 onPickLiteRtModel = onPickLiteRtModel,
                 onScanModels = onScanModels,
@@ -229,8 +235,11 @@ private fun SecretarySetupTabContent(
     modelImportProgress: String?,
     voiceState: VoiceEngineState,
     otaState: OtaUpdateState,
+    isSyncingWork: Boolean,
+    lastWorkSyncLabel: String,
     onSaveProfile: (SecretaryProfile) -> Unit,
     onSyncDayBook: () -> Unit,
+    onSyncWorkWorkspace: () -> Unit,
     onImportCsvPicker: () -> Unit,
     onPickLiteRtModel: () -> Unit,
     onScanModels: () -> Unit,
@@ -252,6 +261,8 @@ private fun SecretarySetupTabContent(
     var secretaryName by remember(profile.secretaryName) { mutableStateOf(profile.secretaryName) }
     var appsScriptUrl by remember(profile.appsScriptUrl) { mutableStateOf(profile.appsScriptUrl) }
     var spreadsheetId by remember(profile.spreadsheetId) { mutableStateOf(profile.spreadsheetId) }
+    var workWorkspaceUrl by remember(profile.workWorkspaceUrl) { mutableStateOf(profile.workWorkspaceUrl) }
+    var workDriveFolderId by remember(profile.workDriveFolderId) { mutableStateOf(profile.workDriveFolderId) }
     var monthlyBudget by remember(profile.monthlySpendBudget) { mutableStateOf(profile.monthlySpendBudget.toInt().toString()) }
     var dailyStepGoal by remember(profile.dailyStepGoal) { mutableStateOf(profile.dailyStepGoal.toString()) }
     var financialGoals by remember(profile.financialGoals) { mutableStateOf(profile.financialGoals) }
@@ -959,6 +970,79 @@ private fun SecretarySetupTabContent(
                         Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Import File")
+                    }
+                }
+            }
+        }
+
+        // 3b. Work Workspace (Google Docs, Sheets & Projects Sync)
+        item {
+            ExecutiveCard {
+                SectionHeader(
+                    title = "Work Workspace (Google Docs & Sheets)",
+                    subtitle = "Sync recent Work Docs/Sheets & your Work Projects sheet (docs/WORK_WORKSPACE_BRIDGE.md)"
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Status: $lastWorkSyncLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AccentGold
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = workWorkspaceUrl,
+                    onValueChange = { workWorkspaceUrl = it },
+                    label = { Text("Work Apps Script Web App URL (https://script.google.com/macros/s/.../exec)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = workDriveFolderId,
+                    onValueChange = { workDriveFolderId = it },
+                    label = { Text("Google Drive Work Folder ID or URL (optional)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onSaveProfile(
+                                profile.copy(
+                                    workWorkspaceUrl = workWorkspaceUrl.trim(),
+                                    workDriveFolderId = workDriveFolderId.trim()
+                                )
+                            )
+                            onSyncWorkWorkspace()
+                        },
+                        enabled = !isSyncingWork,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (isSyncingWork) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = ObsidianBg)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Syncing...")
+                        } else {
+                            Text("Save & Sync Work")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onSaveProfile(
+                                profile.copy(
+                                    workWorkspaceUrl = workWorkspaceUrl.trim(),
+                                    workDriveFolderId = workDriveFolderId.trim()
+                                )
+                            )
+                        },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Save Only")
                     }
                 }
             }

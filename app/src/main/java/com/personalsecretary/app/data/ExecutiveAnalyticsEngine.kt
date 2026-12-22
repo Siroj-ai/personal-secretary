@@ -30,6 +30,9 @@ object ExecutiveAnalyticsEngine {
         tasks: List<SecretaryTask> = emptyList(),
         emailAlerts: List<EmailAlertItem> = emptyList(),
         marketSnapshot: NepalMarketSnapshot = NepalMarketSnapshot(),
+        workProjects: List<WorkProject> = emptyList(),
+        workDocuments: List<WorkDocumentSummary> = emptyList(),
+        lastWorkSyncLabel: String = "Not synced yet",
         nowMillis: Long = System.currentTimeMillis()
     ): ExecutiveSnapshot {
         val todayIso = today.format(isoFmt)
@@ -269,6 +272,20 @@ object ExecutiveAnalyticsEngine {
         val unreadEmailsCount = recentEmails.count { !it.isRead }
         val urgentEmailsCount = recentEmails.count { !it.isRead && it.isUrgent }
 
+        val workPortfolio = computeWorkPortfolio(
+            projects = workProjects,
+            documents = workDocuments,
+            lastSyncLabel = lastWorkSyncLabel,
+            todayIso = todayIso
+        )
+
+        val workInsights = buildWorkInsights(
+            projects = workProjects,
+            portfolio = workPortfolio,
+            currency = profile.currencySymbol,
+            todayIso = todayIso
+        )
+
         val insights = buildInsights(
             debitBalance = debitBalance,
             creditBalance = creditBalance,
@@ -295,7 +312,7 @@ object ExecutiveAnalyticsEngine {
             unreadEmailsCount = unreadEmailsCount,
             urgentEmailsCount = urgentEmailsCount,
             profile = profile
-        )
+        ) + workInsights
 
         return ExecutiveSnapshot(
             debitBalance = debitBalance,
@@ -349,8 +366,118 @@ object ExecutiveAnalyticsEngine {
             recentEmails = recentEmails,
             unreadEmailsCount = unreadEmailsCount,
             urgentEmailsCount = urgentEmailsCount,
+            workPortfolio = workPortfolio,
+            activeProjects = workProjects,
+            recentWorkDocs = workDocuments.take(25),
             insights = insights
         )
+    }
+
+    fun computeWorkPortfolio(
+        projects: List<WorkProject>,
+        documents: List<WorkDocumentSummary>,
+        lastSyncLabel: String,
+        todayIso: String = LocalDate.now().format(isoFmt)
+    ): WorkPortfolioSummary {
+        if (projects.isEmpty() && documents.isEmpty()) {
+            return WorkPortfolioSummary(lastWorkspaceSyncLabel = lastSyncLabel)
+        }
+        val active = projects.filter { it.status == WorkProjectStatus.ACTIVE }
+        val upcoming = projects.filter { it.status == WorkProjectStatus.UPCOMING }
+        val completed = projects.filter { it.status == WorkProjectStatus.COMPLETED }
+        val onHold = projects.filter { it.status == WorkProjectStatus.ON_HOLD }
+        val openPipeline = active + upcoming
+
+        val totalRevenue = DayBookParserAndHygiene.round2(projects.sumOf { it.estimatedRevenue })
+        val totalCost = DayBookParserAndHygiene.round2(projects.sumOf { it.directCost })
+        val totalProfit = DayBookParserAndHygiene.round2(totalRevenue - totalCost)
+        val overallMarginPct = if (totalRevenue > 0.0) {
+            DayBookParserAndHygiene.round2((totalProfit / totalRevenue) * 100.0)
+        } else 0.0
+
+        val activePipelineRevenue = DayBookParserAndHygiene.round2(openPipeline.sumOf { it.estimatedRevenue })
+        val activePipelineProfit = DayBookParserAndHygiene.round2(openPipeline.sumOf { it.netProfit })
+        val avgActiveCompletionPct = if (active.isNotEmpty()) {
+            active.map { it.completionPercent }.average().roundToInt()
+        } else 0
+        val totalPendingItems = projects
+            .filter { it.status != WorkProjectStatus.COMPLETED }
+            .sumOf { it.pendingCount }
+        val overdueCount = projects.count { p ->
+            p.status != WorkProjectStatus.COMPLETED && p.dueDateIso.length == 10 && p.dueDateIso < todayIso
+        }
+        val topMarginProj = projects
+            .filter { it.estimatedRevenue > 0.0 }
+            .maxByOrNull { it.marginPercent }
+
+        return WorkPortfolioSummary(
+            totalProjects = projects.size,
+            activeCount = active.size,
+            upcomingCount = upcoming.size,
+            completedCount = completed.size,
+            onHoldCount = onHold.size,
+            totalPendingItems = totalPendingItems,
+            avgActiveCompletionPct = avgActiveCompletionPct,
+            totalRevenue = totalRevenue,
+            totalCost = totalCost,
+            totalProfit = totalProfit,
+            overallMarginPct = overallMarginPct,
+            activePipelineRevenue = activePipelineRevenue,
+            activePipelineProfit = activePipelineProfit,
+            overdueProjectsCount = overdueCount,
+            highestMarginProjectName = topMarginProj?.name.orEmpty(),
+            highestMarginPct = topMarginProj?.marginPercent ?: 0.0,
+            recentWorkDocsCount = documents.size,
+            lastWorkspaceSyncLabel = lastSyncLabel
+        )
+    }
+
+    private fun buildWorkInsights(
+        projects: List<WorkProject>,
+        portfolio: WorkPortfolioSummary,
+        currency: String,
+        todayIso: String
+    ): List<ExecutiveInsight> {
+        if (projects.isEmpty()) return emptyList()
+        val list = mutableListOf<ExecutiveInsight>()
+        val overdue = projects.filter {
+            it.status != WorkProjectStatus.COMPLETED && it.dueDateIso.length == 10 && it.dueDateIso < todayIso
+        }
+        if (overdue.isNotEmpty()) {
+            val first = overdue.first()
+            list += ExecutiveInsight(
+                id = "work_overdue_projects",
+                domain = InsightDomain.WORK,
+                severity = InsightSeverity.CAUTION,
+                title = "${overdue.size} Overdue Work Project${if (overdue.size == 1) "" else "s"}",
+                detail = "'${first.name}' (${first.completionPercent}% done) passed its ${first.dueDateIso} deadline with ${first.pendingCount} pending item${if (first.pendingCount == 1) "" else "s"}.",
+                recommendation = "Unblock the next deliverable or renegotiate the target date in the Work tab."
+            )
+        }
+        val lowMargin = projects.filter {
+            it.status != WorkProjectStatus.COMPLETED && it.estimatedRevenue > 0.0 && it.marginPercent < 15.0
+        }.minByOrNull { it.marginPercent }
+        if (lowMargin != null) {
+            list += ExecutiveInsight(
+                id = "work_thin_margin",
+                domain = InsightDomain.WORK,
+                severity = InsightSeverity.CAUTION,
+                title = "Thin Margin on '${lowMargin.name}' (${String.format(Locale.US, "%.1f%%", lowMargin.marginPercent)})",
+                detail = "Revenue ${formatMoney(currency, lowMargin.estimatedRevenue)} vs cost ${formatMoney(currency, lowMargin.directCost)} leaves ${formatSignedMoney(currency, lowMargin.netProfit)} net profit.",
+                recommendation = "Control direct costs or review scope/pricing before taking similar low-margin work."
+            )
+        }
+        if (portfolio.highestMarginProjectName.isNotBlank() && portfolio.highestMarginPct >= 25.0) {
+            list += ExecutiveInsight(
+                id = "work_top_margin",
+                domain = InsightDomain.WORK,
+                severity = InsightSeverity.POSITIVE,
+                title = "Strongest Margin: ${portfolio.highestMarginProjectName} (${String.format(Locale.US, "%.1f%%", portfolio.highestMarginPct)})",
+                detail = "Portfolio net profit is ${formatSignedMoney(currency, portfolio.totalProfit)} (${String.format(Locale.US, "%.1f%%", portfolio.overallMarginPct)} margin) across ${portfolio.totalProjects} project${if (portfolio.totalProjects == 1) "" else "s"}.",
+                recommendation = "Prioritize capacity toward high-margin projects and replicate this scope model."
+            )
+        }
+        return list
     }
 
     private fun buildDailyExpenses14d(
@@ -969,6 +1096,29 @@ object ExecutiveAnalyticsEngine {
                 mkt.promisingStocks.take(4).forEach { st ->
                     val cr = String.format(Locale.US, "%.1f", st.turnoverNpr / 10_000_000.0)
                     sb.appendLine("  * NEPSE ${st.symbol}: ${formatMoney(c, st.ltp)} (${String.format(Locale.US, "%+.2f%%", st.percentChange)}) ${cr}Cr | ${st.signalTag}")
+                }
+            }
+        }
+
+        val wp = snapshot.workPortfolio
+        if (wp.totalProjects > 0 || snapshot.recentWorkDocs.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("[7. WORK PROJECTS, PROFITS & GOOGLE DOCS/SHEETS]")
+            if (wp.totalProjects > 0) {
+                sb.appendLine("- Portfolio: ${wp.activeCount} active, ${wp.upcomingCount} upcoming, ${wp.completedCount} done | Pending items: ${wp.totalPendingItems} | Overdue: ${wp.overdueProjectsCount}")
+                sb.appendLine("- Financials: Revenue ${formatMoney(c, wp.totalRevenue)} | Cost ${formatMoney(c, wp.totalCost)} | Net Profit ${formatSignedMoney(c, wp.totalProfit)} (${String.format(Locale.US, "%.1f%%", wp.overallMarginPct)} margin)")
+                snapshot.activeProjects.take(6).forEach { proj ->
+                    val due = if (proj.dueDateIso.isNotBlank()) " | Due ${proj.dueDateIso}" else ""
+                    val pend = if (proj.pendingCount > 0) " | Pending(${proj.pendingCount}): ${proj.pendingItemsList.take(2).joinToString("; ").take(70)}" else ""
+                    sb.appendLine("  * [${proj.status.label} ${proj.completionPercent}%] ${proj.name}: Profit ${formatSignedMoney(c, proj.netProfit)} (${String.format(Locale.US, "%.1f%%", proj.marginPercent)})$due$pend")
+                }
+            }
+            if (snapshot.recentWorkDocs.isNotEmpty()) {
+                sb.appendLine("- Recent Synced Work Docs & Sheets (${snapshot.recentWorkDocs.size}):")
+                snapshot.recentWorkDocs.take(5).forEach { doc ->
+                    val kind = if (doc.mimeType == "google_sheet") "Sheet" else "Doc"
+                    val snip = if (doc.snippet.isNotBlank()) " — ${doc.snippet.take(90)}" else ""
+                    sb.appendLine("  * [$kind ${doc.lastModifiedIso}] ${doc.title}$snip")
                 }
             }
         }
@@ -1700,6 +1850,35 @@ object ExecutiveAnalyticsEngine {
                         appendLine("$label Spending Breakdown (${formatMoney(c, totalDebit)} spent${if (totalCredit > 0) " · ${formatMoney(c, totalCredit)} received" else ""}):")
                         append(lines)
                         if (clarifyNote.isNotEmpty()) append(clarifyNote)
+                    }.trim()
+                }
+            }
+            q.contains("project") || q.contains("margin") || q.contains("profit") || q.contains("deliverable") || q.contains("google doc") || q.contains("work file") -> {
+                val wp = snapshot.workPortfolio
+                if (wp.totalProjects == 0 && snapshot.recentWorkDocs.isEmpty()) {
+                    "No work projects or Google Docs/Sheets are tracked yet. Open the Work tab → Projects to add your active/upcoming projects or connect your Work Workspace Apps Script in Setup."
+                } else {
+                    buildString {
+                        appendLine("Work Portfolio & Profitability Summary:")
+                        if (wp.totalProjects > 0) {
+                            appendLine("• Projects: ${wp.activeCount} active, ${wp.upcomingCount} upcoming, ${wp.onHoldCount} on hold, ${wp.completedCount} completed (avg active completion: ${wp.avgActiveCompletionPct}%)")
+                            appendLine("• Financials: Revenue ${formatMoney(c, wp.totalRevenue)} · Cost ${formatMoney(c, wp.totalCost)} · Net Profit ${formatSignedMoney(c, wp.totalProfit)} (${String.format(Locale.US, "%.1f%%", wp.overallMarginPct)} gross margin)")
+                            appendLine("• Pending Deliverables: ${wp.totalPendingItems} open (${wp.overdueProjectsCount} overdue project${if (wp.overdueProjectsCount == 1) "" else "s"})")
+                            appendLine()
+                            appendLine("Tracked Projects:")
+                            snapshot.activeProjects.take(8).forEach { p ->
+                                val dueStr = if (p.dueDateIso.isNotBlank()) " · Due ${p.dueDateIso}" else ""
+                                appendLine("• [${p.status.label} ${p.completionPercent}%] ${p.name}: Profit ${formatSignedMoney(c, p.netProfit)} (${String.format(Locale.US, "%.1f%%", p.marginPercent)})$dueStr")
+                            }
+                        }
+                        if (snapshot.recentWorkDocs.isNotEmpty()) {
+                            appendLine()
+                            appendLine("Recent Work Google Docs & Sheets (${snapshot.recentWorkDocs.size}):")
+                            snapshot.recentWorkDocs.take(5).forEach { d ->
+                                val tag = if (d.mimeType == "google_sheet") "Sheet" else "Doc"
+                                appendLine("• [$tag · ${d.lastModifiedIso}] ${d.title}")
+                            }
+                        }
                     }.trim()
                 }
             }

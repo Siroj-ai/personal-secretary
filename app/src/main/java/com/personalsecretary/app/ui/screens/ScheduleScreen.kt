@@ -66,6 +66,8 @@ import com.personalsecretary.app.data.SecretaryTask
 import com.personalsecretary.app.data.TaskCategory
 import com.personalsecretary.app.data.TaskPriority
 import com.personalsecretary.app.data.TaskRecurrence
+import com.personalsecretary.app.data.WorkDocumentSummary
+import com.personalsecretary.app.data.WorkProject
 import com.personalsecretary.app.schedule.TaskDueDateInput
 import com.personalsecretary.app.schedule.parseTaskDueDateInput
 import com.personalsecretary.app.ui.components.ExecutiveCard
@@ -94,6 +96,13 @@ fun ScheduleScreen(
     snapshot: ExecutiveSnapshot,
     tasks: List<SecretaryTask>,
     emailAlerts: List<EmailAlertItem>,
+    workProjects: List<WorkProject> = emptyList(),
+    workDocuments: List<WorkDocumentSummary> = emptyList(),
+    currencySymbol: String = "Rs.",
+    isSyncingWork: Boolean = false,
+    workWorkspaceConfigured: Boolean = false,
+    activeSubTab: WorkHubSubTab = WorkHubSubTab.PROJECTS,
+    onSelectSubTab: (WorkHubSubTab) -> Unit = {},
     calendarPermissionGranted: Boolean,
     notificationAccessGranted: Boolean,
     statusToast: String?,
@@ -101,6 +110,11 @@ fun ScheduleScreen(
     onOpenNotificationAccessSettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
     onRefreshSchedule: () -> Unit,
+    onSyncWorkWorkspace: () -> Unit = {},
+    onOpenWorkWorkspaceSetup: () -> Unit = {},
+    onUpsertWorkProject: (WorkProject) -> Unit = {},
+    onDeleteWorkProject: (String) -> Unit = {},
+    onAskClaraAboutWork: (String) -> Unit = {},
     onAddTask: (
         title: String,
         notes: String,
@@ -120,7 +134,6 @@ fun ScheduleScreen(
     onAskClaraAboutSchedule: () -> Unit,
     onAskClaraAboutInbox: () -> Unit
 ) {
-    var subTab by remember { mutableStateOf(0) } // 0 = Agenda & Tasks, 1 = Email Inbox
     var filter by remember { mutableStateOf("OPEN") } // OPEN, TODAY, WORK, FINANCE, DONE
     var emailFilter by remember { mutableStateOf("ALL") } // ALL, UNREAD, WORK, BILL, MEETING
     var showAddDialog by remember { mutableStateOf(false) }
@@ -161,24 +174,49 @@ fun ScheduleScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         PrimaryTabRow(
-            selectedTabIndex = subTab,
+            selectedTabIndex = activeSubTab.ordinal,
             containerColor = CardSurface,
             contentColor = AccentGold
         ) {
+            val activeProjCount = snapshot.workPortfolio.activeCount + snapshot.workPortfolio.upcomingCount
+            val projBadge = if (activeProjCount > 0) " ($activeProjCount)" else ""
             Tab(
-                selected = subTab == 0,
-                onClick = { subTab = 0 },
-                text = { Text("Agenda & Tasks", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
+                selected = activeSubTab == WorkHubSubTab.PROJECTS,
+                onClick = { onSelectSubTab(WorkHubSubTab.PROJECTS) },
+                text = { Text("Projects$projBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
+            )
+            Tab(
+                selected = activeSubTab == WorkHubSubTab.SCHEDULE,
+                onClick = { onSelectSubTab(WorkHubSubTab.SCHEDULE) },
+                text = { Text("Schedule", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
             )
             val unreadBadge = if (snapshot.unreadEmailsCount > 0) " (${snapshot.unreadEmailsCount})" else ""
             Tab(
-                selected = subTab == 1,
-                onClick = { subTab = 1 },
-                text = { Text("Email Inbox$unreadBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
+                selected = activeSubTab == WorkHubSubTab.INBOX,
+                onClick = { onSelectSubTab(WorkHubSubTab.INBOX) },
+                text = { Text("Inbox$unreadBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
             )
         }
 
-        if (subTab == 1) {
+        if (activeSubTab == WorkHubSubTab.PROJECTS) {
+            WorkProjectsContent(
+                portfolio = snapshot.workPortfolio,
+                projects = workProjects,
+                workDocuments = workDocuments,
+                currencySymbol = currencySymbol,
+                isSyncingWork = isSyncingWork,
+                workWorkspaceConfigured = workWorkspaceConfigured,
+                statusToast = statusToast,
+                onSyncWorkspace = onSyncWorkWorkspace,
+                onOpenWorkspaceSetup = onOpenWorkWorkspaceSetup,
+                onUpsertProject = onUpsertWorkProject,
+                onDeleteProject = onDeleteWorkProject,
+                onAskClaraAboutWork = onAskClaraAboutWork
+            )
+            return@Column
+        }
+
+        if (activeSubTab == WorkHubSubTab.INBOX) {
             EmailInboxContent(
                 emails = filteredEmails,
                 totalCount = emailAlerts.size,

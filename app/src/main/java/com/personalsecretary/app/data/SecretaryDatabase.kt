@@ -85,6 +85,8 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
         createTasksTable(db)
         createEmailAlertsTable(db)
+        createWorkProjectsTable(db)
+        createWorkDocumentsTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -101,6 +103,55 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             createTransactionSplitsTable(db)
         }
         legacyMentalCheckinCleanupStatements(oldVersion).forEach(db::execSQL)
+        if (oldVersion < 6) {
+            createWorkProjectsTable(db)
+            createWorkDocumentsTable(db)
+        }
+    }
+
+    private fun createWorkProjectsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS work_projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                client_or_org TEXT NOT NULL,
+                category TEXT NOT NULL,
+                status TEXT NOT NULL,
+                completion_pct INTEGER NOT NULL,
+                pending_items TEXT NOT NULL,
+                estimated_revenue REAL NOT NULL,
+                direct_cost REAL NOT NULL,
+                net_profit REAL NOT NULL,
+                margin_pct REAL NOT NULL,
+                start_date_iso TEXT NOT NULL,
+                due_date_iso TEXT NOT NULL,
+                linked_url TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                updated_at_millis INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_work_projects_status ON work_projects(status, due_date_iso)")
+    }
+
+    private fun createWorkDocumentsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS work_documents (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                url TEXT NOT NULL,
+                folder_name TEXT NOT NULL,
+                last_modified_iso TEXT NOT NULL,
+                snippet TEXT NOT NULL,
+                linked_project_name TEXT NOT NULL,
+                synced_at_millis INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_work_docs_modified ON work_documents(last_modified_iso DESC)")
     }
 
     private fun createTransactionSplitsTable(db: SQLiteDatabase) {
@@ -694,6 +745,182 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         out.reversed()
     }
 
+    suspend fun loadWorkProjects(): List<WorkProject> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<WorkProject>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, name, client_or_org, category, status, completion_pct, pending_items,
+                   estimated_revenue, direct_cost, start_date_iso, due_date_iso, linked_url,
+                   notes, updated_at_millis
+            FROM work_projects
+            ORDER BY
+                CASE status
+                    WHEN 'ACTIVE' THEN 0
+                    WHEN 'UPCOMING' THEN 1
+                    WHEN 'ON_HOLD' THEN 2
+                    ELSE 3
+                END ASC,
+                CASE WHEN due_date_iso = '' THEN 1 ELSE 0 END ASC,
+                due_date_iso ASC,
+                updated_at_millis DESC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val status = runCatching { WorkProjectStatus.valueOf(c.getString(4)) }
+                    .getOrDefault(WorkProjectStatus.ACTIVE)
+                out += WorkProject(
+                    id = c.getString(0),
+                    name = c.getString(1),
+                    clientOrOrg = c.getString(2),
+                    category = c.getString(3),
+                    status = status,
+                    completionPercent = c.getInt(5).coerceIn(0, 100),
+                    pendingItems = c.getString(6),
+                    estimatedRevenue = c.getDouble(7),
+                    directCost = c.getDouble(8),
+                    startDateIso = c.getString(9),
+                    dueDateIso = c.getString(10),
+                    linkedSheetOrDocUrl = c.getString(11),
+                    notes = c.getString(12),
+                    updatedAtMillis = c.getLong(13)
+                )
+            }
+        }
+        out
+    }
+
+    suspend fun upsertWorkProject(project: WorkProject) = withContext(Dispatchers.IO) {
+        val normalized = project.copy(
+            completionPercent = project.completionPercent.coerceIn(0, 100),
+            estimatedRevenue = DayBookParserAndHygiene.round2(project.estimatedRevenue.coerceAtLeast(0.0)),
+            directCost = DayBookParserAndHygiene.round2(project.directCost.coerceAtLeast(0.0))
+        )
+        val cv = ContentValues().apply {
+            put("id", normalized.id)
+            put("name", normalized.name)
+            put("client_or_org", normalized.clientOrOrg)
+            put("category", normalized.category)
+            put("status", normalized.status.name)
+            put("completion_pct", normalized.completionPercent)
+            put("pending_items", normalized.pendingItems)
+            put("estimated_revenue", normalized.estimatedRevenue)
+            put("direct_cost", normalized.directCost)
+            put("net_profit", normalized.netProfit)
+            put("margin_pct", normalized.marginPercent)
+            put("start_date_iso", normalized.startDateIso)
+            put("due_date_iso", normalized.dueDateIso)
+            put("linked_url", normalized.linkedSheetOrDocUrl)
+            put("notes", normalized.notes)
+            put("updated_at_millis", normalized.updatedAtMillis)
+        }
+        writableDatabase.insertWithOnConflict("work_projects", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    suspend fun mergeRemoteWorkProjects(remoteProjects: List<WorkProject>) = withContext(Dispatchers.IO) {
+        if (remoteProjects.isEmpty()) return@withContext
+        val existingByName = loadWorkProjects().associateBy { it.name.trim().lowercase() }
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (raw in remoteProjects) {
+                val existing = existingByName[raw.name.trim().lowercase()]
+                val resolvedId = existing?.id ?: raw.id
+                val normalized = raw.copy(
+                    id = resolvedId,
+                    completionPercent = raw.completionPercent.coerceIn(0, 100),
+                    estimatedRevenue = DayBookParserAndHygiene.round2(raw.estimatedRevenue.coerceAtLeast(0.0)),
+                    directCost = DayBookParserAndHygiene.round2(raw.directCost.coerceAtLeast(0.0))
+                )
+                val cv = ContentValues().apply {
+                    put("id", normalized.id)
+                    put("name", normalized.name)
+                    put("client_or_org", normalized.clientOrOrg)
+                    put("category", normalized.category)
+                    put("status", normalized.status.name)
+                    put("completion_pct", normalized.completionPercent)
+                    put("pending_items", normalized.pendingItems)
+                    put("estimated_revenue", normalized.estimatedRevenue)
+                    put("direct_cost", normalized.directCost)
+                    put("net_profit", normalized.netProfit)
+                    put("margin_pct", normalized.marginPercent)
+                    put("start_date_iso", normalized.startDateIso)
+                    put("due_date_iso", normalized.dueDateIso)
+                    put("linked_url", normalized.linkedSheetOrDocUrl)
+                    put("notes", normalized.notes)
+                    put("updated_at_millis", normalized.updatedAtMillis)
+                }
+                db.insertWithOnConflict("work_projects", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun deleteWorkProject(projectId: String) = withContext(Dispatchers.IO) {
+        writableDatabase.delete("work_projects", "id = ?", arrayOf(projectId))
+    }
+
+    suspend fun loadWorkDocuments(limit: Int = 60): List<WorkDocumentSummary> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<WorkDocumentSummary>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, title, mime_type, url, folder_name, last_modified_iso, snippet,
+                   linked_project_name, synced_at_millis
+            FROM work_documents
+            ORDER BY last_modified_iso DESC, synced_at_millis DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.coerceIn(1, 200).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += WorkDocumentSummary(
+                    id = c.getString(0),
+                    title = c.getString(1),
+                    mimeType = c.getString(2),
+                    url = c.getString(3),
+                    folderName = c.getString(4),
+                    lastModifiedIso = c.getString(5),
+                    snippet = c.getString(6),
+                    linkedProjectName = c.getString(7),
+                    syncedAtMillis = c.getLong(8)
+                )
+            }
+        }
+        out
+    }
+
+    suspend fun replaceWorkDocuments(documents: List<WorkDocumentSummary>, syncedLabel: String) = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("work_documents", null, null)
+            for (doc in documents) {
+                val cv = ContentValues().apply {
+                    put("id", doc.id)
+                    put("title", doc.title)
+                    put("mime_type", doc.mimeType)
+                    put("url", doc.url)
+                    put("folder_name", doc.folderName)
+                    put("last_modified_iso", doc.lastModifiedIso)
+                    put("snippet", doc.snippet.take(1600))
+                    put("linked_project_name", doc.linkedProjectName)
+                    put("synced_at_millis", doc.syncedAtMillis)
+                }
+                db.insertWithOnConflict("work_documents", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            putKvTx(db, KEY_LAST_WORK_SYNC_LABEL, syncedLabel)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun loadLastWorkSyncLabel(): String = withContext(Dispatchers.IO) {
+        getKv(KEY_LAST_WORK_SYNC_LABEL) ?: "Not synced yet"
+    }
+
     suspend fun clearChatHistory() = withContext(Dispatchers.IO) {
         writableDatabase.delete("chat_messages", null, null)
     }
@@ -761,7 +988,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "personal_secretary.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
         private const val KEY_PROFILE = "profile_v1"
         private const val KEY_SSF = "ssf_v1"
         private const val KEY_EARNINGS = "earnings_v1"
@@ -773,5 +1000,6 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         private const val KEY_HEALTH_VITALS = "health_vitals_v1"
         private const val KEY_MARKET_SNAPSHOT = "nepal_market_v1"
         private const val KEY_LAST_DAYBOOK_SYNC_MS = "last_daybook_sync_ms_v1"
+        private const val KEY_LAST_WORK_SYNC_LABEL = "last_work_sync_label_v1"
     }
 }

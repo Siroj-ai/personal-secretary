@@ -98,6 +98,7 @@ fun AdvisorScreen(
 
     val quickPrompts = remember {
         listOf(
+            "Review my work projects & margins",
             "Sync Google Sheet & check my balance",
             "Total debit and credit all time excluding SSF",
             "Top 5 merchants I spent on this year",

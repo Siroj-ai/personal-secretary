@@ -47,6 +47,10 @@ import com.personalsecretary.app.data.TaskPriority
 import com.personalsecretary.app.data.TaskRecurrence
 import com.personalsecretary.app.data.TransactionRecord
 import com.personalsecretary.app.data.TransactionSplitItem
+import com.personalsecretary.app.data.WorkDocumentSummary
+import com.personalsecretary.app.data.WorkProject
+import com.personalsecretary.app.data.WorkProjectStatus
+import com.personalsecretary.app.data.WorkWorkspaceSyncClient
 import com.personalsecretary.app.health.OnePlusStepTracker
 import com.personalsecretary.app.health.StepPermissionStatus
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
@@ -94,6 +98,9 @@ data class SecretaryUiState(
     val snapshot: ExecutiveSnapshot = ExecutiveSnapshot(),
     val transactions: List<TransactionRecord> = emptyList(),
     val tasks: List<SecretaryTask> = emptyList(),
+    val workProjects: List<WorkProject> = emptyList(),
+    val workDocuments: List<WorkDocumentSummary> = emptyList(),
+    val isSyncingWork: Boolean = false,
     val calendarPermissionGranted: Boolean = false,
     val emailAlerts: List<EmailAlertItem> = emptyList(),
     val notificationAccessGranted: Boolean = false,
@@ -124,6 +131,8 @@ data class SecretaryUiState(
             return when {
                 snapshot.overdueTasksCount > 0 ->
                     "${snapshot.overdueTasksCount} Overdue Task${if (snapshot.overdueTasksCount == 1) "" else "s"}"
+                snapshot.workPortfolio.overdueProjectsCount > 0 ->
+                    "${snapshot.workPortfolio.overdueProjectsCount} Overdue Project${if (snapshot.workPortfolio.overdueProjectsCount == 1) "" else "s"}"
                 snapshot.urgentEmailsCount > 0 ->
                     "${snapshot.urgentEmailsCount} Urgent Email${if (snapshot.urgentEmailsCount == 1) "" else "s"}"
                 ssfDays != null && ssfDays <= 30 ->
@@ -159,6 +168,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val database = SecretaryDatabase(application)
     private val syncClient = DayBookSyncClient()
+    private val workWorkspaceClient = WorkWorkspaceSyncClient()
     private val marketClient = NepalMarketClient()
     private val mediaStore = SecretaryMediaStore(application)
     private val calendarReader = DeviceCalendarReader(application)
@@ -180,6 +190,9 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     private var healthVitalsCache = HealthVitalsSummary()
     private var calendarEventsCache = emptyList<CalendarEventItem>()
     private var tasksCache = emptyList<SecretaryTask>()
+    private var workProjectsCache = emptyList<WorkProject>()
+    private var workDocumentsCache = emptyList<WorkDocumentSummary>()
+    private var lastWorkSyncLabelCache = "Not synced yet"
     private var emailAlertsCache = emptyList<EmailAlertItem>()
     private var marketSnapshotCache = NepalMarketSnapshot()
     private var lastDayBookSyncMillis: Long = 0L
@@ -249,6 +262,9 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             hourlyStepsCache = database.loadHourlySteps()
             healthVitalsCache = database.loadHealthVitals()
             tasksCache = database.loadTasks()
+            workProjectsCache = database.loadWorkProjects()
+            workDocumentsCache = database.loadWorkDocuments(60)
+            lastWorkSyncLabelCache = database.loadLastWorkSyncLabel()
             emailAlertsCache = database.loadEmailAlerts(100)
             marketSnapshotCache = database.loadMarketSnapshot()
             lastDayBookSyncMillis = database.loadLastDayBookSyncMillis()
@@ -288,6 +304,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     profile = resolvedProfile,
                     transactions = txns,
                     tasks = tasksCache,
+                    workProjects = workProjectsCache,
+                    workDocuments = workDocumentsCache,
                     calendarPermissionGranted = calGranted,
                     emailAlerts = emailAlertsCache,
                     notificationAccessGranted = notifAccess,
@@ -328,9 +346,101 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             calendarEvents = calendarEventsCache,
             tasks = tasksCache,
             emailAlerts = emailAlertsCache,
-            marketSnapshot = marketSnapshotCache
+            marketSnapshot = marketSnapshotCache,
+            workProjects = workProjectsCache,
+            workDocuments = workDocumentsCache,
+            lastWorkSyncLabel = lastWorkSyncLabelCache
         )
         _uiState.update { it.copy(snapshot = snap) }
+    }
+
+    fun upsertWorkProject(project: WorkProject, pushToWorkspace: Boolean = true) {
+        viewModelScope.launch {
+            database.upsertWorkProject(project)
+            workProjectsCache = database.loadWorkProjects()
+            _uiState.update {
+                it.copy(
+                    workProjects = workProjectsCache,
+                    statusToast = "Saved project '${project.name}' (${project.completionPercent}% · ${String.format(Locale.US, "%.1f%%", project.marginPercent)} margin)."
+                )
+            }
+            recomputeSnapshot()
+
+            val wsUrl = _uiState.value.profile.workWorkspaceUrl.trim()
+            if (pushToWorkspace && wsUrl.startsWith("https://")) {
+                workWorkspaceClient.pushProjectToAppsScript(wsUrl, project)
+                    .onSuccess { msg ->
+                        _uiState.update { it.copy(statusToast = msg) }
+                    }
+                    .onFailure { err ->
+                        _uiState.update {
+                            it.copy(statusToast = "Saved locally (Workspace sync note: ${err.localizedMessage ?: "offline"}). ")
+                        }
+                    }
+            }
+        }
+    }
+
+    fun deleteWorkProject(projectId: String) {
+        viewModelScope.launch {
+            database.deleteWorkProject(projectId)
+            workProjectsCache = database.loadWorkProjects()
+            _uiState.update {
+                it.copy(
+                    workProjects = workProjectsCache,
+                    statusToast = "Project removed."
+                )
+            }
+            recomputeSnapshot()
+        }
+    }
+
+    fun syncWorkWorkspace(silent: Boolean = false) {
+        if (_uiState.value.isSyncingWork) return
+        val profile = _uiState.value.profile
+        val targetUrl = profile.workWorkspaceUrl.trim()
+        if (!targetUrl.startsWith("https://")) {
+            if (!silent) {
+                _uiState.update {
+                    it.copy(statusToast = "Add your Work Workspace Apps Script URL in Health -> Secretary Setup first.")
+                }
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingWork = true) }
+            try {
+                val res = workWorkspaceClient.syncWorkspaceFromAppsScript(
+                    rawUrl = targetUrl,
+                    folderId = profile.workDriveFolderId
+                )
+                res.onSuccess { bundle ->
+                    if (bundle.projects.isNotEmpty()) {
+                        database.mergeRemoteWorkProjects(bundle.projects)
+                    }
+                    database.replaceWorkDocuments(bundle.documents, bundle.syncedLabel)
+                    workProjectsCache = database.loadWorkProjects()
+                    workDocumentsCache = database.loadWorkDocuments(60)
+                    lastWorkSyncLabelCache = bundle.syncedLabel
+                    _uiState.update {
+                        it.copy(
+                            workProjects = workProjectsCache,
+                            workDocuments = workDocumentsCache,
+                            statusToast = if (silent) it.statusToast else "Synced ${bundle.documents.size} Docs/Sheets & ${bundle.projects.size} projects."
+                        )
+                    }
+                    recomputeSnapshot()
+                }.onFailure { err ->
+                    if (!silent) {
+                        _uiState.update {
+                            it.copy(statusToast = err.localizedMessage ?: "Work Workspace sync failed.")
+                        }
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isSyncingWork = false) }
+            }
+        }
     }
 
     fun onForegroundResume() {
@@ -1420,6 +1530,69 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 "Synced Day Book live from Google Sheets: ${merged.size} total transactions (${bundle.hygieneReport.uniqueDebitRows} unique Debit rows). Latest liquid debit balance: ${ExecutiveAnalyticsEngine.formatMoney(profile.currencySymbol, latestBal)}."
             }
         }
+
+        override fun upsertWorkProject(
+            name: String,
+            clientOrOrg: String?,
+            category: String?,
+            status: WorkProjectStatus?,
+            completionPercent: Int?,
+            pendingItems: String?,
+            estimatedRevenue: Double?,
+            directCost: Double?,
+            dueDateIso: String?,
+            notes: String?
+        ): Result<String> = runCatching {
+            val cleanName = name.trim()
+            require(cleanName.isNotEmpty()) { "Project name is required." }
+            runBlocking(Dispatchers.IO) {
+                val existingList = database.loadWorkProjects()
+                val existing = existingList.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+                    ?: existingList.firstOrNull { it.name.contains(cleanName, ignoreCase = true) }
+
+                val nextPct = (completionPercent ?: existing?.completionPercent ?: if (status == WorkProjectStatus.COMPLETED) 100 else 0).coerceIn(0, 100)
+                val nextStatus = when {
+                    status != null -> status
+                    nextPct >= 100 -> WorkProjectStatus.COMPLETED
+                    existing != null -> existing.status
+                    else -> WorkProjectStatus.ACTIVE
+                }
+                val updated = WorkProject(
+                    id = existing?.id ?: "wp_${UUID.randomUUID().toString().take(8)}",
+                    name = existing?.name ?: cleanName,
+                    clientOrOrg = clientOrOrg ?: existing?.clientOrOrg.orEmpty(),
+                    category = category ?: existing?.category.orEmpty().ifBlank { "Client Work" },
+                    status = nextStatus,
+                    completionPercent = nextPct,
+                    pendingItems = pendingItems ?: existing?.pendingItems.orEmpty(),
+                    estimatedRevenue = estimatedRevenue ?: existing?.estimatedRevenue ?: 0.0,
+                    directCost = directCost ?: existing?.directCost ?: 0.0,
+                    startDateIso = existing?.startDateIso.orEmpty().ifBlank {
+                        LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+                    },
+                    dueDateIso = dueDateIso ?: existing?.dueDateIso.orEmpty(),
+                    linkedSheetOrDocUrl = existing?.linkedSheetOrDocUrl.orEmpty(),
+                    notes = notes ?: existing?.notes.orEmpty(),
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+                database.upsertWorkProject(updated)
+                val reloaded = database.loadWorkProjects()
+                withContext(Dispatchers.Main) {
+                    workProjectsCache = reloaded
+                    _uiState.update { it.copy(workProjects = reloaded) }
+                    recomputeSnapshot()
+                }
+                val wsUrl = _uiState.value.profile.workWorkspaceUrl.trim()
+                val syncNote = if (wsUrl.startsWith("https://")) {
+                    workWorkspaceClient.pushProjectToAppsScript(wsUrl, updated).fold(
+                        onSuccess = { " Synced to Google Sheets." },
+                        onFailure = { " Saved locally." }
+                    )
+                } else ""
+                val cur = _uiState.value.profile.currencySymbol
+                "${if (existing == null) "Created" else "Updated"} project '${updated.name}' (${updated.status.label}, ${updated.completionPercent}% done, profit ${ExecutiveAnalyticsEngine.formatSignedMoney(cur, updated.netProfit)} / ${String.format(Locale.US, "%.1f%%", updated.marginPercent)} margin).$syncNote"
+            }
+        }
     }
 
     fun generateExecutiveBriefing() {
@@ -1627,6 +1800,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     profile = st.profile,
                     transactions = st.transactions,
                     actionDelegate = actionDelegate,
+                    workProjects = workProjectsCache,
+                    workDocuments = workDocumentsCache,
                     onToolExecuting = { status ->
                         _uiState.update { it.copy(advisorThinkingStatus = status) }
                     }
@@ -1634,10 +1809,14 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
 
                 var cloudFallbackNote: String? = null
                 if (isCloudBrain) {
+                    val wp = st.snapshot.workPortfolio
                     val compactHeader = buildString {
                         appendLine("Client: ${st.profile.userName} | Currency: ${st.profile.currencySymbol} | Active Month: ${st.snapshot.currentMonthKey}")
                         appendLine("Live Balances: Liquid Debit ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.debitBalance)} | Credit Card ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.creditCardBalance)} | Investable Surplus ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.investableSurplus)}")
                         appendLine("Ledger Rows Synced: ${st.transactions.size} | Today Steps: ${st.snapshot.todaySteps}/${st.profile.dailyStepGoal} | Open Tasks: ${st.snapshot.pendingTasks.size} | Unread Emails: ${st.snapshot.unreadEmailsCount}")
+                        if (wp.totalProjects > 0 || workDocumentsCache.isNotEmpty()) {
+                            appendLine("Work Portfolio: ${wp.activeCount} active / ${wp.upcomingCount} upcoming projects | Pending Items: ${wp.totalPendingItems} | Net Profit: ${ExecutiveAnalyticsEngine.formatSignedMoney(st.profile.currencySymbol, wp.totalProfit)} (${String.format(Locale.US, "%.1f%%", wp.overallMarginPct)} margin) | Synced Docs/Sheets: ${workDocumentsCache.size}")
+                        }
                         if (st.profile.appsScriptUrl.startsWith("https://")) {
                             appendLine("Google Sheets Live Sync: Configured (use sync_day_book_now if user asks to re-check or refresh Google Sheets)")
                         }
@@ -1739,6 +1918,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         profile = st.profile,
                         transactions = st.transactions,
                         actionDelegate = actionDelegate,
+                        workProjects = workProjectsCache,
+                        workDocuments = workDocumentsCache,
                         onToolExecuting = { status ->
                             _uiState.update { it.copy(advisorThinkingStatus = status) }
                         }

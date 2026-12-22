@@ -226,31 +226,45 @@ fun BriefingScreen(
                     onClick = onOpenFinances
                 )
 
-                val emailPill = if (snapshot.unreadEmailsCount > 0) {
-                    " · ${snapshot.unreadEmailsCount} email${if (snapshot.unreadEmailsCount == 1) "" else "s"}"
-                } else ""
+                val wp = snapshot.workPortfolio
+                val workHeadline = when {
+                    wp.totalProjects > 0 -> {
+                        val profitTxt = ExecutiveAnalyticsEngine.formatSignedMoney(cur, wp.totalProfit)
+                        "${wp.activeCount} active · ${wp.upcomingCount} next · $profitTxt"
+                    }
+                    else -> {
+                        val emailPill = if (snapshot.unreadEmailsCount > 0) {
+                            " · ${snapshot.unreadEmailsCount} email${if (snapshot.unreadEmailsCount == 1) "" else "s"}"
+                        } else ""
+                        "${snapshot.todayEvents.size} event${if (snapshot.todayEvents.size == 1) "" else "s"} · ${snapshot.pendingTasks.size} open$emailPill"
+                    }
+                }
+                val workAlertsCount = snapshot.overdueTasksCount + snapshot.urgentEmailsCount + wp.overdueProjectsCount
                 PillarPulseRow(
                     icon = Icons.AutoMirrored.Filled.EventNote,
                     iconTint = AccentGold,
-                    title = "Schedule, Work & Inbox",
-                    headline = "${snapshot.todayEvents.size} event${if (snapshot.todayEvents.size == 1) "" else "s"} · ${snapshot.pendingTasks.size} open$emailPill",
+                    title = "Work, Projects & Schedule",
+                    headline = workHeadline,
                     subtitle = when {
+                        wp.overdueProjectsCount > 0 -> "${wp.overdueProjectsCount} overdue project${if (wp.overdueProjectsCount == 1) "" else "s"} · ${wp.totalPendingItems} pending deliverables"
                         snapshot.urgentEmailsCount > 0 -> "${snapshot.urgentEmailsCount} urgent email alert${if (snapshot.urgentEmailsCount == 1) "" else "s"} in Inbox"
                         snapshot.overdueTasksCount > 0 -> "${snapshot.overdueTasksCount} overdue item${if (snapshot.overdueTasksCount == 1) "" else "s"} awaiting review"
+                        wp.totalProjects > 0 -> "${String.format(Locale.US, "%.1f%%", wp.overallMarginPct)} margin · ${wp.totalPendingItems} pending · ${snapshot.todayEvents.size} event${if (snapshot.todayEvents.size == 1) "" else "s"}"
                         snapshot.todayEvents.isNotEmpty() -> "Next: ${snapshot.todayEvents.first().title} (${ExecutiveAnalyticsEngine.formatEventTimeRange(snapshot.todayEvents.first())})"
                         snapshot.pendingTasks.isNotEmpty() -> "Top task: ${snapshot.pendingTasks.first().title}"
-                        else -> "Connect calendar, email alerts, or add work reminders"
+                        else -> "Track projects, profits, Google Docs/Sheets & schedule"
                     },
                     ringProgress = when {
-                        snapshot.overdueTasksCount > 0 || snapshot.urgentEmailsCount > 0 -> 1f
+                        workAlertsCount > 0 -> 1f
+                        wp.activeCount > 0 -> (wp.avgActiveCompletionPct / 100f).coerceIn(0.05f, 1f)
                         snapshot.pendingTasks.isEmpty() && snapshot.todayEvents.isEmpty() && snapshot.unreadEmailsCount == 0 -> 0f
                         else -> 0.65f
                     },
-                    ringColor = if (snapshot.overdueTasksCount > 0 || snapshot.urgentEmailsCount > 0) CoralAccent else AccentGold,
-                    ringLabel = if (snapshot.overdueTasksCount + snapshot.urgentEmailsCount > 0) {
-                        "${snapshot.overdueTasksCount + snapshot.urgentEmailsCount}!"
-                    } else {
-                        "${snapshot.todayEvents.size + snapshot.dueTodayTasksCount + snapshot.unreadEmailsCount}"
+                    ringColor = if (workAlertsCount > 0) CoralAccent else AccentGold,
+                    ringLabel = when {
+                        workAlertsCount > 0 -> "$workAlertsCount!"
+                        wp.activeCount > 0 -> "${wp.avgActiveCompletionPct}%"
+                        else -> "${snapshot.todayEvents.size + snapshot.dueTodayTasksCount + snapshot.unreadEmailsCount}"
                     },
                     onClick = onOpenSchedule
                 )

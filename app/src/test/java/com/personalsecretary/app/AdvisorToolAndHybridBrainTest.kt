@@ -231,13 +231,13 @@ class AdvisorToolAndHybridBrainTest {
 
         // Verify LiteRT-LM OpenAPI JSON schemas and Gemini functionDeclaration schemas both build cleanly
         val openApiSchemas = toolBox.toOpenApiToolSchemas()
-        assertEquals(6, openApiSchemas.size)
+        assertEquals(8, openApiSchemas.size)
         openApiSchemas.forEach { rawSchema ->
             val obj = json.parseToJsonElement(rawSchema).jsonObject
             assertTrue(obj["name"]!!.jsonPrimitive.content.isNotBlank())
             assertEquals("object", obj["parameters"]!!.jsonObject["type"]!!.jsonPrimitive.content)
         }
-        assertEquals(6, toolBox.toGeminiFunctionDeclarations().size)
+        assertEquals(8, toolBox.toGeminiFunctionDeclarations().size)
 
         val totalsRaw = toolBox.executeTool(
             AdvisorToolBox.TOOL_QUERY_LEDGER_TOTALS,
@@ -462,8 +462,8 @@ class AdvisorToolAndHybridBrainTest {
             actionDelegate = fakeDelegate
         )
 
-        assertEquals(13, toolBox.toOpenApiToolSchemas().size)
-        assertEquals(13, toolBox.toOpenAiTools().size)
+        assertEquals(16, toolBox.toOpenApiToolSchemas().size)
+        assertEquals(16, toolBox.toOpenAiTools().size)
         // Negative transaction amount is cleanly rejected before delegate call
         val badTx = json.parseToJsonElement(
             toolBox.executeTool(AdvisorToolBox.TOOL_LOG_TRANSACTION, """{"description":"Test","amount":-50}""")

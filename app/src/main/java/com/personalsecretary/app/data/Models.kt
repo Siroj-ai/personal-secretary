@@ -363,7 +363,88 @@ data class SecretaryProfile(
     val videoMuted: Boolean = true,
     val githubRepo: String = "Siroj-ai/personal-secretary",
     val githubToken: String = "",
-    val autoCheckUpdates: Boolean = true
+    val autoCheckUpdates: Boolean = true,
+    val workWorkspaceUrl: String = "",
+    val workDriveFolderId: String = ""
+)
+
+@Serializable
+enum class WorkProjectStatus(val label: String) {
+    UPCOMING("Upcoming"),
+    ACTIVE("In Progress"),
+    ON_HOLD("On Hold"),
+    COMPLETED("Completed")
+}
+
+@Serializable
+data class WorkProject(
+    val id: String,
+    val name: String,
+    val clientOrOrg: String = "",
+    val category: String = "Client Work",
+    val status: WorkProjectStatus = WorkProjectStatus.ACTIVE,
+    val completionPercent: Int = 0,
+    val pendingItems: String = "",
+    val estimatedRevenue: Double = 0.0,
+    val directCost: Double = 0.0,
+    val startDateIso: String = "",
+    val dueDateIso: String = "",
+    val linkedSheetOrDocUrl: String = "",
+    val notes: String = "",
+    val updatedAtMillis: Long = System.currentTimeMillis()
+) {
+    val netProfit: Double
+        get() = DayBookParserAndHygiene.round2(estimatedRevenue - directCost)
+
+    val marginPercent: Double
+        get() = if (estimatedRevenue > 0.0) {
+            DayBookParserAndHygiene.round2(((estimatedRevenue - directCost) / estimatedRevenue) * 100.0)
+        } else {
+            0.0
+        }
+
+    val pendingItemsList: List<String>
+        get() = pendingItems
+            .split('\n', ';')
+            .map { it.trim().removePrefix("-").removePrefix("•").trim() }
+            .filter { it.isNotEmpty() }
+
+    val pendingCount: Int
+        get() = pendingItemsList.size
+}
+
+@Serializable
+data class WorkDocumentSummary(
+    val id: String,
+    val title: String,
+    val mimeType: String = "google_doc", // "google_doc", "google_sheet", "pdf", "other"
+    val url: String = "",
+    val folderName: String = "",
+    val lastModifiedIso: String = "",
+    val snippet: String = "",
+    val linkedProjectName: String = "",
+    val syncedAtMillis: Long = System.currentTimeMillis()
+)
+
+data class WorkPortfolioSummary(
+    val totalProjects: Int = 0,
+    val activeCount: Int = 0,
+    val upcomingCount: Int = 0,
+    val completedCount: Int = 0,
+    val onHoldCount: Int = 0,
+    val totalPendingItems: Int = 0,
+    val avgActiveCompletionPct: Int = 0,
+    val totalRevenue: Double = 0.0,
+    val totalCost: Double = 0.0,
+    val totalProfit: Double = 0.0,
+    val overallMarginPct: Double = 0.0,
+    val activePipelineRevenue: Double = 0.0,
+    val activePipelineProfit: Double = 0.0,
+    val overdueProjectsCount: Int = 0,
+    val highestMarginProjectName: String = "",
+    val highestMarginPct: Double = 0.0,
+    val recentWorkDocsCount: Int = 0,
+    val lastWorkspaceSyncLabel: String = "Not synced yet"
 )
 
 data class MonthlyCashFlow(
@@ -412,6 +493,7 @@ enum class InsightDomain {
     FINANCIAL,
     PHYSICAL,
     SCHEDULE,
+    WORK,
     EMAIL,
     CROSS_DOMAIN
 }
@@ -516,5 +598,8 @@ data class ExecutiveSnapshot(
     val recentEmails: List<EmailAlertItem> = emptyList(),
     val unreadEmailsCount: Int = 0,
     val urgentEmailsCount: Int = 0,
+    val workPortfolio: WorkPortfolioSummary = WorkPortfolioSummary(),
+    val activeProjects: List<WorkProject> = emptyList(),
+    val recentWorkDocs: List<WorkDocumentSummary> = emptyList(),
     val insights: List<ExecutiveInsight> = emptyList()
 )
