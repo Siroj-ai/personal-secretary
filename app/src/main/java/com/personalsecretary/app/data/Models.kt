@@ -365,7 +365,28 @@ data class SecretaryProfile(
     val githubToken: String = "",
     val autoCheckUpdates: Boolean = true,
     val workWorkspaceUrl: String = "",
-    val workDriveFolderId: String = ""
+    val workDriveFolderId: String = "",
+    val whatsappCaptureEnabled: Boolean = true,
+    val whatsappIgnoredChats: String = "",
+    val imapHost: String = "",
+    val imapPort: Int = 993,
+    val imapUsername: String = "",
+    val imapPassword: String = "",
+    val imapFolder: String = "INBOX",
+    val allowCloudReadEmail: Boolean = true,
+    val allowCloudReadWhatsApp: Boolean = true
+)
+
+@Serializable
+data class WhatsAppMessageItem(
+    val id: String,
+    val chatTitle: String,
+    val sender: String,
+    val messageText: String,
+    val timestampMillis: Long,
+    val isGroup: Boolean = false,
+    val source: String = "NOTIFICATION", // "NOTIFICATION" or "EXPORT_IMPORT"
+    val isRead: Boolean = false
 )
 
 @Serializable
@@ -598,6 +619,10 @@ data class ExecutiveSnapshot(
     val recentEmails: List<EmailAlertItem> = emptyList(),
     val unreadEmailsCount: Int = 0,
     val urgentEmailsCount: Int = 0,
+    val recentWhatsAppMessages: List<WhatsAppMessageItem> = emptyList(),
+    val unreadWhatsAppCount: Int = 0,
+    val activeWhatsAppChatsCount: Int = 0,
+    val lastImapSyncLabel: String = "Not synced yet",
     val workPortfolio: WorkPortfolioSummary = WorkPortfolioSummary(),
     val activeProjects: List<WorkProject> = emptyList(),
     val recentWorkDocs: List<WorkDocumentSummary> = emptyList(),

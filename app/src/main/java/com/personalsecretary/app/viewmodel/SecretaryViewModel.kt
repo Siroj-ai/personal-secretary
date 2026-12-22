@@ -47,6 +47,7 @@ import com.personalsecretary.app.data.TaskPriority
 import com.personalsecretary.app.data.TaskRecurrence
 import com.personalsecretary.app.data.TransactionRecord
 import com.personalsecretary.app.data.TransactionSplitItem
+import com.personalsecretary.app.data.WhatsAppMessageItem
 import com.personalsecretary.app.data.WorkDocumentSummary
 import com.personalsecretary.app.data.WorkProject
 import com.personalsecretary.app.data.WorkProjectStatus
@@ -55,6 +56,9 @@ import com.personalsecretary.app.health.OnePlusStepTracker
 import com.personalsecretary.app.health.StepPermissionStatus
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
 import com.personalsecretary.app.mail.EmailNotificationEvents
+import com.personalsecretary.app.mail.ImapEmailSyncClient
+import com.personalsecretary.app.mail.WhatsAppMessageParser
+import com.personalsecretary.app.mail.WhatsAppNotificationEvents
 import com.personalsecretary.app.market.NepalMarketClient
 import com.personalsecretary.app.media.SecretaryMediaStore
 import com.personalsecretary.app.schedule.DeviceCalendarReader
@@ -103,6 +107,9 @@ data class SecretaryUiState(
     val isSyncingWork: Boolean = false,
     val calendarPermissionGranted: Boolean = false,
     val emailAlerts: List<EmailAlertItem> = emptyList(),
+    val whatsappMessages: List<WhatsAppMessageItem> = emptyList(),
+    val isSyncingImap: Boolean = false,
+    val isTestingImap: Boolean = false,
     val notificationAccessGranted: Boolean = false,
     val chatMessages: List<ChatMessage> = emptyList(),
     val streamingReply: String = "",
@@ -169,6 +176,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     private val database = SecretaryDatabase(application)
     private val syncClient = DayBookSyncClient()
     private val workWorkspaceClient = WorkWorkspaceSyncClient()
+    private val imapClient = ImapEmailSyncClient()
     private val marketClient = NepalMarketClient()
     private val mediaStore = SecretaryMediaStore(application)
     private val calendarReader = DeviceCalendarReader(application)
@@ -194,6 +202,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     private var workDocumentsCache = emptyList<WorkDocumentSummary>()
     private var lastWorkSyncLabelCache = "Not synced yet"
     private var emailAlertsCache = emptyList<EmailAlertItem>()
+    private var whatsappMessagesCache = emptyList<WhatsAppMessageItem>()
+    private var lastImapSyncLabelCache = "Not synced yet"
     private var marketSnapshotCache = NepalMarketSnapshot()
     private var lastDayBookSyncMillis: Long = 0L
 
@@ -234,6 +244,11 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 refreshEmailInbox()
             }
         }
+        viewModelScope.launch {
+            WhatsAppNotificationEvents.updates.collect {
+                refreshWhatsAppInbox()
+            }
+        }
         // Auto-clear transient status banner after 4s so it doesn't stay stuck across tabs
         viewModelScope.launch {
             _uiState
@@ -266,6 +281,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             workDocumentsCache = database.loadWorkDocuments(60)
             lastWorkSyncLabelCache = database.loadLastWorkSyncLabel()
             emailAlertsCache = database.loadEmailAlerts(100)
+            whatsappMessagesCache = database.loadWhatsAppMessages(250)
+            lastImapSyncLabelCache = database.loadLastImapSyncLabel()
             marketSnapshotCache = database.loadMarketSnapshot()
             lastDayBookSyncMillis = database.loadLastDayBookSyncMillis()
             val calGranted = calendarReader.isCalendarPermissionGranted()
@@ -308,6 +325,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     workDocuments = workDocumentsCache,
                     calendarPermissionGranted = calGranted,
                     emailAlerts = emailAlertsCache,
+                    whatsappMessages = whatsappMessagesCache,
                     notificationAccessGranted = notifAccess,
                     chatMessages = chat,
                     videoSlots = videos,
@@ -349,9 +367,171 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             marketSnapshot = marketSnapshotCache,
             workProjects = workProjectsCache,
             workDocuments = workDocumentsCache,
-            lastWorkSyncLabel = lastWorkSyncLabelCache
+            lastWorkSyncLabel = lastWorkSyncLabelCache,
+            whatsappMessages = whatsappMessagesCache,
+            lastImapSyncLabel = lastImapSyncLabelCache
         )
         _uiState.update { it.copy(snapshot = snap) }
+    }
+
+    fun refreshWhatsAppInbox() {
+        viewModelScope.launch {
+            whatsappMessagesCache = database.loadWhatsAppMessages(250)
+            _uiState.update { it.copy(whatsappMessages = whatsappMessagesCache) }
+            recomputeSnapshot()
+        }
+    }
+
+    fun markWhatsAppRead(id: String) {
+        viewModelScope.launch {
+            database.markWhatsAppRead(id)
+            refreshWhatsAppInbox()
+        }
+    }
+
+    fun markAllWhatsAppRead() {
+        viewModelScope.launch {
+            database.markAllWhatsAppRead()
+            refreshWhatsAppInbox()
+            _uiState.update { it.copy(statusToast = "All WhatsApp messages marked read.") }
+        }
+    }
+
+    fun deleteWhatsAppMessage(id: String) {
+        viewModelScope.launch {
+            database.deleteWhatsAppMessage(id)
+            refreshWhatsAppInbox()
+        }
+    }
+
+    fun clearWhatsAppMessages() {
+        viewModelScope.launch {
+            database.clearWhatsAppMessages()
+            refreshWhatsAppInbox()
+            _uiState.update { it.copy(statusToast = "Cleared stored WhatsApp messages.") }
+        }
+    }
+
+    fun convertWhatsAppToTask(msg: WhatsAppMessageItem) {
+        val title = "WhatsApp: ${msg.chatTitle} — ${msg.messageText.take(64)}"
+        val notes = "From: ${msg.sender}\n${msg.messageText.take(280)}"
+        addSecretaryTask(
+            title = title,
+            notes = notes,
+            dueAtMillis = System.currentTimeMillis() + 2L * 60L * 60L * 1000L,
+            priority = TaskPriority.HIGH,
+            category = TaskCategory.WORK,
+            recurrence = TaskRecurrence.NONE,
+            reminderEnabled = true
+        )
+        markWhatsAppRead(msg.id)
+    }
+
+    fun importWhatsAppExportUri(uri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val app = getApplication<Application>()
+                val displayName = withContext(Dispatchers.IO) {
+                    app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                } ?: uri.lastPathSegment ?: "WhatsApp Chat.txt"
+
+                val (chatTitle, rawText) = withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(uri)?.use { stream ->
+                        WhatsAppMessageParser.readExportTextFromStream(stream, displayName)
+                    } ?: throw IllegalStateException("Could not open selected WhatsApp export file.")
+                }
+
+                val parsed = WhatsAppMessageParser.parseExportedChatText(
+                    rawText = rawText,
+                    defaultChatTitle = chatTitle,
+                    ignoredChatsRaw = _uiState.value.profile.whatsappIgnoredChats
+                )
+                if (parsed.isEmpty()) {
+                    throw IllegalStateException("No readable WhatsApp messages found in '$displayName'. Export via WhatsApp → More → Export chat → Without media.")
+                }
+                val inserted = database.upsertWhatsAppMessages(parsed)
+                whatsappMessagesCache = database.loadWhatsAppMessages(250)
+                _uiState.update {
+                    it.copy(
+                        whatsappMessages = whatsappMessagesCache,
+                        statusToast = "Imported ${parsed.size} WhatsApp messages from '$chatTitle' ($inserted new)."
+                    )
+                }
+                recomputeSnapshot()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(statusToast = err.localizedMessage ?: "WhatsApp export import failed.")
+                }
+            }
+        }
+    }
+
+    fun testImapConnection(host: String, port: Int, username: String, password: String, folder: String) {
+        if (_uiState.value.isTestingImap) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTestingImap = true) }
+            try {
+                imapClient.testConnection(host, port, username, password, folder).onSuccess { receipt ->
+                    _uiState.update {
+                        it.copy(statusToast = "IMAP connected (${receipt.host} · ${receipt.folder}: ${receipt.totalMessages} emails).")
+                    }
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(statusToast = err.localizedMessage ?: "IMAP connection failed.")
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isTestingImap = false) }
+            }
+        }
+    }
+
+    fun syncImapEmails(silent: Boolean = false) {
+        if (_uiState.value.isSyncingImap) return
+        val p = _uiState.value.profile
+        if (p.imapHost.isBlank() || p.imapUsername.isBlank() || p.imapPassword.isBlank()) {
+            if (!silent) {
+                _uiState.update { it.copy(statusToast = "Configure IMAP Host, Username & Password in Setup first.") }
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingImap = true) }
+            try {
+                imapClient.fetchRecentEmails(
+                    rawHost = p.imapHost,
+                    port = p.imapPort,
+                    username = p.imapUsername,
+                    password = p.imapPassword,
+                    folder = p.imapFolder.ifBlank { "INBOX" },
+                    maxMessages = 35
+                ).onSuccess { bundle ->
+                    for (email in bundle.emails) {
+                        database.upsertEmailAlert(email)
+                    }
+                    database.saveLastImapSyncLabel(bundle.syncedLabel)
+                    lastImapSyncLabelCache = bundle.syncedLabel
+                    emailAlertsCache = database.loadEmailAlerts(100)
+                    _uiState.update {
+                        it.copy(
+                            emailAlerts = emailAlertsCache,
+                            statusToast = if (silent) it.statusToast else "Synced ${bundle.emails.size} emails via TLS IMAP (${bundle.totalInMailbox} in mailbox)."
+                        )
+                    }
+                    recomputeSnapshot()
+                }.onFailure { err ->
+                    if (!silent) {
+                        _uiState.update {
+                            it.copy(statusToast = err.localizedMessage ?: "IMAP sync failed.")
+                        }
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isSyncingImap = false) }
+            }
+        }
     }
 
     fun upsertWorkProject(project: WorkProject, pushToWorkspace: Boolean = true) {
@@ -448,6 +628,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         refreshPermissionsAndSteps()
         refreshScheduleAndCalendar()
         refreshEmailInbox()
+        refreshWhatsAppInbox()
         viewModelScope.launch {
             val dbSyncTs = database.loadLastDayBookSyncMillis()
             if (dbSyncTs > lastDayBookSyncMillis) {
@@ -660,6 +841,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         refreshPermissionsAndSteps()
         refreshScheduleAndCalendar()
         refreshEmailInbox()
+        refreshWhatsAppInbox()
         refreshNepalMarket(silent = true)
         syncDayBook()
     }
@@ -1802,6 +1984,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     actionDelegate = actionDelegate,
                     workProjects = workProjectsCache,
                     workDocuments = workDocumentsCache,
+                    whatsappMessages = whatsappMessagesCache,
+                    isCloudRequest = isCloudBrain,
                     onToolExecuting = { status ->
                         _uiState.update { it.copy(advisorThinkingStatus = status) }
                     }
@@ -1810,10 +1994,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 var cloudFallbackNote: String? = null
                 if (isCloudBrain) {
                     val wp = st.snapshot.workPortfolio
+                    val emailHeaderCount = if (st.profile.allowCloudReadEmail) " | Unread Emails: ${st.snapshot.unreadEmailsCount}" else " | Email Cloud Access: Disabled"
+                    val waHeaderCount = if (st.profile.allowCloudReadWhatsApp) " | WhatsApp: ${st.snapshot.activeWhatsAppChatsCount} chats (${st.snapshot.unreadWhatsAppCount} unread)" else " | WhatsApp Cloud Access: Disabled"
                     val compactHeader = buildString {
                         appendLine("Client: ${st.profile.userName} | Currency: ${st.profile.currencySymbol} | Active Month: ${st.snapshot.currentMonthKey}")
                         appendLine("Live Balances: Liquid Debit ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.debitBalance)} | Credit Card ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.creditCardBalance)} | Investable Surplus ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.investableSurplus)}")
-                        appendLine("Ledger Rows Synced: ${st.transactions.size} | Today Steps: ${st.snapshot.todaySteps}/${st.profile.dailyStepGoal} | Open Tasks: ${st.snapshot.pendingTasks.size} | Unread Emails: ${st.snapshot.unreadEmailsCount}")
+                        appendLine("Ledger Rows Synced: ${st.transactions.size} | Today Steps: ${st.snapshot.todaySteps}/${st.profile.dailyStepGoal} | Open Tasks: ${st.snapshot.pendingTasks.size}$emailHeaderCount$waHeaderCount")
                         if (wp.totalProjects > 0 || workDocumentsCache.isNotEmpty()) {
                             appendLine("Work Portfolio: ${wp.activeCount} active / ${wp.upcomingCount} upcoming projects | Pending Items: ${wp.totalPendingItems} | Net Profit: ${ExecutiveAnalyticsEngine.formatSignedMoney(st.profile.currencySymbol, wp.totalProfit)} (${String.format(Locale.US, "%.1f%%", wp.overallMarginPct)} margin) | Synced Docs/Sheets: ${workDocumentsCache.size}")
                         }
@@ -1920,6 +2106,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         actionDelegate = actionDelegate,
                         workProjects = workProjectsCache,
                         workDocuments = workDocumentsCache,
+                        whatsappMessages = whatsappMessagesCache,
+                        isCloudRequest = false,
                         onToolExecuting = { status ->
                             _uiState.update { it.copy(advisorThinkingStatus = status) }
                         }

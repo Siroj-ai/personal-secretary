@@ -87,6 +87,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         createEmailAlertsTable(db)
         createWorkProjectsTable(db)
         createWorkDocumentsTable(db)
+        createWhatsAppMessagesTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -107,6 +108,28 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             createWorkProjectsTable(db)
             createWorkDocumentsTable(db)
         }
+        if (oldVersion < 7) {
+            createWhatsAppMessagesTable(db)
+        }
+    }
+
+    private fun createWhatsAppMessagesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS whatsapp_messages (
+                id TEXT PRIMARY KEY,
+                chat_title TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                message_text TEXT NOT NULL,
+                timestamp_millis INTEGER NOT NULL,
+                is_group INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                is_read INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_wa_ts ON whatsapp_messages(timestamp_millis DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_wa_chat ON whatsapp_messages(chat_title, timestamp_millis DESC)")
     }
 
     private fun createWorkProjectsTable(db: SQLiteDatabase) {
@@ -921,6 +944,100 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         getKv(KEY_LAST_WORK_SYNC_LABEL) ?: "Not synced yet"
     }
 
+    suspend fun saveLastImapSyncLabel(label: String) = withContext(Dispatchers.IO) {
+        putKv(KEY_LAST_IMAP_SYNC_LABEL, label)
+    }
+
+    suspend fun loadLastImapSyncLabel(): String = withContext(Dispatchers.IO) {
+        getKv(KEY_LAST_IMAP_SYNC_LABEL) ?: "Not synced yet"
+    }
+
+    suspend fun upsertWhatsAppMessages(messages: List<WhatsAppMessageItem>): Int = withContext(Dispatchers.IO) {
+        if (messages.isEmpty()) return@withContext 0
+        val db = writableDatabase
+        var inserted = 0
+        db.beginTransaction()
+        try {
+            for (msg in messages) {
+                val existingRead = db.rawQuery(
+                    "SELECT is_read FROM whatsapp_messages WHERE id = ?",
+                    arrayOf(msg.id)
+                ).use { c -> if (c.moveToFirst()) c.getInt(0) == 1 else null }
+                val finalRead = existingRead ?: msg.isRead
+                if (existingRead == null) inserted++
+                val cv = ContentValues().apply {
+                    put("id", msg.id)
+                    put("chat_title", msg.chatTitle.take(120))
+                    put("sender", msg.sender.take(120))
+                    put("message_text", msg.messageText.take(1500))
+                    put("timestamp_millis", msg.timestampMillis)
+                    put("is_group", if (msg.isGroup) 1 else 0)
+                    put("source", msg.source)
+                    put("is_read", if (finalRead) 1 else 0)
+                }
+                db.insertWithOnConflict("whatsapp_messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            // Keep up to 1,500 most recent WhatsApp messages locally so SQLite stays fast
+            db.execSQL(
+                """
+                DELETE FROM whatsapp_messages
+                WHERE id NOT IN (
+                    SELECT id FROM whatsapp_messages ORDER BY timestamp_millis DESC LIMIT 1500
+                )
+                """.trimIndent()
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        inserted
+    }
+
+    suspend fun loadWhatsAppMessages(limit: Int = 250): List<WhatsAppMessageItem> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<WhatsAppMessageItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, chat_title, sender, message_text, timestamp_millis, is_group, source, is_read
+            FROM whatsapp_messages
+            ORDER BY timestamp_millis DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.coerceIn(1, 1500).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += WhatsAppMessageItem(
+                    id = c.getString(0),
+                    chatTitle = c.getString(1),
+                    sender = c.getString(2),
+                    messageText = c.getString(3),
+                    timestampMillis = c.getLong(4),
+                    isGroup = c.getInt(5) == 1,
+                    source = c.getString(6),
+                    isRead = c.getInt(7) == 1
+                )
+            }
+        }
+        out
+    }
+
+    suspend fun markWhatsAppRead(id: String) = withContext(Dispatchers.IO) {
+        val cv = ContentValues().apply { put("is_read", 1) }
+        writableDatabase.update("whatsapp_messages", cv, "id = ?", arrayOf(id))
+    }
+
+    suspend fun markAllWhatsAppRead() = withContext(Dispatchers.IO) {
+        val cv = ContentValues().apply { put("is_read", 1) }
+        writableDatabase.update("whatsapp_messages", cv, null, null)
+    }
+
+    suspend fun deleteWhatsAppMessage(id: String) = withContext(Dispatchers.IO) {
+        writableDatabase.delete("whatsapp_messages", "id = ?", arrayOf(id))
+    }
+
+    suspend fun clearWhatsAppMessages() = withContext(Dispatchers.IO) {
+        writableDatabase.delete("whatsapp_messages", null, null)
+    }
+
     suspend fun clearChatHistory() = withContext(Dispatchers.IO) {
         writableDatabase.delete("chat_messages", null, null)
     }
@@ -988,7 +1105,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "personal_secretary.db"
-        private const val DB_VERSION = 6
+        private const val DB_VERSION = 7
         private const val KEY_PROFILE = "profile_v1"
         private const val KEY_SSF = "ssf_v1"
         private const val KEY_EARNINGS = "earnings_v1"
@@ -1001,5 +1118,6 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         private const val KEY_MARKET_SNAPSHOT = "nepal_market_v1"
         private const val KEY_LAST_DAYBOOK_SYNC_MS = "last_daybook_sync_ms_v1"
         private const val KEY_LAST_WORK_SYNC_LABEL = "last_work_sync_label_v1"
+        private const val KEY_LAST_IMAP_SYNC_LABEL = "last_imap_sync_label_v1"
     }
 }

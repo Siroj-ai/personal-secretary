@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -119,7 +120,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleNotificationNavigationIntent(intent: Intent?) {
-        val target = intent?.getStringExtra(EXTRA_OPEN_TAB)?.trim()
+        if (intent == null) return
+        if (intent.action == Intent.ACTION_SEND) {
+            val sharedUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (sharedUri != null) {
+                viewModel.importWhatsAppExportUri(sharedUri)
+                _requestedTab.value = TAB_INBOX
+                return
+            }
+        }
+        val target = intent.getStringExtra(EXTRA_OPEN_TAB)?.trim()
         if (!target.isNullOrEmpty()) {
             _requestedTab.value = target
         }
@@ -129,6 +144,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_TAB = "extra_open_tab"
         const val TAB_BRIEFING = "briefing"
         const val TAB_SCHEDULE = "schedule"
+        const val TAB_INBOX = "inbox"
         const val TAB_FINANCES = "finances"
         const val TAB_HEALTH = "health"
     }
@@ -205,6 +221,10 @@ private fun PersonalSecretaryAppRoot(
                 workSubTab = WorkHubSubTab.SCHEDULE
                 currentTab = TopDestination.WORK
             }
+            MainActivity.TAB_INBOX -> {
+                workSubTab = WorkHubSubTab.INBOX
+                currentTab = TopDestination.WORK
+            }
             MainActivity.TAB_FINANCES -> currentTab = TopDestination.FINANCES
             MainActivity.TAB_HEALTH -> {
                 healthSubTab = HubSubTab.STEPS
@@ -237,6 +257,12 @@ private fun PersonalSecretaryAppRoot(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) viewModel.importCsvOrTsvFile(uri)
+    }
+
+    val whatsappExportPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importWhatsAppExportUri(uri)
     }
 
     val modelPickerLauncher = rememberLauncherForActivityResult(
@@ -329,6 +355,12 @@ private fun PersonalSecretaryAppRoot(
                     emailAlerts = uiState.emailAlerts,
                     workProjects = uiState.workProjects,
                     workDocuments = uiState.workDocuments,
+                    whatsappMessages = uiState.whatsappMessages,
+                    whatsappCaptureEnabled = uiState.profile.whatsappCaptureEnabled,
+                    imapConfigured = uiState.profile.imapHost.isNotBlank() &&
+                        uiState.profile.imapUsername.isNotBlank() &&
+                        uiState.profile.imapPassword.isNotBlank(),
+                    isSyncingImap = uiState.isSyncingImap,
                     currencySymbol = uiState.profile.currencySymbol,
                     isSyncingWork = uiState.isSyncingWork,
                     workWorkspaceConfigured = uiState.profile.workWorkspaceUrl.trim().startsWith("https://"),
@@ -351,12 +383,22 @@ private fun PersonalSecretaryAppRoot(
                     onRefreshSchedule = {
                         viewModel.refreshScheduleAndCalendar()
                         viewModel.refreshEmailInbox()
+                        viewModel.refreshWhatsAppInbox()
                     },
+                    onSyncImapNow = { viewModel.syncImapEmails(silent = false) },
                     onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
                     onOpenWorkWorkspaceSetup = {
                         healthSubTab = HubSubTab.SETUP
                         currentTab = TopDestination.HEALTH_SETUP
                     },
+                    onImportWhatsAppExport = {
+                        whatsappExportPickerLauncher.launch(arrayOf("text/plain", "application/zip", "*/*"))
+                    },
+                    onMarkWhatsAppRead = { viewModel.markWhatsAppRead(it) },
+                    onMarkAllWhatsAppRead = { viewModel.markAllWhatsAppRead() },
+                    onConvertWhatsAppToTask = { viewModel.convertWhatsAppToTask(it) },
+                    onDeleteWhatsAppMessage = { viewModel.deleteWhatsAppMessage(it) },
+                    onClearWhatsAppMessages = { viewModel.clearWhatsAppMessages() },
                     onUpsertWorkProject = { viewModel.upsertWorkProject(it) },
                     onDeleteWorkProject = { viewModel.deleteWorkProject(it) },
                     onAskClaraAboutWork = { prompt ->
@@ -486,6 +528,9 @@ private fun PersonalSecretaryAppRoot(
                     statusToast = uiState.statusToast,
                     isSyncingWork = uiState.isSyncingWork,
                     lastWorkSyncLabel = uiState.snapshot.workPortfolio.lastWorkspaceSyncLabel,
+                    isSyncingImap = uiState.isSyncingImap,
+                    isTestingImap = uiState.isTestingImap,
+                    lastImapSyncLabel = uiState.snapshot.lastImapSyncLabel,
                     onRequestHealthConnectPermissions = {
                         if (uiState.stepPermissions.healthConnectAvailable) {
                             runCatching {
@@ -517,6 +562,13 @@ private fun PersonalSecretaryAppRoot(
                     onSaveProfile = { viewModel.updateProfile(it) },
                     onSyncDayBook = { viewModel.syncDayBook() },
                     onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
+                    onTestImapConnection = { host, port, user, pass, folder ->
+                        viewModel.testImapConnection(host, port, user, pass, folder)
+                    },
+                    onSyncImapNow = { viewModel.syncImapEmails(silent = false) },
+                    onImportWhatsAppExport = {
+                        whatsappExportPickerLauncher.launch(arrayOf("text/plain", "application/zip", "*/*"))
+                    },
                     onImportCsvPicker = {
                         csvPickerLauncher.launch(arrayOf("text/*", "application/json", "*/*"))
                     },

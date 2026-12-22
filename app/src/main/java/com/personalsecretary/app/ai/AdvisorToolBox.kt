@@ -11,6 +11,7 @@ import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SsfLoanPayoffPlanner
 import com.personalsecretary.app.data.TransactionRecord
+import com.personalsecretary.app.data.WhatsAppMessageItem
 import com.personalsecretary.app.data.WorkDocumentSummary
 import com.personalsecretary.app.data.WorkProject
 import com.personalsecretary.app.data.WorkProjectStatus
@@ -129,6 +130,8 @@ class AdvisorToolBox(
     private val actionDelegate: AdvisorActionDelegate? = null,
     private val workProjects: List<WorkProject> = snapshot.activeProjects,
     private val workDocuments: List<WorkDocumentSummary> = snapshot.recentWorkDocs,
+    private val whatsappMessages: List<WhatsAppMessageItem> = snapshot.recentWhatsAppMessages,
+    private val isCloudRequest: Boolean = false,
     private val onToolExecuting: (String) -> Unit = {}
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -243,6 +246,27 @@ class AdvisorToolBox(
                             }
                         }
                     }
+                    TOOL_SEARCH_WHATSAPP_CHATS -> {
+                        val blocked = obj.str("privacy_note")
+                        if (blocked != null) {
+                            appendLine("• $blocked")
+                        } else {
+                            val msgs = obj["messages"] as? JsonArray
+                            if (msgs.isNullOrEmpty()) {
+                                appendLine("• No matching WhatsApp messages found.")
+                            } else {
+                                msgs.take(8).forEach { el ->
+                                    val m = el as? JsonObject ?: return@forEach
+                                    val chat = m.str("chat") ?: ""
+                                    val sender = m.str("sender") ?: ""
+                                    val body = m.str("text") ?: ""
+                                    val time = m.str("time") ?: ""
+                                    val who = if (sender.isNotBlank() && !sender.equals(chat, ignoreCase = true)) "$chat ($sender)" else chat
+                                    appendLine("• [$time] $who: $body")
+                                }
+                            }
+                        }
+                    }
                     else -> {
                         val msg = obj.str("message") ?: obj.str("status") ?: obj.str("error")
                         if (msg != null) {
@@ -309,6 +333,7 @@ class AdvisorToolBox(
                 TOOL_GET_NEPAL_MARKET_RADAR -> runGetNepalMarketRadar()
                 TOOL_GET_WORK_PROJECTS -> runGetWorkProjects(args)
                 TOOL_SEARCH_WORK_DOCUMENTS -> runSearchWorkDocuments(args)
+                TOOL_SEARCH_WHATSAPP_CHATS -> runSearchWhatsAppChats(args)
                 TOOL_UPSERT_WORK_PROJECT -> runUpsertWorkProject(args)
                 TOOL_CREATE_TASK_REMINDER -> runCreateTaskReminder(args)
                 TOOL_COMPLETE_TASK -> runCompleteTask(args)
@@ -803,21 +828,28 @@ class AdvisorToolBox(
                 }
             })
             if (includeEmails) {
-                put("unread_emails_count", snapshot.unreadEmailsCount)
-                put("urgent_emails_count", snapshot.urgentEmailsCount)
-                val emailPool = if (unreadOnly) snapshot.recentEmails.filter { !it.isRead } else snapshot.recentEmails
-                put("recent_emails", buildJsonArray {
-                    emailPool.take(8).forEach { m ->
-                        add(buildJsonObject {
-                            put("sender", m.sender)
-                            put("subject", m.subject)
-                            put("tag", m.tag.label)
-                            put("unread", !m.isRead)
-                            put("urgent", m.isUrgent)
-                            put("received", Instant.ofEpochMilli(m.receivedAtMillis).atZone(zone).format(dtFmt))
-                        })
-                    }
-                })
+                if (isCloudRequest && !profile.allowCloudReadEmail) {
+                    put("emails_privacy_blocked", true)
+                    put("emails_privacy_note", "Email reading for Cloud AI is disabled in Secretary Setup.")
+                } else {
+                    put("unread_emails_count", snapshot.unreadEmailsCount)
+                    put("urgent_emails_count", snapshot.urgentEmailsCount)
+                    val emailPool = if (unreadOnly) snapshot.recentEmails.filter { !it.isRead } else snapshot.recentEmails
+                    put("recent_emails", buildJsonArray {
+                        emailPool.take(10).forEach { m ->
+                            add(buildJsonObject {
+                                put("sender", m.sender)
+                                put("subject", m.subject)
+                                put("tag", m.tag.label)
+                                put("unread", !m.isRead)
+                                put("urgent", m.isUrgent)
+                                put("source", m.appLabel)
+                                put("received", Instant.ofEpochMilli(m.receivedAtMillis).atZone(zone).format(dtFmt))
+                                if (m.snippet.isNotBlank()) put("snippet", m.snippet.take(220))
+                            })
+                        }
+                    })
+                }
             }
         }
     }
@@ -871,6 +903,18 @@ class AdvisorToolBox(
             ?: return buildJsonObject { put("error", "Direct SQL execution is not available in this context.") }
         val sql = args.str("sql")
             ?: return buildJsonObject { put("error", "Parameter 'sql' is required.") }
+        if (isCloudRequest && !profile.allowCloudReadEmail && sql.contains("email_alerts", ignoreCase = true)) {
+            return buildJsonObject {
+                put("privacy_blocked", true)
+                put("error", "Email queries by Cloud AI are disabled in Secretary Setup.")
+            }
+        }
+        if (isCloudRequest && !profile.allowCloudReadWhatsApp && sql.contains("whatsapp_messages", ignoreCase = true)) {
+            return buildJsonObject {
+                put("privacy_blocked", true)
+                put("error", "WhatsApp queries by Cloud AI are disabled in Secretary Setup.")
+            }
+        }
         val maxRows = (args.intVal("max_rows") ?: 30).coerceIn(1, 50)
         return delegate.runReadOnlySql(sql, maxRows).fold(
             onSuccess = { table ->
@@ -1095,6 +1139,57 @@ class AdvisorToolBox(
         }
     }
 
+    private fun runSearchWhatsAppChats(args: JsonObject): JsonObject {
+        if (isCloudRequest && !profile.allowCloudReadWhatsApp) {
+            return buildJsonObject {
+                put("privacy_blocked", true)
+                put("privacy_note", "WhatsApp chat access for Cloud AI is disabled in Secretary Setup. Enable 'Allow Cloud AI to read WhatsApp' or use local Gemma.")
+            }
+        }
+        val query = args.str("query")?.lowercase(Locale.US)
+        val chatFilter = args.str("chat_name")?.lowercase(Locale.US)
+        val unreadOnly = args.boolVal("unread_only", default = false)
+        val limit = (args.intVal("limit") ?: 15).coerceIn(1, 30)
+
+        val dtFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+        val zone = ZoneId.systemDefault()
+
+        val matched = whatsappMessages
+            .sortedByDescending { it.timestampMillis }
+            .filter { m ->
+                val okUnread = !unreadOnly || !m.isRead
+                val okChat = chatFilter == null ||
+                    m.chatTitle.contains(chatFilter, ignoreCase = true) ||
+                    m.sender.contains(chatFilter, ignoreCase = true)
+                val okQuery = query == null ||
+                    m.messageText.contains(query, ignoreCase = true) ||
+                    m.chatTitle.contains(query, ignoreCase = true) ||
+                    m.sender.contains(query, ignoreCase = true)
+                okUnread && okChat && okQuery
+            }
+            .take(limit)
+
+        return buildJsonObject {
+            put("total_stored_messages", whatsappMessages.size)
+            put("active_chats_count", snapshot.activeWhatsAppChatsCount)
+            put("unread_count", snapshot.unreadWhatsAppCount)
+            put("matched_count", matched.size)
+            put("messages", buildJsonArray {
+                matched.forEach { m ->
+                    add(buildJsonObject {
+                        put("chat", m.chatTitle)
+                        put("sender", m.sender)
+                        put("is_group", m.isGroup)
+                        put("source", m.source)
+                        put("unread", !m.isRead)
+                        put("time", Instant.ofEpochMilli(m.timestampMillis).atZone(zone).format(dtFmt))
+                        put("text", m.messageText.take(360))
+                    })
+                }
+            })
+        }
+    }
+
     private fun runUpsertWorkProject(args: JsonObject): JsonObject {
         val delegate = actionDelegate
             ?: return buildJsonObject { put("error", "Work project updates are unavailable in this context.") }
@@ -1129,6 +1224,7 @@ class AdvisorToolBox(
         const val TOOL_GET_NEPAL_MARKET_RADAR = "get_nepal_market_radar"
         const val TOOL_GET_WORK_PROJECTS = "get_work_projects"
         const val TOOL_SEARCH_WORK_DOCUMENTS = "search_work_documents"
+        const val TOOL_SEARCH_WHATSAPP_CHATS = "search_whatsapp_chats"
         const val TOOL_UPSERT_WORK_PROJECT = "upsert_work_project"
         const val TOOL_CREATE_TASK_REMINDER = "create_task_reminder"
         const val TOOL_COMPLETE_TASK = "complete_task"
@@ -1207,12 +1303,23 @@ class AdvisorToolBox(
             ),
             AdvisorToolSpec(
                 name = TOOL_RUN_SQL_QUERY,
-                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions, project margins). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read), work_projects(id, name, client_or_org, category, status, completion_pct, pending_items, estimated_revenue, direct_cost, net_profit, margin_pct, start_date_iso, due_date_iso, notes), work_documents(id, title, mime_type, folder_name, last_modified_iso, snippet, linked_project_name). Filter out date_iso='0000-00-00' in financial queries.",
+                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions, project margins, comms). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read), whatsapp_messages(chat_title, sender, message_text, timestamp_millis, is_group, source, is_read), work_projects(id, name, client_or_org, category, status, completion_pct, pending_items, estimated_revenue, direct_cost, net_profit, margin_pct, start_date_iso, due_date_iso, notes), work_documents(id, title, mime_type, folder_name, last_modified_iso, snippet, linked_project_name). Filter out date_iso='0000-00-00' in financial queries.",
                 friendlyStatus = "Running SQLite analytics query...",
                 requiresActionDelegate = true,
                 params = listOf(
                     AdvisorToolParamSpec("sql", "string", "Single read-only SQLite SELECT (or WITH ... SELECT) statement.", required = true),
                     AdvisorToolParamSpec("max_rows", "integer", "Optional row cap (1 to 50). Default 30.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_SEARCH_WHATSAPP_CHATS,
+                description = "Search captured live WhatsApp messages and imported WhatsApp Export Chat histories by keyword, contact/group name, or unread status to summarize discussions, promises, client follow-ups, or personal context.",
+                friendlyStatus = "Reading WhatsApp chat context...",
+                params = listOf(
+                    AdvisorToolParamSpec("query", "string", "Optional keyword or topic to search inside WhatsApp messages."),
+                    AdvisorToolParamSpec("chat_name", "string", "Optional contact or group name filter."),
+                    AdvisorToolParamSpec("unread_only", "boolean", "When true, return only unread WhatsApp messages. Default false."),
+                    AdvisorToolParamSpec("limit", "integer", "Max messages to return (1 to 30). Default 15.")
                 )
             ),
             AdvisorToolSpec(

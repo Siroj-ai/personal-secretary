@@ -156,7 +156,7 @@ fun WorkProjectsContent(
                         .padding(end = 10.dp)
                 ) {
                     Text(
-                        text = "Work & Projects",
+                        text = "Projects",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = TextPrimary,
@@ -294,7 +294,7 @@ fun WorkProjectsContent(
                 ) {
                     Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = AccentGold, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Ask Advisor: Projects, Margins & Priorities", color = AccentGold)
+                    Text("Ask Advisor: Projects & Margins", color = AccentGold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -647,7 +647,7 @@ private fun WorkProjectCard(
             trackColor = CardBorder
         )
 
-        // Financial Strip: Revenue / Cost / Profit / Margin %
+        // Financial Strip: 2-row layout so large Rs. amounts never collide horizontally
         if (project.estimatedRevenue > 0.0 || project.directCost > 0.0) {
             Spacer(Modifier.height(10.dp))
             Surface(
@@ -656,37 +656,71 @@ private fun WorkProjectCard(
                 border = BorderStroke(1.dp, CardBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Column {
-                        Text("Revenue", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        Text(
-                            ExecutiveAnalyticsEngine.formatMoney(currencySymbol, project.estimatedRevenue),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Medium
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Revenue", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            Text(
+                                text = ExecutiveAnalyticsEngine.formatMoney(currencySymbol, project.estimatedRevenue),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.End
+                        ) {
+                            Text("Cost", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            Text(
+                                text = ExecutiveAnalyticsEngine.formatMoney(currencySymbol, project.directCost),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                    Column {
-                        Text("Cost", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        Text(
-                            ExecutiveAnalyticsEngine.formatMoney(currencySymbol, project.directCost),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TextSecondary
-                        )
-                    }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text("Profit / Margin", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                        Text(
-                            text = "${ExecutiveAnalyticsEngine.formatSignedMoney(currencySymbol, project.netProfit)} (${String.format(Locale.US, "%.1f%%", project.marginPercent)})",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = marginColor,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    HorizontalDivider(color = CardBorder.copy(alpha = 0.6f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Net Profit", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            Text(
+                                text = ExecutiveAnalyticsEngine.formatSignedMoney(currencySymbol, project.netProfit),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = marginColor,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.End
+                        ) {
+                            Text("Gross Margin", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                            Text(
+                                text = String.format(Locale.US, "%.1f%%", project.marginPercent),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = marginColor,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -971,7 +1005,7 @@ private fun WorkProjectEditorDialog(
                     OutlinedTextField(
                         value = costText,
                         onValueChange = { costText = it },
-                        label = { Text("Direct Cost ($currencySymbol)") },
+                        label = { Text("Cost ($currencySymbol)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
                         modifier = Modifier.weight(1f)

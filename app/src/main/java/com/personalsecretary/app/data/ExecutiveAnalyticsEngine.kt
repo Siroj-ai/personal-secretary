@@ -33,6 +33,8 @@ object ExecutiveAnalyticsEngine {
         workProjects: List<WorkProject> = emptyList(),
         workDocuments: List<WorkDocumentSummary> = emptyList(),
         lastWorkSyncLabel: String = "Not synced yet",
+        whatsappMessages: List<WhatsAppMessageItem> = emptyList(),
+        lastImapSyncLabel: String = "Not synced yet",
         nowMillis: Long = System.currentTimeMillis()
     ): ExecutiveSnapshot {
         val todayIso = today.format(isoFmt)
@@ -271,6 +273,9 @@ object ExecutiveAnalyticsEngine {
         val recentEmails = emailAlerts.sortedByDescending { it.receivedAtMillis }.take(40)
         val unreadEmailsCount = recentEmails.count { !it.isRead }
         val urgentEmailsCount = recentEmails.count { !it.isRead && it.isUrgent }
+        val recentWhatsApp = whatsappMessages.sortedByDescending { it.timestampMillis }.take(80)
+        val unreadWhatsAppCount = recentWhatsApp.count { !it.isRead }
+        val activeWhatsAppChatsCount = whatsappMessages.map { it.chatTitle.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct().size
 
         val workPortfolio = computeWorkPortfolio(
             projects = workProjects,
@@ -366,6 +371,10 @@ object ExecutiveAnalyticsEngine {
             recentEmails = recentEmails,
             unreadEmailsCount = unreadEmailsCount,
             urgentEmailsCount = urgentEmailsCount,
+            recentWhatsAppMessages = recentWhatsApp,
+            unreadWhatsAppCount = unreadWhatsAppCount,
+            activeWhatsAppChatsCount = activeWhatsAppChatsCount,
+            lastImapSyncLabel = lastImapSyncLabel,
             workPortfolio = workPortfolio,
             activeProjects = workProjects,
             recentWorkDocs = workDocuments.take(25),
@@ -1122,6 +1131,17 @@ object ExecutiveAnalyticsEngine {
                 }
             }
         }
+
+        if (snapshot.recentWhatsAppMessages.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("[8. RECENT WHATSAPP CHATS (${snapshot.activeWhatsAppChatsCount} chats, ${snapshot.unreadWhatsAppCount} unread)]")
+            snapshot.recentWhatsAppMessages.take(8).forEach { wa ->
+                val who = if (wa.isGroup && !wa.sender.equals(wa.chatTitle, ignoreCase = true)) {
+                    "${wa.chatTitle}/${wa.sender}"
+                } else wa.chatTitle
+                sb.appendLine("  * [${formatMillisDateTime(wa.timestampMillis)}] ${who.take(36)}: ${wa.messageText.take(90)}")
+            }
+        }
         return sb.toString()
     }
 
@@ -1850,6 +1870,21 @@ object ExecutiveAnalyticsEngine {
                         appendLine("$label Spending Breakdown (${formatMoney(c, totalDebit)} spent${if (totalCredit > 0) " · ${formatMoney(c, totalCredit)} received" else ""}):")
                         append(lines)
                         if (clarifyNote.isNotEmpty()) append(clarifyNote)
+                    }.trim()
+                }
+            }
+            q.contains("whatsapp") || q.contains("wa chat") || q.contains("whats app") -> {
+                if (snapshot.recentWhatsAppMessages.isEmpty()) {
+                    "No WhatsApp messages are captured yet. Enable Notification Access (and Live WhatsApp Capture in Setup) or import an exported WhatsApp .txt/.zip chat in Work → Inbox → WhatsApp."
+                } else {
+                    buildString {
+                        appendLine("WhatsApp Summary (${snapshot.activeWhatsAppChatsCount} chats · ${snapshot.unreadWhatsAppCount} unread):")
+                        snapshot.recentWhatsAppMessages.take(10).forEach { wa ->
+                            val who = if (wa.isGroup && !wa.sender.equals(wa.chatTitle, ignoreCase = true)) {
+                                "${wa.chatTitle} (${wa.sender})"
+                            } else wa.chatTitle
+                            appendLine("• [${formatMillisDateTime(wa.timestampMillis)}] $who: ${wa.messageText.take(140)}")
+                        }
                     }.trim()
                 }
             }

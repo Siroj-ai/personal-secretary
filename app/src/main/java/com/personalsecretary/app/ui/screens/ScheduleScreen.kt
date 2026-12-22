@@ -66,6 +66,7 @@ import com.personalsecretary.app.data.SecretaryTask
 import com.personalsecretary.app.data.TaskCategory
 import com.personalsecretary.app.data.TaskPriority
 import com.personalsecretary.app.data.TaskRecurrence
+import com.personalsecretary.app.data.WhatsAppMessageItem
 import com.personalsecretary.app.data.WorkDocumentSummary
 import com.personalsecretary.app.data.WorkProject
 import com.personalsecretary.app.schedule.TaskDueDateInput
@@ -98,6 +99,10 @@ fun ScheduleScreen(
     emailAlerts: List<EmailAlertItem>,
     workProjects: List<WorkProject> = emptyList(),
     workDocuments: List<WorkDocumentSummary> = emptyList(),
+    whatsappMessages: List<WhatsAppMessageItem> = emptyList(),
+    whatsappCaptureEnabled: Boolean = true,
+    imapConfigured: Boolean = false,
+    isSyncingImap: Boolean = false,
     currencySymbol: String = "Rs.",
     isSyncingWork: Boolean = false,
     workWorkspaceConfigured: Boolean = false,
@@ -110,8 +115,15 @@ fun ScheduleScreen(
     onOpenNotificationAccessSettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
     onRefreshSchedule: () -> Unit,
+    onSyncImapNow: () -> Unit = {},
     onSyncWorkWorkspace: () -> Unit = {},
     onOpenWorkWorkspaceSetup: () -> Unit = {},
+    onImportWhatsAppExport: () -> Unit = {},
+    onMarkWhatsAppRead: (String) -> Unit = {},
+    onMarkAllWhatsAppRead: () -> Unit = {},
+    onConvertWhatsAppToTask: (WhatsAppMessageItem) -> Unit = {},
+    onDeleteWhatsAppMessage: (String) -> Unit = {},
+    onClearWhatsAppMessages: () -> Unit = {},
     onUpsertWorkProject: (WorkProject) -> Unit = {},
     onDeleteWorkProject: (String) -> Unit = {},
     onAskClaraAboutWork: (String) -> Unit = {},
@@ -136,6 +148,7 @@ fun ScheduleScreen(
 ) {
     var filter by remember { mutableStateOf("OPEN") } // OPEN, TODAY, WORK, FINANCE, DONE
     var emailFilter by remember { mutableStateOf("ALL") } // ALL, UNREAD, WORK, BILL, MEETING
+    var inboxChannel by remember { mutableStateOf("EMAIL") } // EMAIL, WHATSAPP
     var showAddDialog by remember { mutableStateOf(false) }
     var presetTitle by remember { mutableStateOf("") }
     var presetCategory by remember { mutableStateOf(TaskCategory.WORK) }
@@ -190,7 +203,8 @@ fun ScheduleScreen(
                 onClick = { onSelectSubTab(WorkHubSubTab.SCHEDULE) },
                 text = { Text("Schedule", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
             )
-            val unreadBadge = if (snapshot.unreadEmailsCount > 0) " (${snapshot.unreadEmailsCount})" else ""
+            val totalUnreadComms = snapshot.unreadEmailsCount + snapshot.unreadWhatsAppCount
+            val unreadBadge = if (totalUnreadComms > 0) " ($totalUnreadComms)" else ""
             Tab(
                 selected = activeSubTab == WorkHubSubTab.INBOX,
                 onClick = { onSelectSubTab(WorkHubSubTab.INBOX) },
@@ -217,6 +231,53 @@ fun ScheduleScreen(
         }
 
         if (activeSubTab == WorkHubSubTab.INBOX) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = inboxChannel == "EMAIL",
+                    onClick = { inboxChannel = "EMAIL" },
+                    label = {
+                        Text(
+                            text = "Email (${snapshot.unreadEmailsCount} unread)",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                )
+                FilterChip(
+                    selected = inboxChannel == "WHATSAPP",
+                    onClick = { inboxChannel = "WHATSAPP" },
+                    label = {
+                        Text(
+                            text = "WhatsApp (${whatsappMessages.size})",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                )
+            }
+            if (inboxChannel == "WHATSAPP") {
+                WhatsAppInboxSection(
+                    messages = whatsappMessages,
+                    unreadCount = snapshot.unreadWhatsAppCount,
+                    activeChatsCount = snapshot.activeWhatsAppChatsCount,
+                    notificationAccessGranted = notificationAccessGranted,
+                    whatsappCaptureEnabled = whatsappCaptureEnabled,
+                    statusToast = statusToast,
+                    onOpenNotificationAccessSettings = onOpenNotificationAccessSettings,
+                    onOpenSetup = onOpenWorkWorkspaceSetup,
+                    onImportWhatsAppExport = onImportWhatsAppExport,
+                    onMarkRead = onMarkWhatsAppRead,
+                    onMarkAllRead = onMarkAllWhatsAppRead,
+                    onConvertToTask = onConvertWhatsAppToTask,
+                    onDelete = onDeleteWhatsAppMessage,
+                    onClearAll = onClearWhatsAppMessages,
+                    onAskClaraAboutWhatsApp = onAskClaraAboutWork
+                )
+                return@Column
+            }
             EmailInboxContent(
                 emails = filteredEmails,
                 totalCount = emailAlerts.size,
@@ -225,9 +286,14 @@ fun ScheduleScreen(
                 emailFilter = emailFilter,
                 onSelectFilter = { emailFilter = it },
                 notificationAccessGranted = notificationAccessGranted,
+                imapConfigured = imapConfigured,
+                isSyncingImap = isSyncingImap,
+                lastImapSyncLabel = snapshot.lastImapSyncLabel,
                 statusToast = statusToast,
                 onOpenNotificationAccessSettings = onOpenNotificationAccessSettings,
                 onOpenAppInfoSettings = onOpenAppInfoSettings,
+                onOpenImapSetup = onOpenWorkWorkspaceSetup,
+                onSyncImapNow = onSyncImapNow,
                 onRefresh = onRefreshSchedule,
                 onMarkRead = onMarkEmailRead,
                 onMarkAllRead = onMarkAllEmailsRead,
@@ -858,9 +924,14 @@ private fun EmailInboxContent(
     emailFilter: String,
     onSelectFilter: (String) -> Unit,
     notificationAccessGranted: Boolean,
+    imapConfigured: Boolean,
+    isSyncingImap: Boolean,
+    lastImapSyncLabel: String,
     statusToast: String?,
     onOpenNotificationAccessSettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
+    onOpenImapSetup: () -> Unit,
+    onSyncImapNow: () -> Unit,
     onRefresh: () -> Unit,
     onMarkRead: (String) -> Unit,
     onMarkAllRead: () -> Unit,
@@ -897,14 +968,31 @@ private fun EmailInboxContent(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                OutlinedButton(
-                    onClick = onRefresh,
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.size(4.dp))
-                    Text("Refresh", maxLines = 1, softWrap = false)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { if (imapConfigured) onSyncImapNow() else onOpenImapSetup() },
+                        enabled = !isSyncingImap,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                isSyncingImap -> "Syncing..."
+                                imapConfigured -> "Sync IMAP"
+                                else -> "IMAP"
+                            },
+                            color = AccentGold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onRefresh,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                    }
                 }
             }
         }
@@ -980,7 +1068,7 @@ private fun EmailInboxContent(
                     }
                 } else {
                     Text(
-                        text = "Privacy Shield: Only allowlisted email apps (Gmail, Outlook, Edison Mail, etc.) are captured. OTPs, 2FA codes, SMS, and chat apps are automatically ignored.",
+                        text = "Privacy Shield: Captures allowlisted email apps, WhatsApp (when enabled in Setup), and read-only TLS IMAP ($lastImapSyncLabel). OTPs, 2FA codes, and SMS are automatically filtered out.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )

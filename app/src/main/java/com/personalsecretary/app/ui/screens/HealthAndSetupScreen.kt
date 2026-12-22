@@ -38,6 +38,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -51,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -112,6 +114,9 @@ fun HealthAndSetupScreen(
     statusToast: String?,
     isSyncingWork: Boolean = false,
     lastWorkSyncLabel: String = "Not synced yet",
+    isSyncingImap: Boolean = false,
+    isTestingImap: Boolean = false,
+    lastImapSyncLabel: String = "Not synced yet",
     onRequestHealthConnectPermissions: () -> Unit,
     onRequestActivityRecognition: () -> Unit,
     onOpenColorOsBatterySettings: () -> Unit,
@@ -121,6 +126,9 @@ fun HealthAndSetupScreen(
     onSaveProfile: (SecretaryProfile) -> Unit,
     onSyncDayBook: () -> Unit,
     onSyncWorkWorkspace: () -> Unit = {},
+    onTestImapConnection: (String, Int, String, String, String) -> Unit = { _, _, _, _, _ -> },
+    onSyncImapNow: () -> Unit = {},
+    onImportWhatsAppExport: () -> Unit = {},
     onImportCsvPicker: () -> Unit,
     onPickLiteRtModel: () -> Unit,
     onScanModels: () -> Unit,
@@ -198,9 +206,15 @@ fun HealthAndSetupScreen(
                 otaState = otaState,
                 isSyncingWork = isSyncingWork,
                 lastWorkSyncLabel = lastWorkSyncLabel,
+                isSyncingImap = isSyncingImap,
+                isTestingImap = isTestingImap,
+                lastImapSyncLabel = lastImapSyncLabel,
                 onSaveProfile = onSaveProfile,
                 onSyncDayBook = onSyncDayBook,
                 onSyncWorkWorkspace = onSyncWorkWorkspace,
+                onTestImapConnection = onTestImapConnection,
+                onSyncImapNow = onSyncImapNow,
+                onImportWhatsAppExport = onImportWhatsAppExport,
                 onImportCsvPicker = onImportCsvPicker,
                 onPickLiteRtModel = onPickLiteRtModel,
                 onScanModels = onScanModels,
@@ -237,9 +251,15 @@ private fun SecretarySetupTabContent(
     otaState: OtaUpdateState,
     isSyncingWork: Boolean,
     lastWorkSyncLabel: String,
+    isSyncingImap: Boolean,
+    isTestingImap: Boolean,
+    lastImapSyncLabel: String,
     onSaveProfile: (SecretaryProfile) -> Unit,
     onSyncDayBook: () -> Unit,
     onSyncWorkWorkspace: () -> Unit,
+    onTestImapConnection: (String, Int, String, String, String) -> Unit,
+    onSyncImapNow: () -> Unit,
+    onImportWhatsAppExport: () -> Unit,
     onImportCsvPicker: () -> Unit,
     onPickLiteRtModel: () -> Unit,
     onScanModels: () -> Unit,
@@ -263,6 +283,13 @@ private fun SecretarySetupTabContent(
     var spreadsheetId by remember(profile.spreadsheetId) { mutableStateOf(profile.spreadsheetId) }
     var workWorkspaceUrl by remember(profile.workWorkspaceUrl) { mutableStateOf(profile.workWorkspaceUrl) }
     var workDriveFolderId by remember(profile.workDriveFolderId) { mutableStateOf(profile.workDriveFolderId) }
+    var whatsappIgnoredChats by remember(profile.whatsappIgnoredChats) { mutableStateOf(profile.whatsappIgnoredChats) }
+    var imapHost by remember(profile.imapHost) { mutableStateOf(profile.imapHost) }
+    var imapPort by remember(profile.imapPort) { mutableStateOf(profile.imapPort.toString()) }
+    var imapUsername by remember(profile.imapUsername) { mutableStateOf(profile.imapUsername) }
+    var imapPassword by remember(profile.imapPassword) { mutableStateOf(profile.imapPassword) }
+    var imapFolder by remember(profile.imapFolder) { mutableStateOf(profile.imapFolder.ifBlank { "INBOX" }) }
+    var showImapPassword by remember { mutableStateOf(false) }
     var monthlyBudget by remember(profile.monthlySpendBudget) { mutableStateOf(profile.monthlySpendBudget.toInt().toString()) }
     var dailyStepGoal by remember(profile.dailyStepGoal) { mutableStateOf(profile.dailyStepGoal.toString()) }
     var financialGoals by remember(profile.financialGoals) { mutableStateOf(profile.financialGoals) }
@@ -1044,6 +1071,214 @@ private fun SecretarySetupTabContent(
                     ) {
                         Text("Save Only")
                     }
+                }
+            }
+        }
+
+        // 3c. Company Email (IMAP), WhatsApp & Cloud Privacy Controls
+        item {
+            ExecutiveCard {
+                SectionHeader(
+                    title = "Company Email (IMAP), WhatsApp & Privacy",
+                    subtitle = "Read-only TLS IMAPS (port 993) + live WhatsApp capture & Export Chat importer"
+                )
+                Spacer(Modifier.height(10.dp))
+
+                // WhatsApp Controls
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Live WhatsApp Notification Capture", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                        Text("Stores incoming WhatsApp chats locally in SQLite (OTPs filtered)", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    }
+                    Switch(
+                        checked = profile.whatsappCaptureEnabled,
+                        onCheckedChange = { onSaveProfile(profile.copy(whatsappCaptureEnabled = it)) }
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = whatsappIgnoredChats,
+                    onValueChange = { whatsappIgnoredChats = it },
+                    label = { Text("Ignored WhatsApp Chats/Groups (comma-separated)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onSaveProfile(profile.copy(whatsappIgnoredChats = whatsappIgnoredChats.trim())) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Save Ignore List")
+                    }
+                    OutlinedButton(
+                        onClick = onImportWhatsAppExport,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Import Export")
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = CardBorder)
+                Spacer(Modifier.height(10.dp))
+
+                // Company IMAP Controls
+                Text(
+                    text = "Company / Custom Domain IMAP (Read-Only TLS)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = AccentGold
+                )
+                Text(
+                    text = "Last sync: $lastImapSyncLabel · Uses EXAMINE + BODY.PEEK (never marks mail read on server)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = imapHost,
+                        onValueChange = { imapHost = it },
+                        label = { Text("IMAP Host (e.g. mail.domain.com)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(2f)
+                    )
+                    OutlinedTextField(
+                        value = imapPort,
+                        onValueChange = { imapPort = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = imapUsername,
+                    onValueChange = { imapUsername = it },
+                    label = { Text("Email / Username") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = imapPassword,
+                    onValueChange = { imapPassword = it },
+                    label = { Text("Password or App Password") },
+                    visualTransformation = if (showImapPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { showImapPassword = !showImapPassword }) {
+                            Text(if (showImapPassword) "Hide" else "Show", style = MaterialTheme.typography.labelSmall)
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = imapFolder,
+                    onValueChange = { imapFolder = it },
+                    label = { Text("Folder (default INBOX)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val p = imapPort.toIntOrNull() ?: 993
+                            val f = imapFolder.trim().ifBlank { "INBOX" }
+                            onSaveProfile(
+                                profile.copy(
+                                    imapHost = imapHost.trim(),
+                                    imapPort = p,
+                                    imapUsername = imapUsername.trim(),
+                                    imapPassword = imapPassword,
+                                    imapFolder = f
+                                )
+                            )
+                            onTestImapConnection(imapHost.trim(), p, imapUsername.trim(), imapPassword, f)
+                        },
+                        enabled = !isTestingImap && !isSyncingImap,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (isTestingImap) "Testing..." else "Test IMAP")
+                    }
+                    Button(
+                        onClick = {
+                            val p = imapPort.toIntOrNull() ?: 993
+                            val f = imapFolder.trim().ifBlank { "INBOX" }
+                            onSaveProfile(
+                                profile.copy(
+                                    imapHost = imapHost.trim(),
+                                    imapPort = p,
+                                    imapUsername = imapUsername.trim(),
+                                    imapPassword = imapPassword,
+                                    imapFolder = f
+                                )
+                            )
+                            onSyncImapNow()
+                        },
+                        enabled = !isSyncingImap && !isTestingImap,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (isSyncingImap) "Syncing..." else "Save & Sync")
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = CardBorder)
+                Spacer(Modifier.height(10.dp))
+
+                // Cloud AI Privacy Toggles
+                Text(
+                    text = "Cloud AI Data Privacy Controls",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = EmeraldAccent
+                )
+                Text(
+                    text = "Control whether optional Cloud Gemini/OpenAI brains can read local Email or WhatsApp tools (offline local Gemma always stays on-device).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Allow Cloud AI to read Email", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                    Switch(
+                        checked = profile.allowCloudReadEmail,
+                        onCheckedChange = { onSaveProfile(profile.copy(allowCloudReadEmail = it)) }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Allow Cloud AI to read WhatsApp", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                    Switch(
+                        checked = profile.allowCloudReadWhatsApp,
+                        onCheckedChange = { onSaveProfile(profile.copy(allowCloudReadWhatsApp = it)) }
+                    )
                 }
             }
         }

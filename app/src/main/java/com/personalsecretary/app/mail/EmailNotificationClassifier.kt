@@ -121,6 +121,13 @@ object EmailNotificationClassifier {
         )
     }
 
+    internal fun isSensitiveOtpText(text: String): Boolean =
+        otpPrivacyRegex.containsMatchIn(text)
+
+    internal fun classifyEmailTag(lower: String): EmailAlertTag = classifyTag(lower)
+
+    internal fun detectEmailUrgency(lower: String, tag: EmailAlertTag): Boolean = detectUrgency(lower, tag)
+
     private fun classifyTag(lower: String): EmailAlertTag {
         return when {
             listOf(
