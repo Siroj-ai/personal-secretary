@@ -374,8 +374,83 @@ data class SecretaryProfile(
     val imapPassword: String = "",
     val imapFolder: String = "INBOX",
     val allowCloudReadEmail: Boolean = true,
-    val allowCloudReadWhatsApp: Boolean = true
+    val allowCloudReadWhatsApp: Boolean = true,
+    val dailySocialLimitMinutes: Int = 90,
+    val allowCloudReadDigitalHabits: Boolean = true
 )
+
+@Serializable
+enum class AppHabitCategory(val label: String) {
+    SOCIAL_VIDEO("Social & Video"),
+    BROWSING("Browsing"),
+    COMMUNICATION("Messaging"),
+    WORK_PRODUCTIVITY("Work & Docs"),
+    OTHER("Other")
+}
+
+@Serializable
+data class AppUsageDailyRecord(
+    val id: String,
+    val dateIso: String,
+    val packageName: String,
+    val appLabel: String,
+    val category: AppHabitCategory,
+    val foregroundMinutes: Int = 0,
+    val launchCount: Int = 0,
+    val lateNightMinutes: Int = 0,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class DigitalActivityItem(
+    val id: String,
+    val source: String, // "CHROME_HISTORY", "YOUTUBE_HISTORY", "SHARED_LINK"
+    val title: String,
+    val url: String = "",
+    val domainOrChannel: String = "",
+    val topicTag: String = "General",
+    val timestampMillis: Long = System.currentTimeMillis(),
+    val notes: String = ""
+)
+
+data class AppUsageAggregate(
+    val packageName: String,
+    val appLabel: String,
+    val category: AppHabitCategory,
+    val totalMinutes: Int,
+    val launchCount: Int,
+    val lateNightMinutes: Int
+)
+
+data class DomainTopicCount(
+    val label: String,
+    val count: Int,
+    val source: String = ""
+)
+
+data class DigitalHabitsSummary(
+    val hasUsagePermission: Boolean = false,
+    val todayTotalMinutes: Int = 0,
+    val todaySocialMinutes: Int = 0,
+    val todayWorkMinutes: Int = 0,
+    val todayBrowsingMinutes: Int = 0,
+    val todayCommunicationMinutes: Int = 0,
+    val todayLateNightMinutes: Int = 0,
+    val avgDailySocialMinutes7d: Int = 0,
+    val avgDailyWorkMinutes7d: Int = 0,
+    val totalLateNightMinutes7d: Int = 0,
+    val focusScorePct: Int = 0,
+    val topAppsToday: List<AppUsageAggregate> = emptyList(),
+    val topApps7d: List<AppUsageAggregate> = emptyList(),
+    val topDomainsOrChannels: List<DomainTopicCount> = emptyList(),
+    val topTopics: List<DomainTopicCount> = emptyList(),
+    val recentActivityItems: List<DigitalActivityItem> = emptyList(),
+    val totalStoredActivityItems: Int = 0,
+    val lastHabitsSyncLabel: String = "Not synced yet"
+) {
+    val hasAnyUsageData: Boolean
+        get() = todayTotalMinutes > 0 || topApps7d.isNotEmpty()
+}
 
 @Serializable
 data class WhatsAppMessageItem(
@@ -516,6 +591,7 @@ enum class InsightDomain {
     SCHEDULE,
     WORK,
     EMAIL,
+    HABITS,
     CROSS_DOMAIN
 }
 
@@ -626,5 +702,6 @@ data class ExecutiveSnapshot(
     val workPortfolio: WorkPortfolioSummary = WorkPortfolioSummary(),
     val activeProjects: List<WorkProject> = emptyList(),
     val recentWorkDocs: List<WorkDocumentSummary> = emptyList(),
+    val digitalHabits: DigitalHabitsSummary = DigitalHabitsSummary(),
     val insights: List<ExecutiveInsight> = emptyList()
 )

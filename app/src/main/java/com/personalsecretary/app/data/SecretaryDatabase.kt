@@ -88,6 +88,8 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         createWorkProjectsTable(db)
         createWorkDocumentsTable(db)
         createWhatsAppMessagesTable(db)
+        createAppUsageDailyTable(db)
+        createDigitalActivityItemsTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -111,6 +113,47 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 7) {
             createWhatsAppMessagesTable(db)
         }
+        if (oldVersion < 8) {
+            createAppUsageDailyTable(db)
+            createDigitalActivityItemsTable(db)
+        }
+    }
+
+    private fun createAppUsageDailyTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS app_usage_daily (
+                id TEXT PRIMARY KEY,
+                date_iso TEXT NOT NULL,
+                package_name TEXT NOT NULL,
+                app_label TEXT NOT NULL,
+                category TEXT NOT NULL,
+                foreground_minutes INTEGER NOT NULL,
+                launch_count INTEGER NOT NULL,
+                late_night_minutes INTEGER NOT NULL,
+                updated_at_millis INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_app_usage_date ON app_usage_daily(date_iso DESC, foreground_minutes DESC)")
+    }
+
+    private fun createDigitalActivityItemsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS digital_activity_items (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                domain_or_channel TEXT NOT NULL,
+                topic_tag TEXT NOT NULL,
+                timestamp_millis INTEGER NOT NULL,
+                notes TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_digital_activity_ts ON digital_activity_items(timestamp_millis DESC)")
     }
 
     private fun createWhatsAppMessagesTable(db: SQLiteDatabase) {
@@ -1038,6 +1081,145 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete("whatsapp_messages", null, null)
     }
 
+    suspend fun saveLastHabitsSyncLabel(label: String) = withContext(Dispatchers.IO) {
+        putKv(KEY_LAST_HABITS_SYNC_LABEL, label)
+    }
+
+    suspend fun loadLastHabitsSyncLabel(): String = withContext(Dispatchers.IO) {
+        getKv(KEY_LAST_HABITS_SYNC_LABEL) ?: "Not synced yet"
+    }
+
+    suspend fun upsertAppUsageDaily(records: List<AppUsageDailyRecord>, retentionStartIso: String? = null) = withContext(Dispatchers.IO) {
+        if (records.isEmpty()) return@withContext
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (rec in records) {
+                val cv = ContentValues().apply {
+                    put("id", rec.id)
+                    put("date_iso", rec.dateIso)
+                    put("package_name", rec.packageName)
+                    put("app_label", rec.appLabel.take(80))
+                    put("category", rec.category.name)
+                    put("foreground_minutes", rec.foregroundMinutes.coerceAtLeast(0))
+                    put("launch_count", rec.launchCount.coerceAtLeast(0))
+                    put("late_night_minutes", rec.lateNightMinutes.coerceAtLeast(0))
+                    put("updated_at_millis", rec.updatedAtMillis)
+                }
+                db.insertWithOnConflict("app_usage_daily", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            if (!retentionStartIso.isNullOrBlank()) {
+                db.delete("app_usage_daily", "date_iso < ?", arrayOf(retentionStartIso))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun loadRecentAppUsage(limitRows: Int = 400): List<AppUsageDailyRecord> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<AppUsageDailyRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, date_iso, package_name, app_label, category, foreground_minutes, launch_count, late_night_minutes, updated_at_millis
+            FROM app_usage_daily
+            ORDER BY date_iso DESC, foreground_minutes DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limitRows.coerceIn(1, 1000).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += AppUsageDailyRecord(
+                    id = c.getString(0),
+                    dateIso = c.getString(1),
+                    packageName = c.getString(2),
+                    appLabel = c.getString(3),
+                    category = runCatching { AppHabitCategory.valueOf(c.getString(4)) }.getOrDefault(AppHabitCategory.OTHER),
+                    foregroundMinutes = c.getInt(5),
+                    launchCount = c.getInt(6),
+                    lateNightMinutes = c.getInt(7),
+                    updatedAtMillis = c.getLong(8)
+                )
+            }
+        }
+        out
+    }
+
+    suspend fun upsertDigitalActivityItems(items: List<DigitalActivityItem>): Int = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext 0
+        val db = writableDatabase
+        var inserted = 0
+        db.beginTransaction()
+        try {
+            for (item in items) {
+                val exists = db.rawQuery(
+                    "SELECT 1 FROM digital_activity_items WHERE id = ?",
+                    arrayOf(item.id)
+                ).use { c -> c.moveToFirst() }
+                if (!exists) inserted++
+                val cv = ContentValues().apply {
+                    put("id", item.id)
+                    put("source", item.source.take(40))
+                    put("title", item.title.take(240))
+                    put("url", item.url.take(500))
+                    put("domain_or_channel", item.domainOrChannel.take(120))
+                    put("topic_tag", item.topicTag.take(60))
+                    put("timestamp_millis", item.timestampMillis)
+                    put("notes", item.notes.take(400))
+                }
+                db.insertWithOnConflict("digital_activity_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            // Keep up to 1,000 most recent browsing/watch/saved items locally
+            db.execSQL(
+                """
+                DELETE FROM digital_activity_items
+                WHERE id NOT IN (
+                    SELECT id FROM digital_activity_items ORDER BY timestamp_millis DESC LIMIT 1000
+                )
+                """.trimIndent()
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        inserted
+    }
+
+    suspend fun loadDigitalActivityItems(limit: Int = 250): List<DigitalActivityItem> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<DigitalActivityItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, source, title, url, domain_or_channel, topic_tag, timestamp_millis, notes
+            FROM digital_activity_items
+            ORDER BY timestamp_millis DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.coerceIn(1, 1000).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += DigitalActivityItem(
+                    id = c.getString(0),
+                    source = c.getString(1),
+                    title = c.getString(2),
+                    url = c.getString(3),
+                    domainOrChannel = c.getString(4),
+                    topicTag = c.getString(5),
+                    timestampMillis = c.getLong(6),
+                    notes = c.getString(7)
+                )
+            }
+        }
+        out
+    }
+
+    suspend fun deleteDigitalActivityItem(id: String) = withContext(Dispatchers.IO) {
+        writableDatabase.delete("digital_activity_items", "id = ?", arrayOf(id))
+    }
+
+    suspend fun clearDigitalActivityItems() = withContext(Dispatchers.IO) {
+        writableDatabase.delete("digital_activity_items", null, null)
+    }
+
     suspend fun clearChatHistory() = withContext(Dispatchers.IO) {
         writableDatabase.delete("chat_messages", null, null)
     }
@@ -1105,7 +1287,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "personal_secretary.db"
-        private const val DB_VERSION = 7
+        private const val DB_VERSION = 8
         private const val KEY_PROFILE = "profile_v1"
         private const val KEY_SSF = "ssf_v1"
         private const val KEY_EARNINGS = "earnings_v1"
@@ -1119,5 +1301,6 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         private const val KEY_LAST_DAYBOOK_SYNC_MS = "last_daybook_sync_ms_v1"
         private const val KEY_LAST_WORK_SYNC_LABEL = "last_work_sync_label_v1"
         private const val KEY_LAST_IMAP_SYNC_LABEL = "last_imap_sync_label_v1"
+        private const val KEY_LAST_HABITS_SYNC_LABEL = "last_habits_sync_label_v1"
     }
 }

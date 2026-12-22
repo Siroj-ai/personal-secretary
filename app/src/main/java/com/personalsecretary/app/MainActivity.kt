@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import com.personalsecretary.app.data.SecretaryVideoSlot
+import com.personalsecretary.app.habits.DigitalHabitsManager
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
 import com.personalsecretary.app.ui.components.BalanceGapDetailsDialog
 import com.personalsecretary.app.ui.screens.AdvisorScreen
@@ -102,6 +103,9 @@ class MainActivity : ComponentActivity() {
                     onOpenNotificationAccessSettings = {
                         runCatching { startActivity(EmailNotificationAccessHelper.createNotificationAccessIntent()) }
                     },
+                    onOpenUsageAccessSettings = {
+                        runCatching { startActivity(DigitalHabitsManager.createUsageAccessSettingsIntent(this)) }
+                    },
                     onLaunchApkInstaller = { apkFile ->
                         runCatching { startActivity(viewModel.otaManager.createInstallApkIntent(apkFile)) }
                     },
@@ -133,6 +137,13 @@ class MainActivity : ComponentActivity() {
                 _requestedTab.value = TAB_INBOX
                 return
             }
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+            if (!sharedText.isNullOrEmpty()) {
+                val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()
+                viewModel.saveSharedLink(sharedText, sharedSubject)
+                _requestedTab.value = TAB_HABITS
+                return
+            }
         }
         val target = intent.getStringExtra(EXTRA_OPEN_TAB)?.trim()
         if (!target.isNullOrEmpty()) {
@@ -147,6 +158,7 @@ class MainActivity : ComponentActivity() {
         const val TAB_INBOX = "inbox"
         const val TAB_FINANCES = "finances"
         const val TAB_HEALTH = "health"
+        const val TAB_HABITS = "habits"
     }
 
     override fun onResume() {
@@ -175,6 +187,7 @@ private fun PersonalSecretaryAppRoot(
     onOpenBatterySettings: () -> Unit,
     onOpenHealthConnectSettings: () -> Unit,
     onOpenNotificationAccessSettings: () -> Unit,
+    onOpenUsageAccessSettings: () -> Unit,
     onLaunchApkInstaller: (java.io.File) -> Unit,
     onOpenUnknownSourcesSettings: () -> Unit
 ) {
@@ -230,6 +243,10 @@ private fun PersonalSecretaryAppRoot(
                 healthSubTab = HubSubTab.STEPS
                 currentTab = TopDestination.HEALTH_SETUP
             }
+            MainActivity.TAB_HABITS -> {
+                healthSubTab = HubSubTab.HABITS
+                currentTab = TopDestination.HEALTH_SETUP
+            }
             else -> return@LaunchedEffect
         }
         onConsumeRequestedTab()
@@ -263,6 +280,12 @@ private fun PersonalSecretaryAppRoot(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) viewModel.importWhatsAppExportUri(uri)
+    }
+
+    val takeoutHistoryPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importDigitalHistoryUri(uri)
     }
 
     val modelPickerLauncher = rememberLauncherForActivityResult(
@@ -531,6 +554,7 @@ private fun PersonalSecretaryAppRoot(
                     isSyncingImap = uiState.isSyncingImap,
                     isTestingImap = uiState.isTestingImap,
                     lastImapSyncLabel = uiState.snapshot.lastImapSyncLabel,
+                    isImportingHabits = uiState.isImportingHabits,
                     onRequestHealthConnectPermissions = {
                         if (uiState.stepPermissions.healthConnectAvailable) {
                             runCatching {
@@ -557,6 +581,17 @@ private fun PersonalSecretaryAppRoot(
                     },
                     onOpenColorOsBatterySettings = onOpenBatterySettings,
                     onOpenHealthConnectSettings = onOpenHealthConnectSettings,
+                    onOpenUsageAccessSettings = onOpenUsageAccessSettings,
+                    onRefreshDigitalHabits = { viewModel.refreshDigitalHabits(silent = false) },
+                    onImportTakeoutHistory = {
+                        takeoutHistoryPickerLauncher.launch(arrayOf("application/json", "application/zip", "*/*"))
+                    },
+                    onDeleteDigitalActivityItem = { viewModel.deleteDigitalActivityItem(it) },
+                    onClearDigitalActivityItems = { viewModel.clearDigitalActivityItems() },
+                    onAskClaraAboutHabits = { prompt ->
+                        currentTab = TopDestination.ADVISOR
+                        viewModel.sendConsultationMessage(prompt)
+                    },
                     onSyncSteps = { viewModel.refreshPermissionsAndSteps() },
                     onLogManualSteps = { viewModel.logManualSteps(it) },
                     onSaveProfile = { viewModel.updateProfile(it) },

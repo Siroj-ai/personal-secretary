@@ -90,8 +90,9 @@ import java.io.File
 import java.util.Locale
 
 enum class HubSubTab(val label: String) {
-    STEPS("Health & Watch"),
-    SETUP("Secretary Setup")
+    STEPS("Health"),
+    HABITS("Habits"),
+    SETUP("Setup")
 }
 
 @Composable
@@ -117,10 +118,17 @@ fun HealthAndSetupScreen(
     isSyncingImap: Boolean = false,
     isTestingImap: Boolean = false,
     lastImapSyncLabel: String = "Not synced yet",
+    isImportingHabits: Boolean = false,
     onRequestHealthConnectPermissions: () -> Unit,
     onRequestActivityRecognition: () -> Unit,
     onOpenColorOsBatterySettings: () -> Unit,
     onOpenHealthConnectSettings: () -> Unit,
+    onOpenUsageAccessSettings: () -> Unit = {},
+    onRefreshDigitalHabits: () -> Unit = {},
+    onImportTakeoutHistory: () -> Unit = {},
+    onDeleteDigitalActivityItem: (String) -> Unit = {},
+    onClearDigitalActivityItems: () -> Unit = {},
+    onAskClaraAboutHabits: (String) -> Unit = {},
     onSyncSteps: () -> Unit,
     onLogManualSteps: (Long) -> Unit,
     onSaveProfile: (SecretaryProfile) -> Unit,
@@ -190,6 +198,19 @@ fun HealthAndSetupScreen(
                 onOpenHealthConnectSettings = onOpenHealthConnectSettings,
                 onSyncSteps = onSyncSteps,
                 onLogManualSteps = onLogManualSteps
+            )
+
+            HubSubTab.HABITS -> DigitalHabitsTabContent(
+                snapshot = snapshot,
+                profile = profile,
+                isImportingHabits = isImportingHabits,
+                onOpenUsageAccessSettings = onOpenUsageAccessSettings,
+                onOpenAppInfoSettings = onOpenColorOsBatterySettings,
+                onRefreshDigitalHabits = onRefreshDigitalHabits,
+                onImportTakeoutHistory = onImportTakeoutHistory,
+                onDeleteDigitalActivityItem = onDeleteDigitalActivityItem,
+                onClearDigitalActivityItems = onClearDigitalActivityItems,
+                onAskClaraAboutHabits = onAskClaraAboutHabits
             )
 
             HubSubTab.SETUP -> SecretarySetupTabContent(
@@ -292,6 +313,7 @@ private fun SecretarySetupTabContent(
     var showImapPassword by remember { mutableStateOf(false) }
     var monthlyBudget by remember(profile.monthlySpendBudget) { mutableStateOf(profile.monthlySpendBudget.toInt().toString()) }
     var dailyStepGoal by remember(profile.dailyStepGoal) { mutableStateOf(profile.dailyStepGoal.toString()) }
+    var dailySocialLimit by remember(profile.dailySocialLimitMinutes) { mutableStateOf(profile.dailySocialLimitMinutes.toString()) }
     var financialGoals by remember(profile.financialGoals) { mutableStateOf(profile.financialGoals) }
     var healthGoals by remember(profile.healthGoals) { mutableStateOf(profile.healthGoals) }
     var customNotes by remember(profile.customDossierNotes) { mutableStateOf(profile.customDossierNotes) }
@@ -1280,6 +1302,17 @@ private fun SecretarySetupTabContent(
                         onCheckedChange = { onSaveProfile(profile.copy(allowCloudReadWhatsApp = it)) }
                     )
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Allow Cloud AI to read Digital Habits", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                    Switch(
+                        checked = profile.allowCloudReadDigitalHabits,
+                        onCheckedChange = { onSaveProfile(profile.copy(allowCloudReadDigitalHabits = it)) }
+                    )
+                }
             }
         }
 
@@ -1326,6 +1359,14 @@ private fun SecretarySetupTabContent(
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
+                    value = dailySocialLimit,
+                    onValueChange = { dailySocialLimit = it.filter { c -> c.isDigit() } },
+                    label = { Text("Daily Social/Video Cap (minutes, e.g. 90)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
                     value = financialGoals,
                     onValueChange = { financialGoals = it },
                     label = { Text("Financial Priorities") },
@@ -1359,6 +1400,7 @@ private fun SecretarySetupTabContent(
                                 spreadsheetId = spreadsheetId.trim(),
                                 monthlySpendBudget = monthlyBudget.toDoubleOrNull()?.coerceAtLeast(1000.0) ?: profile.monthlySpendBudget,
                                 dailyStepGoal = dailyStepGoal.toIntOrNull()?.coerceIn(1000, 50000) ?: profile.dailyStepGoal,
+                                dailySocialLimitMinutes = dailySocialLimit.toIntOrNull()?.coerceIn(15, 480) ?: profile.dailySocialLimitMinutes,
                                 financialGoals = financialGoals.trim(),
                                 healthGoals = healthGoals.trim(),
                                 customDossierNotes = customNotes.trim()

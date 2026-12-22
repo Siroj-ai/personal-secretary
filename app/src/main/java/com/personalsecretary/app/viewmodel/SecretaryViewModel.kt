@@ -18,12 +18,14 @@ import com.personalsecretary.app.ai.resolveAdvisorBrain
 import com.personalsecretary.app.voice.ClaraVoiceEngine
 import com.personalsecretary.app.voice.VoiceEngineState
 import com.personalsecretary.app.data.AccountType
+import com.personalsecretary.app.data.AppUsageDailyRecord
 import com.personalsecretary.app.data.CalendarEventItem
 import com.personalsecretary.app.data.ChatMessage
 import com.personalsecretary.app.data.ChatRole
 import com.personalsecretary.app.data.DailyStepRecord
 import com.personalsecretary.app.data.DayBookParserAndHygiene
 import com.personalsecretary.app.data.DayBookSyncClient
+import com.personalsecretary.app.data.DigitalActivityItem
 import com.personalsecretary.app.data.EarningEntry
 import com.personalsecretary.app.data.EmailAlertItem
 import com.personalsecretary.app.data.EmailAlertTag
@@ -52,6 +54,7 @@ import com.personalsecretary.app.data.WorkDocumentSummary
 import com.personalsecretary.app.data.WorkProject
 import com.personalsecretary.app.data.WorkProjectStatus
 import com.personalsecretary.app.data.WorkWorkspaceSyncClient
+import com.personalsecretary.app.habits.DigitalHabitsManager
 import com.personalsecretary.app.health.OnePlusStepTracker
 import com.personalsecretary.app.health.StepPermissionStatus
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
@@ -111,6 +114,8 @@ data class SecretaryUiState(
     val isSyncingImap: Boolean = false,
     val isTestingImap: Boolean = false,
     val notificationAccessGranted: Boolean = false,
+    val usageAccessGranted: Boolean = false,
+    val isImportingHabits: Boolean = false,
     val chatMessages: List<ChatMessage> = emptyList(),
     val streamingReply: String = "",
     val isGeneratingChat: Boolean = false,
@@ -204,6 +209,9 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     private var emailAlertsCache = emptyList<EmailAlertItem>()
     private var whatsappMessagesCache = emptyList<WhatsAppMessageItem>()
     private var lastImapSyncLabelCache = "Not synced yet"
+    private var appUsageRecordsCache = emptyList<AppUsageDailyRecord>()
+    private var digitalActivityItemsCache = emptyList<DigitalActivityItem>()
+    private var lastHabitsSyncLabelCache = "Not synced yet"
     private var marketSnapshotCache = NepalMarketSnapshot()
     private var lastDayBookSyncMillis: Long = 0L
 
@@ -283,10 +291,14 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             emailAlertsCache = database.loadEmailAlerts(100)
             whatsappMessagesCache = database.loadWhatsAppMessages(250)
             lastImapSyncLabelCache = database.loadLastImapSyncLabel()
+            appUsageRecordsCache = database.loadRecentAppUsage(400)
+            digitalActivityItemsCache = database.loadDigitalActivityItems(250)
+            lastHabitsSyncLabelCache = database.loadLastHabitsSyncLabel()
             marketSnapshotCache = database.loadMarketSnapshot()
             lastDayBookSyncMillis = database.loadLastDayBookSyncMillis()
             val calGranted = calendarReader.isCalendarPermissionGranted()
             val notifAccess = EmailNotificationAccessHelper.isNotificationAccessGranted(getApplication())
+            val usageAccess = DigitalHabitsManager.isUsageAccessGranted(getApplication())
             calendarEventsCache = if (calGranted) calendarReader.loadUpcomingEvents(7) else emptyList()
             TaskReminderScheduler.rescheduleAllPending(getApplication(), tasksCache)
             val chat = database.loadChatMessages(80)
@@ -327,6 +339,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     emailAlerts = emailAlertsCache,
                     whatsappMessages = whatsappMessagesCache,
                     notificationAccessGranted = notifAccess,
+                    usageAccessGranted = usageAccess,
                     chatMessages = chat,
                     videoSlots = videos,
                     briefingText = briefing,
@@ -335,6 +348,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             }
             recomputeSnapshot()
             refreshPermissionsAndSteps()
+            refreshDigitalHabits(silent = true)
             voiceEngine.preloadKokoroIfInstalled(resolvedProfile)
             if (resolvedProfile.autoLoadModelOnStart && resolvedProfile.modelPath.isNotBlank() && File(resolvedProfile.modelPath).exists()) {
                 loadGemmaModel()
@@ -369,9 +383,125 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             workDocuments = workDocumentsCache,
             lastWorkSyncLabel = lastWorkSyncLabelCache,
             whatsappMessages = whatsappMessagesCache,
-            lastImapSyncLabel = lastImapSyncLabelCache
+            lastImapSyncLabel = lastImapSyncLabelCache,
+            appUsageRecords = appUsageRecordsCache,
+            digitalActivityItems = digitalActivityItemsCache,
+            hasUsagePermission = current.usageAccessGranted,
+            lastHabitsSyncLabel = lastHabitsSyncLabelCache
         )
         _uiState.update { it.copy(snapshot = snap) }
+    }
+
+    fun refreshDigitalHabits(silent: Boolean = false) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val granted = DigitalHabitsManager.isUsageAccessGranted(app)
+            if (granted) {
+                runCatching {
+                    val records = DigitalHabitsManager.readUsageDailyRecords(app, days = 7)
+                    if (records.isNotEmpty()) {
+                        val retentionCutoff = LocalDate.now().minusDays(30).format(DateTimeFormatter.ISO_LOCAL_DATE)
+                        database.upsertAppUsageDaily(records, retentionStartIso = retentionCutoff)
+                    }
+                    val ts = SimpleDateFormat("MMM d, hh:mm a", Locale.getDefault()).format(Date())
+                    database.saveLastHabitsSyncLabel(ts)
+                    lastHabitsSyncLabelCache = ts
+                }.onFailure { err ->
+                    if (!silent) {
+                        _uiState.update {
+                            it.copy(statusToast = "Usage refresh note: ${err.localizedMessage ?: "unavailable"}")
+                        }
+                    }
+                }
+            }
+            appUsageRecordsCache = database.loadRecentAppUsage(400)
+            digitalActivityItemsCache = database.loadDigitalActivityItems(250)
+            _uiState.update {
+                it.copy(
+                    usageAccessGranted = granted,
+                    statusToast = if (!silent && granted) "Refreshed 7-day app usage & digital habits." else it.statusToast
+                )
+            }
+            recomputeSnapshot()
+        }
+    }
+
+    fun importDigitalHistoryUri(uri: Uri) {
+        if (_uiState.value.isImportingHabits) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isImportingHabits = true, statusToast = "Importing Chrome / YouTube history...") }
+            try {
+                val app = getApplication<Application>()
+                val displayName = withContext(Dispatchers.IO) {
+                    app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                } ?: uri.lastPathSegment ?: "takeout.json"
+
+                val parsed = withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(uri)?.use { stream ->
+                        DigitalHabitsManager.parseTakeoutStream(stream, displayName)
+                    } ?: throw IllegalStateException("Could not open selected Takeout file.")
+                }
+
+                if (parsed.items.isEmpty()) {
+                    throw IllegalStateException("No Chrome History.json or YouTube watch-history.json records found in '$displayName'.")
+                }
+                val inserted = database.upsertDigitalActivityItems(parsed.items)
+                digitalActivityItemsCache = database.loadDigitalActivityItems(250)
+                val ts = SimpleDateFormat("MMM d, hh:mm a", Locale.getDefault()).format(Date())
+                database.saveLastHabitsSyncLabel(ts)
+                lastHabitsSyncLabelCache = ts
+                val skippedNote = if (parsed.skippedSensitiveCount > 0) " (${parsed.skippedSensitiveCount} sensitive URLs skipped)" else ""
+                _uiState.update {
+                    it.copy(
+                        statusToast = "Imported ${parsed.chromeCount} Chrome + ${parsed.youtubeCount} YouTube items ($inserted new)$skippedNote."
+                    )
+                }
+                recomputeSnapshot()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                _uiState.update {
+                    it.copy(statusToast = err.localizedMessage ?: "History import failed.")
+                }
+            } finally {
+                _uiState.update { it.copy(isImportingHabits = false) }
+            }
+        }
+    }
+
+    fun saveSharedLink(sharedText: String, sharedSubject: String? = null) {
+        viewModelScope.launch {
+            val item = DigitalHabitsManager.parseSharedLinkText(sharedText, sharedSubject)
+            if (item == null) {
+                _uiState.update { it.copy(statusToast = "Skipped shared link (empty or sensitive login/bank URL).") }
+                return@launch
+            }
+            database.upsertDigitalActivityItems(listOf(item))
+            digitalActivityItemsCache = database.loadDigitalActivityItems(250)
+            _uiState.update {
+                it.copy(statusToast = "Saved '${item.title.take(48)}' (${item.domainOrChannel}) to Digital Habits.")
+            }
+            recomputeSnapshot()
+        }
+    }
+
+    fun deleteDigitalActivityItem(id: String) {
+        viewModelScope.launch {
+            database.deleteDigitalActivityItem(id)
+            digitalActivityItemsCache = database.loadDigitalActivityItems(250)
+            recomputeSnapshot()
+        }
+    }
+
+    fun clearDigitalActivityItems() {
+        viewModelScope.launch {
+            database.clearDigitalActivityItems()
+            digitalActivityItemsCache = emptyList()
+            _uiState.update { it.copy(statusToast = "Cleared imported browsing history and saved links.") }
+            recomputeSnapshot()
+        }
     }
 
     fun refreshWhatsAppInbox() {
@@ -629,6 +759,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         refreshScheduleAndCalendar()
         refreshEmailInbox()
         refreshWhatsAppInbox()
+        refreshDigitalHabits(silent = true)
         viewModelScope.launch {
             val dbSyncTs = database.loadLastDayBookSyncMillis()
             if (dbSyncTs > lastDayBookSyncMillis) {
@@ -842,6 +973,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         refreshScheduleAndCalendar()
         refreshEmailInbox()
         refreshWhatsAppInbox()
+        refreshDigitalHabits(silent = true)
         refreshNepalMarket(silent = true)
         syncDayBook()
     }
@@ -1777,6 +1909,29 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun buildCloudCompactHeader(st: SecretaryUiState): String {
+        val wp = st.snapshot.workPortfolio
+        val dh = st.snapshot.digitalHabits
+        val emailHeaderCount = if (st.profile.allowCloudReadEmail) " | Unread Emails: ${st.snapshot.unreadEmailsCount}" else " | Email Cloud Access: Disabled"
+        val waHeaderCount = if (st.profile.allowCloudReadWhatsApp) " | WhatsApp: ${st.snapshot.activeWhatsAppChatsCount} chats (${st.snapshot.unreadWhatsAppCount} unread)" else " | WhatsApp Cloud Access: Disabled"
+        return buildString {
+            appendLine("Client: ${st.profile.userName} | Currency: ${st.profile.currencySymbol} | Active Month: ${st.snapshot.currentMonthKey}")
+            appendLine("Live Balances: Liquid Debit ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.debitBalance)} | Credit Card ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.creditCardBalance)} | Investable Surplus ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.investableSurplus)}")
+            appendLine("Ledger Rows Synced: ${st.transactions.size} | Today Steps: ${st.snapshot.todaySteps}/${st.profile.dailyStepGoal} | Open Tasks: ${st.snapshot.pendingTasks.size}$emailHeaderCount$waHeaderCount")
+            if (wp.totalProjects > 0 || workDocumentsCache.isNotEmpty()) {
+                appendLine("Work Portfolio: ${wp.activeCount} active / ${wp.upcomingCount} upcoming projects | Pending Items: ${wp.totalPendingItems} | Net Profit: ${ExecutiveAnalyticsEngine.formatSignedMoney(st.profile.currencySymbol, wp.totalProfit)} (${String.format(Locale.US, "%.1f%%", wp.overallMarginPct)} margin) | Synced Docs/Sheets: ${workDocumentsCache.size}")
+            }
+            if (st.profile.allowCloudReadDigitalHabits && (dh.hasAnyUsageData || dh.totalStoredActivityItems > 0)) {
+                appendLine("Digital Habits: Focus ${dh.focusScorePct}% | Today Social ${dh.todaySocialMinutes}m (cap ${st.profile.dailySocialLimitMinutes}m) vs Work ${dh.todayWorkMinutes}m | Late-night ${dh.todayLateNightMinutes}m | Browsing/Watch items: ${dh.totalStoredActivityItems}")
+            } else if (!st.profile.allowCloudReadDigitalHabits) {
+                appendLine("Digital Habits Cloud Access: Disabled")
+            }
+            if (st.profile.appsScriptUrl.startsWith("https://")) {
+                appendLine("Google Sheets Live Sync: Configured (use sync_day_book_now if user asks to re-check or refresh Google Sheets)")
+            }
+        }
+    }
+
     fun generateExecutiveBriefing() {
         if (_uiState.value.isGeneratingBriefing) return
 
@@ -1787,36 +1942,45 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 try {
                     val st = _uiState.value
                     val activeBrain = resolveAdvisorBrain(st.profile, st.engineState.isReady)
-                    val prompt = "Deliver my concise Executive Briefing covering: 1) Today's Schedule, Work & Urgent Emails, 2) Financial Health & Cash Flow, 3) Physical Health (Steps & Watch Vitals if synced), and 4) Top 2 concrete actions for today."
+                    val prompt = "Deliver my concise Executive Briefing covering: 1) Today's Schedule, Work Projects & Urgent Emails, 2) Financial Health & Cash Flow, 3) Physical Health & Digital Focus Habits, and 4) Top 2 concrete actions for today."
                     val dossier = ExecutiveAnalyticsEngine.buildGemmaDossier(
                         snapshot = st.snapshot,
                         profile = st.profile,
                         recentTransactions = st.transactions
                     )
-                    val toolBox = AdvisorToolBox(
+                    val actionDelegate = createAdvisorActionDelegate()
+                    val cloudHeader = buildCloudCompactHeader(st)
+                    fun buildToolBox(isCloud: Boolean) = AdvisorToolBox(
                         snapshot = st.snapshot,
                         profile = st.profile,
                         transactions = st.transactions,
-                        actionDelegate = createAdvisorActionDelegate()
+                        actionDelegate = actionDelegate,
+                        workProjects = workProjectsCache,
+                        workDocuments = workDocumentsCache,
+                        whatsappMessages = whatsappMessagesCache,
+                        appUsageRecords = appUsageRecordsCache,
+                        digitalActivityItems = digitalActivityItemsCache,
+                        isCloudRequest = isCloud
                     )
 
                     val generatedText: String? = when (activeBrain) {
                         ResolvedAdvisorBrain.GEMINI_CLOUD -> {
                             geminiCloudAdvisor.generateConsultation(
                                 profile = st.profile,
-                                compactContextHeader = dossier.take(1600),
+                                compactContextHeader = cloudHeader,
                                 recentTurns = emptyList(),
                                 userQuestion = prompt,
-                                toolBox = toolBox
+                                toolBox = buildToolBox(isCloud = true)
                             ).getOrNull()?.text ?: if (st.engineState.isReady) {
+                                val localFallbackBox = buildToolBox(isCloud = false)
                                 gemmaEngine.generateConsultation(
                                     profile = st.profile,
                                     dossierContext = dossier,
                                     recentHistorySummary = "",
                                     userPrompt = prompt,
-                                    toolBox = toolBox,
+                                    toolBox = localFallbackBox,
                                     onTokenChunk = { partial ->
-                                        val corpus = "$dossier\n${toolBox.executedReferenceCorpus()}"
+                                        val corpus = "$dossier\n${localFallbackBox.executedReferenceCorpus()}"
                                         _uiState.update {
                                             it.copy(
                                                 briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
@@ -1830,7 +1994,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                         }
                                     }
                                 ).getOrNull()?.text?.let {
-                                    val corpus = "$dossier\n${toolBox.executedReferenceCorpus()}"
+                                    val corpus = "$dossier\n${localFallbackBox.executedReferenceCorpus()}"
                                     ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
                                         raw = it,
                                         referenceText = corpus,
@@ -1843,21 +2007,22 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         ResolvedAdvisorBrain.OPENAI_COMPATIBLE -> {
                             openAiCloudAdvisor.generateConsultation(
                                 profile = st.profile,
-                                compactContextHeader = dossier.take(1600),
+                                compactContextHeader = cloudHeader,
                                 recentTurns = emptyList(),
                                 userQuestion = prompt,
-                                toolBox = toolBox
+                                toolBox = buildToolBox(isCloud = true)
                             ).getOrNull()?.text
                         }
                         ResolvedAdvisorBrain.LOCAL_LITERT -> {
+                            val localBox = buildToolBox(isCloud = false)
                             gemmaEngine.generateConsultation(
                                 profile = st.profile,
                                 dossierContext = dossier,
                                 recentHistorySummary = "",
                                 userPrompt = prompt,
-                                toolBox = toolBox,
+                                toolBox = localBox,
                                 onTokenChunk = { partial ->
-                                    val corpus = "$dossier\n${toolBox.executedReferenceCorpus()}"
+                                    val corpus = "$dossier\n${localBox.executedReferenceCorpus()}"
                                     _uiState.update {
                                         it.copy(
                                             briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
@@ -1871,7 +2036,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                     }
                                 }
                             ).getOrNull()?.text?.let {
-                                val corpus = "$dossier\n${toolBox.executedReferenceCorpus()}"
+                                val corpus = "$dossier\n${localBox.executedReferenceCorpus()}"
                                 ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
                                     raw = it,
                                     referenceText = corpus,
@@ -1985,6 +2150,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     workProjects = workProjectsCache,
                     workDocuments = workDocumentsCache,
                     whatsappMessages = whatsappMessagesCache,
+                    appUsageRecords = appUsageRecordsCache,
+                    digitalActivityItems = digitalActivityItemsCache,
                     isCloudRequest = isCloudBrain,
                     onToolExecuting = { status ->
                         _uiState.update { it.copy(advisorThinkingStatus = status) }
@@ -1993,20 +2160,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
 
                 var cloudFallbackNote: String? = null
                 if (isCloudBrain) {
-                    val wp = st.snapshot.workPortfolio
-                    val emailHeaderCount = if (st.profile.allowCloudReadEmail) " | Unread Emails: ${st.snapshot.unreadEmailsCount}" else " | Email Cloud Access: Disabled"
-                    val waHeaderCount = if (st.profile.allowCloudReadWhatsApp) " | WhatsApp: ${st.snapshot.activeWhatsAppChatsCount} chats (${st.snapshot.unreadWhatsAppCount} unread)" else " | WhatsApp Cloud Access: Disabled"
-                    val compactHeader = buildString {
-                        appendLine("Client: ${st.profile.userName} | Currency: ${st.profile.currencySymbol} | Active Month: ${st.snapshot.currentMonthKey}")
-                        appendLine("Live Balances: Liquid Debit ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.debitBalance)} | Credit Card ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.creditCardBalance)} | Investable Surplus ${ExecutiveAnalyticsEngine.formatMoney(st.profile.currencySymbol, st.snapshot.investableSurplus)}")
-                        appendLine("Ledger Rows Synced: ${st.transactions.size} | Today Steps: ${st.snapshot.todaySteps}/${st.profile.dailyStepGoal} | Open Tasks: ${st.snapshot.pendingTasks.size}$emailHeaderCount$waHeaderCount")
-                        if (wp.totalProjects > 0 || workDocumentsCache.isNotEmpty()) {
-                            appendLine("Work Portfolio: ${wp.activeCount} active / ${wp.upcomingCount} upcoming projects | Pending Items: ${wp.totalPendingItems} | Net Profit: ${ExecutiveAnalyticsEngine.formatSignedMoney(st.profile.currencySymbol, wp.totalProfit)} (${String.format(Locale.US, "%.1f%%", wp.overallMarginPct)} margin) | Synced Docs/Sheets: ${workDocumentsCache.size}")
-                        }
-                        if (st.profile.appsScriptUrl.startsWith("https://")) {
-                            appendLine("Google Sheets Live Sync: Configured (use sync_day_book_now if user asks to re-check or refresh Google Sheets)")
-                        }
-                    }
+                    val compactHeader = buildCloudCompactHeader(st)
                     val cloudResult = when (activeBrain) {
                         ResolvedAdvisorBrain.GEMINI_CLOUD -> geminiCloudAdvisor.generateConsultation(
                             profile = st.profile,
@@ -2107,6 +2261,8 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         workProjects = workProjectsCache,
                         workDocuments = workDocumentsCache,
                         whatsappMessages = whatsappMessagesCache,
+                        appUsageRecords = appUsageRecordsCache,
+                        digitalActivityItems = digitalActivityItemsCache,
                         isCloudRequest = false,
                         onToolExecuting = { status ->
                             _uiState.update { it.copy(advisorThinkingStatus = status) }

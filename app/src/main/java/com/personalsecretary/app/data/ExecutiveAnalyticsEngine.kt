@@ -35,6 +35,10 @@ object ExecutiveAnalyticsEngine {
         lastWorkSyncLabel: String = "Not synced yet",
         whatsappMessages: List<WhatsAppMessageItem> = emptyList(),
         lastImapSyncLabel: String = "Not synced yet",
+        appUsageRecords: List<AppUsageDailyRecord> = emptyList(),
+        digitalActivityItems: List<DigitalActivityItem> = emptyList(),
+        hasUsagePermission: Boolean = false,
+        lastHabitsSyncLabel: String = "Not synced yet",
         nowMillis: Long = System.currentTimeMillis()
     ): ExecutiveSnapshot {
         val todayIso = today.format(isoFmt)
@@ -291,6 +295,22 @@ object ExecutiveAnalyticsEngine {
             todayIso = todayIso
         )
 
+        val digitalHabits = computeDigitalHabitsSummary(
+            usageRecords = appUsageRecords,
+            activityItems = digitalActivityItems,
+            hasUsagePermission = hasUsagePermission,
+            lastHabitsSyncLabel = lastHabitsSyncLabel,
+            profile = profile,
+            today = today
+        )
+
+        val habitsInsights = buildDigitalHabitsInsights(
+            habits = digitalHabits,
+            workPortfolio = workPortfolio,
+            healthVitals = healthVitals,
+            profile = profile
+        )
+
         val insights = buildInsights(
             debitBalance = debitBalance,
             creditBalance = creditBalance,
@@ -317,7 +337,7 @@ object ExecutiveAnalyticsEngine {
             unreadEmailsCount = unreadEmailsCount,
             urgentEmailsCount = urgentEmailsCount,
             profile = profile
-        ) + workInsights
+        ) + workInsights + habitsInsights
 
         return ExecutiveSnapshot(
             debitBalance = debitBalance,
@@ -378,8 +398,192 @@ object ExecutiveAnalyticsEngine {
             workPortfolio = workPortfolio,
             activeProjects = workProjects,
             recentWorkDocs = workDocuments.take(25),
+            digitalHabits = digitalHabits,
             insights = insights
         )
+    }
+
+    fun computeDigitalHabitsSummary(
+        usageRecords: List<AppUsageDailyRecord>,
+        activityItems: List<DigitalActivityItem>,
+        hasUsagePermission: Boolean,
+        lastHabitsSyncLabel: String,
+        profile: SecretaryProfile,
+        today: LocalDate = LocalDate.now()
+    ): DigitalHabitsSummary {
+        val todayIso = today.format(isoFmt)
+        val last7StartIso = today.minusDays(6).format(isoFmt)
+
+        val todayRows = usageRecords.filter { it.dateIso == todayIso }
+        val last7Rows = usageRecords.filter { it.dateIso >= last7StartIso && it.dateIso <= todayIso }
+
+        val todayTotal = todayRows.sumOf { it.foregroundMinutes }
+        val todaySocial = todayRows.filter { it.category == AppHabitCategory.SOCIAL_VIDEO }.sumOf { it.foregroundMinutes }
+        val todayWork = todayRows.filter { it.category == AppHabitCategory.WORK_PRODUCTIVITY }.sumOf { it.foregroundMinutes }
+        val todayBrowsing = todayRows.filter { it.category == AppHabitCategory.BROWSING }.sumOf { it.foregroundMinutes }
+        val todayComm = todayRows.filter { it.category == AppHabitCategory.COMMUNICATION }.sumOf { it.foregroundMinutes }
+        val todayLateNight = todayRows.sumOf { it.lateNightMinutes }
+
+        val activeDays7d = last7Rows.map { it.dateIso }.distinct().size.coerceAtLeast(1)
+        val totalSocial7d = last7Rows.filter { it.category == AppHabitCategory.SOCIAL_VIDEO }.sumOf { it.foregroundMinutes }
+        val totalWork7d = last7Rows.filter { it.category == AppHabitCategory.WORK_PRODUCTIVITY }.sumOf { it.foregroundMinutes }
+        val totalLateNight7d = last7Rows.sumOf { it.lateNightMinutes }
+        val avgSocial7d = if (last7Rows.isEmpty()) 0 else (totalSocial7d.toDouble() / activeDays7d).roundToInt()
+        val avgWork7d = if (last7Rows.isEmpty()) 0 else (totalWork7d.toDouble() / activeDays7d).roundToInt()
+
+        val topAppsToday = todayRows
+            .sortedByDescending { it.foregroundMinutes }
+            .take(8)
+            .map {
+                AppUsageAggregate(
+                    packageName = it.packageName,
+                    appLabel = it.appLabel,
+                    category = it.category,
+                    totalMinutes = it.foregroundMinutes,
+                    launchCount = it.launchCount,
+                    lateNightMinutes = it.lateNightMinutes
+                )
+            }
+
+        val topApps7d = last7Rows
+            .groupBy { it.packageName }
+            .values
+            .map { group ->
+                val sample = group.first()
+                AppUsageAggregate(
+                    packageName = sample.packageName,
+                    appLabel = sample.appLabel,
+                    category = sample.category,
+                    totalMinutes = group.sumOf { it.foregroundMinutes },
+                    launchCount = group.sumOf { it.launchCount },
+                    lateNightMinutes = group.sumOf { it.lateNightMinutes }
+                )
+            }
+            .sortedByDescending { it.totalMinutes }
+            .take(10)
+
+        val focusScorePct = if (todayTotal == 0 && topApps7d.isEmpty()) {
+            0
+        } else {
+            val refSocial = if (todayTotal > 0) todaySocial else avgSocial7d
+            val refWork = if (todayTotal > 0) todayWork else avgWork7d
+            val refBrowse = if (todayTotal > 0) todayBrowsing else {
+                (last7Rows.filter { it.category == AppHabitCategory.BROWSING }.sumOf { it.foregroundMinutes }.toDouble() / activeDays7d).roundToInt()
+            }
+            val refLate = if (todayTotal > 0) todayLateNight else (totalLateNight7d.toDouble() / activeDays7d).roundToInt()
+            val limit = profile.dailySocialLimitMinutes.coerceAtLeast(15)
+
+            val constructive = refWork + (refBrowse * 0.4)
+            val baseRatio = if (constructive + refSocial > 0.0) {
+                (constructive / (constructive + refSocial)) * 75.0 + 25.0
+            } else 85.0
+            val overCapPenalty = if (refSocial > limit) {
+                ((refSocial - limit).toDouble() / limit.toDouble() * 35.0).coerceAtMost(45.0)
+            } else 0.0
+            val latePenalty = (refLate * 0.4).coerceAtMost(20.0)
+            (baseRatio - overCapPenalty - latePenalty).roundToInt().coerceIn(5, 100)
+        }
+
+        val sortedActivities = activityItems.sortedByDescending { it.timestampMillis }
+        val topDomainsOrChannels = sortedActivities
+            .filter { it.domainOrChannel.isNotBlank() }
+            .groupBy { it.domainOrChannel }
+            .entries
+            .map { (label, list) ->
+                DomainTopicCount(label = label, count = list.size, source = list.first().source)
+            }
+            .sortedByDescending { it.count }
+            .take(8)
+
+        val topTopics = sortedActivities
+            .filter { it.topicTag.isNotBlank() }
+            .groupBy { it.topicTag }
+            .entries
+            .map { (tag, list) -> DomainTopicCount(label = tag, count = list.size) }
+            .sortedByDescending { it.count }
+            .let { all ->
+                val nonGeneral = all.filterNot { it.label.equals("General", ignoreCase = true) }
+                if (nonGeneral.isNotEmpty()) nonGeneral.take(6) else all.take(6)
+            }
+
+        return DigitalHabitsSummary(
+            hasUsagePermission = hasUsagePermission,
+            todayTotalMinutes = todayTotal,
+            todaySocialMinutes = todaySocial,
+            todayWorkMinutes = todayWork,
+            todayBrowsingMinutes = todayBrowsing,
+            todayCommunicationMinutes = todayComm,
+            todayLateNightMinutes = todayLateNight,
+            avgDailySocialMinutes7d = avgSocial7d,
+            avgDailyWorkMinutes7d = avgWork7d,
+            totalLateNightMinutes7d = totalLateNight7d,
+            focusScorePct = focusScorePct,
+            topAppsToday = topAppsToday,
+            topApps7d = topApps7d,
+            topDomainsOrChannels = topDomainsOrChannels,
+            topTopics = topTopics,
+            recentActivityItems = sortedActivities.take(60),
+            totalStoredActivityItems = sortedActivities.size,
+            lastHabitsSyncLabel = lastHabitsSyncLabel
+        )
+    }
+
+    private fun buildDigitalHabitsInsights(
+        habits: DigitalHabitsSummary,
+        workPortfolio: WorkPortfolioSummary,
+        healthVitals: HealthVitalsSummary,
+        profile: SecretaryProfile
+    ): List<ExecutiveInsight> {
+        if (!habits.hasAnyUsageData) return emptyList()
+        val list = mutableListOf<ExecutiveInsight>()
+        val limit = profile.dailySocialLimitMinutes.coerceAtLeast(15)
+
+        if (habits.todaySocialMinutes > limit || habits.avgDailySocialMinutes7d > limit + 15) {
+            val socialDrivers = (habits.topAppsToday.ifEmpty { habits.topApps7d })
+                .filter { it.category == AppHabitCategory.SOCIAL_VIDEO }
+                .take(3)
+                .joinToString(", ") { "${it.appLabel} (${formatDurationHoursMins(it.totalMinutes)})" }
+                .ifBlank { "social/video apps" }
+            val workNudge = if (workPortfolio.totalPendingItems > 0) {
+                " You also have ${workPortfolio.totalPendingItems} pending work deliverable${if (workPortfolio.totalPendingItems == 1) "" else "s"} — trade 30m of feed scrolling for a focused work block."
+            } else {
+                " Set a 30-minute timer or move one evening session to deep work or reading."
+            }
+            list += ExecutiveInsight(
+                id = "habits_social_over_cap",
+                domain = if (workPortfolio.totalPendingItems > 0) InsightDomain.CROSS_DOMAIN else InsightDomain.HABITS,
+                severity = InsightSeverity.CAUTION,
+                title = "Social Scrolling Above ${limit}m Cap (${formatDurationHoursMins(maxOf(habits.todaySocialMinutes, habits.avgDailySocialMinutes7d))})",
+                detail = "Today: ${formatDurationHoursMins(habits.todaySocialMinutes)} social vs ${formatDurationHoursMins(habits.todayWorkMinutes)} work apps (7d avg ${formatDurationHoursMins(habits.avgDailySocialMinutes7d)}/day). Led by $socialDrivers.",
+                recommendation = "Trim feed sessions below ${limit}m/day.$workNudge"
+            )
+        } else if (habits.focusScorePct >= 70 && habits.todayWorkMinutes >= 20) {
+            list += ExecutiveInsight(
+                id = "habits_focus_strong",
+                domain = InsightDomain.HABITS,
+                severity = InsightSeverity.POSITIVE,
+                title = "Strong Focus Score (${habits.focusScorePct}%)",
+                detail = "Work & productivity apps (${formatDurationHoursMins(habits.todayWorkMinutes)}) are pacing well against social/video (${formatDurationHoursMins(habits.todaySocialMinutes)} / ${limit}m cap).",
+                recommendation = "Protect your peak focus hours and keep social feeds parked until key work deliverables are done."
+            )
+        }
+
+        if (habits.todayLateNightMinutes >= 25 || habits.totalLateNightMinutes7d >= 90) {
+            val sleepCrossRef = if (healthVitals.lastNightSleepMinutes in 1..419) {
+                " Paired with ${formatDurationHoursMins(healthVitals.lastNightSleepMinutes)} sleep logged on your watch, late-night screen time is cutting into recovery."
+            } else {
+                ""
+            }
+            list += ExecutiveInsight(
+                id = "habits_late_night_scroll",
+                domain = InsightDomain.CROSS_DOMAIN,
+                severity = InsightSeverity.CAUTION,
+                title = "Late-Night Screen Time (${formatDurationHoursMins(habits.todayLateNightMinutes)} today · ${formatDurationHoursMins(habits.totalLateNightMinutes7d)} / 7d)",
+                detail = "Tracked active screen sessions between 10 PM and 4 AM.$sleepCrossRef",
+                recommendation = "Set a 10:15 PM phone wind-down cutoff so tomorrow's work focus and physical energy stay sharp."
+            )
+        }
+        return list
     }
 
     fun computeWorkPortfolio(
@@ -1142,6 +1346,33 @@ object ExecutiveAnalyticsEngine {
                 sb.appendLine("  * [${formatMillisDateTime(wa.timestampMillis)}] ${who.take(36)}: ${wa.messageText.take(90)}")
             }
         }
+
+        val dh = snapshot.digitalHabits
+        if (dh.hasAnyUsageData || dh.totalStoredActivityItems > 0) {
+            sb.appendLine()
+            sb.appendLine("[9. DIGITAL HABITS, SCROLLING & BROWSING]")
+            if (dh.hasAnyUsageData) {
+                sb.appendLine(
+                    "- Focus Score: ${dh.focusScorePct}% | Today: ${formatDurationHoursMins(dh.todayTotalMinutes)} total " +
+                        "(Social/Video ${formatDurationHoursMins(dh.todaySocialMinutes)} vs ${profile.dailySocialLimitMinutes}m cap, " +
+                        "Work/Docs ${formatDurationHoursMins(dh.todayWorkMinutes)}, Browsing ${formatDurationHoursMins(dh.todayBrowsingMinutes)}, " +
+                        "Late-night 22:00-04:00 ${formatDurationHoursMins(dh.todayLateNightMinutes)})"
+                )
+                sb.appendLine("- 7d Avg: Social ${formatDurationHoursMins(dh.avgDailySocialMinutes7d)}/d | Work ${formatDurationHoursMins(dh.avgDailyWorkMinutes7d)}/d | Late-night total ${formatDurationHoursMins(dh.totalLateNightMinutes7d)}")
+                val topToday = dh.topAppsToday.ifEmpty { dh.topApps7d }.take(6).joinToString("; ") {
+                    "${it.appLabel} ${formatDurationHoursMins(it.totalMinutes)} (${it.launchCount}x)"
+                }
+                if (topToday.isNotBlank()) sb.appendLine("- Top Apps: $topToday")
+            }
+            if (dh.topDomainsOrChannels.isNotEmpty()) {
+                val doms = dh.topDomainsOrChannels.take(6).joinToString(", ") { "${it.label}(${it.count})" }
+                sb.appendLine("- Top Chrome Domains & YouTube Channels: $doms")
+            }
+            if (dh.topTopics.isNotEmpty()) {
+                val topics = dh.topTopics.take(5).joinToString(", ") { "${it.label}(${it.count})" }
+                sb.appendLine("- Top Browsing/Watch Topics: $topics")
+            }
+        }
         return sb.toString()
     }
 
@@ -1229,6 +1460,10 @@ object ExecutiveAnalyticsEngine {
             }
             sb.appendLine("• Watch Vitals: ${extras.joinToString(" · ")}")
         }
+        if (snapshot.digitalHabits.hasAnyUsageData) {
+            val dh = snapshot.digitalHabits
+            sb.appendLine("• Digital Habits: Focus Score ${dh.focusScorePct}% · Social/Video ${formatDurationHoursMins(dh.todaySocialMinutes)} (cap ${profile.dailySocialLimitMinutes}m) · Work Apps ${formatDurationHoursMins(dh.todayWorkMinutes)} · Late-night ${formatDurationHoursMins(dh.todayLateNightMinutes)}.")
+        }
         sb.appendLine()
         sb.appendLine("4. Priority Actions")
         snapshot.insights.take(3).forEachIndexed { idx, ins ->
@@ -1288,6 +1523,8 @@ object ExecutiveAnalyticsEngine {
             "leak", "category", "spend", "budget", "alcohol", "cigar", "tobacco",
             "ssf", "credit", "loan", "payoff", "ashad", "sapati", "net worth", "balance",
             "email", "inbox", "mail", "gmail", "outlook",
+            "whatsapp", "wa chat", "project", "margin", "profit", "deliverable", "google doc", "work file",
+            "youtube", "facebook", "twitter", "chrome", "browsing", "history", "scroll", "screen time", "digital habit", "focus score", "distract",
             "schedule", "calendar", "meeting", "task", "work", "remind",
             "step", "walk", "physical", "exercise", "calor", "sleep", "heart", "watch"
         ).any { q.contains(it) }
@@ -1870,6 +2107,39 @@ object ExecutiveAnalyticsEngine {
                         appendLine("$label Spending Breakdown (${formatMoney(c, totalDebit)} spent${if (totalCredit > 0) " · ${formatMoney(c, totalCredit)} received" else ""}):")
                         append(lines)
                         if (clarifyNote.isNotEmpty()) append(clarifyNote)
+                    }.trim()
+                }
+            }
+            q.contains("youtube") || q.contains("facebook") || q.contains("twitter") || q.contains("chrome") ||
+                q.contains("browsing") || q.contains("history") || q.contains("scroll") || q.contains("screen time") ||
+                q.contains("digital habit") || q.contains("focus score") || q.contains("distract") -> {
+                val dh = snapshot.digitalHabits
+                if (!dh.hasAnyUsageData && dh.totalStoredActivityItems == 0) {
+                    "No digital habits or browsing history data is synced yet. Open Health → Habits to grant Android Usage Access (for YouTube, Facebook, X, Chrome, WhatsApp, Docs/Sheets screen time) or import Chrome/YouTube Google Takeout JSON."
+                } else {
+                    buildString {
+                        appendLine("Digital Habits & Focus Coach:")
+                        if (dh.hasAnyUsageData) {
+                            appendLine("• Focus Score: ${dh.focusScorePct}% | Daily Social Cap: ${profile.dailySocialLimitMinutes}m")
+                            appendLine("• Today: ${formatDurationHoursMins(dh.todayTotalMinutes)} total · Social/Video ${formatDurationHoursMins(dh.todaySocialMinutes)} · Work/Docs ${formatDurationHoursMins(dh.todayWorkMinutes)} · Browsing ${formatDurationHoursMins(dh.todayBrowsingMinutes)} · Late-night ${formatDurationHoursMins(dh.todayLateNightMinutes)}")
+                            appendLine("• 7-Day Avg: Social ${formatDurationHoursMins(dh.avgDailySocialMinutes7d)}/day · Work ${formatDurationHoursMins(dh.avgDailyWorkMinutes7d)}/day · Late-night total ${formatDurationHoursMins(dh.totalLateNightMinutes7d)}")
+                            val top = dh.topAppsToday.ifEmpty { dh.topApps7d }.take(6)
+                            if (top.isNotEmpty()) {
+                                appendLine()
+                                appendLine(if (dh.topAppsToday.isNotEmpty()) "Top Apps Today:" else "Top Apps (7 Days):")
+                                top.forEach { app ->
+                                    val lateTag = if (app.lateNightMinutes > 0) " · ${formatDurationHoursMins(app.lateNightMinutes)} late-night" else ""
+                                    appendLine("• ${app.appLabel} (${app.category.label}): ${formatDurationHoursMins(app.totalMinutes)} · ${app.launchCount} opens$lateTag")
+                                }
+                            }
+                        }
+                        if (dh.topDomainsOrChannels.isNotEmpty()) {
+                            appendLine()
+                            appendLine("Top Chrome Domains & YouTube Channels (${dh.totalStoredActivityItems} stored items):")
+                            dh.topDomainsOrChannels.take(6).forEach { d ->
+                                appendLine("• ${d.label}: ${d.count} items")
+                            }
+                        }
                     }.trim()
                 }
             }

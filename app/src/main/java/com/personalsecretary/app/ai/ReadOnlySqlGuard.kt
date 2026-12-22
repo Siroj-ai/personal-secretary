@@ -12,7 +12,7 @@ internal sealed interface SqlValidationResult {
  *
  * Only single-statement SELECT / WITH ... SELECT queries against non-secret tables
  * (transactions, transaction_splits, daily_steps, secretary_tasks, email_alerts,
- * whatsapp_messages, work_projects, work_documents) are permitted.
+ * whatsapp_messages, work_projects, work_documents, app_usage_daily, digital_activity_items) are permitted.
  * Blocks all mutating statements, PRAGMAs, multi-statement semicolons, comments, and any access
  * to `app_kv` (which stores user tokens/API keys) or `chat_messages`.
  */

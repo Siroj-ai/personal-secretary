@@ -4,7 +4,9 @@ import com.google.ai.edge.litertlm.OpenApiTool
 import com.google.ai.edge.litertlm.ToolProvider
 import com.google.ai.edge.litertlm.tool
 import com.personalsecretary.app.data.AccountType
+import com.personalsecretary.app.data.AppUsageDailyRecord
 import com.personalsecretary.app.data.DayBookParserAndHygiene
+import com.personalsecretary.app.data.DigitalActivityItem
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.ExecutiveSnapshot
 import com.personalsecretary.app.data.SecretaryDatabase
@@ -131,6 +133,8 @@ class AdvisorToolBox(
     private val workProjects: List<WorkProject> = snapshot.activeProjects,
     private val workDocuments: List<WorkDocumentSummary> = snapshot.recentWorkDocs,
     private val whatsappMessages: List<WhatsAppMessageItem> = snapshot.recentWhatsAppMessages,
+    private val appUsageRecords: List<AppUsageDailyRecord> = emptyList(),
+    private val digitalActivityItems: List<DigitalActivityItem> = snapshot.digitalHabits.recentActivityItems,
     private val isCloudRequest: Boolean = false,
     private val onToolExecuting: (String) -> Unit = {}
 ) {
@@ -267,6 +271,27 @@ class AdvisorToolBox(
                             }
                         }
                     }
+                    TOOL_GET_DIGITAL_HABITS -> {
+                        val blocked = obj.str("privacy_note")
+                        if (blocked != null) {
+                            appendLine("• $blocked")
+                        } else {
+                            val score = obj.intVal("focus_score_pct") ?: 0
+                            val soc = obj.intVal("today_social_minutes") ?: 0
+                            val wrk = obj.intVal("today_work_minutes") ?: 0
+                            val late = obj.intVal("today_late_night_minutes") ?: 0
+                            appendLine("• Focus Score: **$score%** · Social/Video: ${ExecutiveAnalyticsEngine.formatDurationHoursMins(soc)} · Work/Docs: ${ExecutiveAnalyticsEngine.formatDurationHoursMins(wrk)} · Late-night: ${ExecutiveAnalyticsEngine.formatDurationHoursMins(late)}")
+                            val topApps = (obj["top_apps_today"] as? JsonArray)?.takeIf { it.isNotEmpty() }
+                                ?: (obj["top_apps_7d"] as? JsonArray)
+                            topApps?.take(6)?.forEach { el ->
+                                val a = el as? JsonObject ?: return@forEach
+                                val label = a.str("app") ?: return@forEach
+                                val mins = a.intVal("minutes") ?: 0
+                                val opens = a.intVal("launches") ?: 0
+                                appendLine("  - $label: ${ExecutiveAnalyticsEngine.formatDurationHoursMins(mins)} ($opens opens)")
+                            }
+                        }
+                    }
                     else -> {
                         val msg = obj.str("message") ?: obj.str("status") ?: obj.str("error")
                         if (msg != null) {
@@ -334,6 +359,7 @@ class AdvisorToolBox(
                 TOOL_GET_WORK_PROJECTS -> runGetWorkProjects(args)
                 TOOL_SEARCH_WORK_DOCUMENTS -> runSearchWorkDocuments(args)
                 TOOL_SEARCH_WHATSAPP_CHATS -> runSearchWhatsAppChats(args)
+                TOOL_GET_DIGITAL_HABITS -> runGetDigitalHabits(args)
                 TOOL_UPSERT_WORK_PROJECT -> runUpsertWorkProject(args)
                 TOOL_CREATE_TASK_REMINDER -> runCreateTaskReminder(args)
                 TOOL_COMPLETE_TASK -> runCompleteTask(args)
@@ -915,6 +941,14 @@ class AdvisorToolBox(
                 put("error", "WhatsApp queries by Cloud AI are disabled in Secretary Setup.")
             }
         }
+        if (isCloudRequest && !profile.allowCloudReadDigitalHabits &&
+            (sql.contains("app_usage_daily", ignoreCase = true) || sql.contains("digital_activity_items", ignoreCase = true))
+        ) {
+            return buildJsonObject {
+                put("privacy_blocked", true)
+                put("error", "Digital habits & browsing queries by Cloud AI are disabled in Secretary Setup.")
+            }
+        }
         val maxRows = (args.intVal("max_rows") ?: 30).coerceIn(1, 50)
         return delegate.runReadOnlySql(sql, maxRows).fold(
             onSuccess = { table ->
@@ -1190,6 +1224,109 @@ class AdvisorToolBox(
         }
     }
 
+    private fun runGetDigitalHabits(args: JsonObject): JsonObject {
+        if (isCloudRequest && !profile.allowCloudReadDigitalHabits) {
+            return buildJsonObject {
+                put("privacy_blocked", true)
+                put("privacy_note", "Digital habits & browsing access for Cloud AI is disabled in Secretary Setup. Enable 'Allow Cloud AI to read Digital Habits' or use local Gemma.")
+            }
+        }
+        val query = args.str("query")?.lowercase(Locale.US)
+        val sourceFilter = (args.str("source") ?: "all").lowercase(Locale.US)
+        val limit = (args.intVal("limit") ?: 12).coerceIn(1, 25)
+        val dtFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+        val zone = ZoneId.systemDefault()
+
+        val dh = snapshot.digitalHabits
+        val pool = if (digitalActivityItems.isNotEmpty()) digitalActivityItems else dh.recentActivityItems
+        val matchedItems = pool
+            .sortedByDescending { it.timestampMillis }
+            .filter { item ->
+                val okSource = when (sourceFilter) {
+                    "chrome", "browser" -> item.source == "CHROME_HISTORY"
+                    "youtube", "yt" -> item.source == "YOUTUBE_HISTORY"
+                    "shared", "saved" -> item.source == "SHARED_LINK"
+                    else -> true
+                }
+                val okQuery = query == null ||
+                    item.title.contains(query, ignoreCase = true) ||
+                    item.domainOrChannel.contains(query, ignoreCase = true) ||
+                    item.topicTag.contains(query, ignoreCase = true) ||
+                    item.url.contains(query, ignoreCase = true)
+                okSource && okQuery
+            }
+            .take(limit)
+
+        return buildJsonObject {
+            put("has_usage_permission", dh.hasUsagePermission)
+            put("last_sync", dh.lastHabitsSyncLabel)
+            put("focus_score_pct", dh.focusScorePct)
+            put("daily_social_limit_minutes", profile.dailySocialLimitMinutes)
+            put("today_total_minutes", dh.todayTotalMinutes)
+            put("today_social_minutes", dh.todaySocialMinutes)
+            put("today_work_minutes", dh.todayWorkMinutes)
+            put("today_browsing_minutes", dh.todayBrowsingMinutes)
+            put("today_communication_minutes", dh.todayCommunicationMinutes)
+            put("today_late_night_minutes", dh.todayLateNightMinutes)
+            put("avg_daily_social_minutes_7d", dh.avgDailySocialMinutes7d)
+            put("avg_daily_work_minutes_7d", dh.avgDailyWorkMinutes7d)
+            put("total_late_night_minutes_7d", dh.totalLateNightMinutes7d)
+            put("tracked_usage_records_count", appUsageRecords.size)
+            put("top_apps_today", buildJsonArray {
+                dh.topAppsToday.take(8).forEach { app ->
+                    add(buildJsonObject {
+                        put("app", app.appLabel)
+                        put("category", app.category.label)
+                        put("minutes", app.totalMinutes)
+                        put("launches", app.launchCount)
+                        put("late_night_minutes", app.lateNightMinutes)
+                    })
+                }
+            })
+            put("top_apps_7d", buildJsonArray {
+                dh.topApps7d.take(10).forEach { app ->
+                    add(buildJsonObject {
+                        put("app", app.appLabel)
+                        put("category", app.category.label)
+                        put("minutes", app.totalMinutes)
+                        put("launches", app.launchCount)
+                        put("late_night_minutes", app.lateNightMinutes)
+                    })
+                }
+            })
+            put("top_domains_and_channels", buildJsonArray {
+                dh.topDomainsOrChannels.take(8).forEach { d ->
+                    add(buildJsonObject {
+                        put("label", d.label)
+                        put("count", d.count)
+                        if (d.source.isNotBlank()) put("source", d.source)
+                    })
+                }
+            })
+            put("top_topics", buildJsonArray {
+                dh.topTopics.take(6).forEach { t ->
+                    add(buildJsonObject {
+                        put("topic", t.label)
+                        put("count", t.count)
+                    })
+                }
+            })
+            put("total_stored_activity_items", pool.size)
+            put("matched_activity_items", buildJsonArray {
+                matchedItems.forEach { item ->
+                    add(buildJsonObject {
+                        put("source", item.source)
+                        put("title", item.title)
+                        put("domain_or_channel", item.domainOrChannel)
+                        put("topic", item.topicTag)
+                        put("time", Instant.ofEpochMilli(item.timestampMillis).atZone(zone).format(dtFmt))
+                        if (item.url.isNotBlank()) put("url", item.url)
+                    })
+                }
+            })
+        }
+    }
+
     private fun runUpsertWorkProject(args: JsonObject): JsonObject {
         val delegate = actionDelegate
             ?: return buildJsonObject { put("error", "Work project updates are unavailable in this context.") }
@@ -1225,6 +1362,7 @@ class AdvisorToolBox(
         const val TOOL_GET_WORK_PROJECTS = "get_work_projects"
         const val TOOL_SEARCH_WORK_DOCUMENTS = "search_work_documents"
         const val TOOL_SEARCH_WHATSAPP_CHATS = "search_whatsapp_chats"
+        const val TOOL_GET_DIGITAL_HABITS = "get_digital_habits"
         const val TOOL_UPSERT_WORK_PROJECT = "upsert_work_project"
         const val TOOL_CREATE_TASK_REMINDER = "create_task_reminder"
         const val TOOL_COMPLETE_TASK = "complete_task"
@@ -1303,12 +1441,22 @@ class AdvisorToolBox(
             ),
             AdvisorToolSpec(
                 name = TOOL_RUN_SQL_QUERY,
-                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions, project margins, comms). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read), whatsapp_messages(chat_title, sender, message_text, timestamp_millis, is_group, source, is_read), work_projects(id, name, client_or_org, category, status, completion_pct, pending_items, estimated_revenue, direct_cost, net_profit, margin_pct, start_date_iso, due_date_iso, notes), work_documents(id, title, mime_type, folder_name, last_modified_iso, snippet, linked_project_name). Filter out date_iso='0000-00-00' in financial queries.",
+                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions, project margins, comms, app habits). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read), whatsapp_messages(chat_title, sender, message_text, timestamp_millis, is_group, source, is_read), work_projects(id, name, client_or_org, category, status, completion_pct, pending_items, estimated_revenue, direct_cost, net_profit, margin_pct, start_date_iso, due_date_iso, notes), work_documents(id, title, mime_type, folder_name, last_modified_iso, snippet, linked_project_name), app_usage_daily(date_iso, package_name, app_label, category, foreground_minutes, launch_count, late_night_minutes), digital_activity_items(source, title, url, domain_or_channel, topic_tag, timestamp_millis, notes). Filter out date_iso='0000-00-00' in financial queries.",
                 friendlyStatus = "Running SQLite analytics query...",
                 requiresActionDelegate = true,
                 params = listOf(
                     AdvisorToolParamSpec("sql", "string", "Single read-only SQLite SELECT (or WITH ... SELECT) statement.", required = true),
                     AdvisorToolParamSpec("max_rows", "integer", "Optional row cap (1 to 50). Default 30.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_GET_DIGITAL_HABITS,
+                description = "Get the user's Android screen time, Focus Score, social/video scrolling habits (YouTube, Facebook, X, Instagram, TikTok), work/docs app time (Google Sheets, Docs, Email), late-night scrolling (22:00-03:59), and imported Chrome browsing history, YouTube watch history, or shared research links for personal and work life coaching.",
+                friendlyStatus = "Analyzing digital habits & browsing...",
+                params = listOf(
+                    AdvisorToolParamSpec("query", "string", "Optional keyword to filter Chrome history, YouTube watch history, or saved links by title, domain, channel, or topic."),
+                    AdvisorToolParamSpec("source", "string", "Optional filter for activity items: 'all', 'chrome', 'youtube', or 'shared'. Default 'all'.", listOf("all", "chrome", "youtube", "shared")),
+                    AdvisorToolParamSpec("limit", "integer", "Max browsing/watch/saved items to return (1 to 25). Default 12.")
                 )
             ),
             AdvisorToolSpec(

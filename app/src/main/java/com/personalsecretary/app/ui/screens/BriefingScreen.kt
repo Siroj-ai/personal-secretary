@@ -273,13 +273,18 @@ fun BriefingScreen(
                     snapshot.todaySteps > 0L && (stepProgress * 100).toInt() == 0 -> "<1%"
                     else -> "${(stepProgress * 100).toInt()}%"
                 }
-                val watchExtra = if (snapshot.healthVitals.lastNightSleepMinutes > 0) {
-                    " · Sleep ${ExecutiveAnalyticsEngine.formatDurationHoursMins(snapshot.healthVitals.lastNightSleepMinutes)}"
-                } else ""
+                val watchExtra = buildString {
+                    if (snapshot.healthVitals.lastNightSleepMinutes > 0) {
+                        append(" · Sleep ${ExecutiveAnalyticsEngine.formatDurationHoursMins(snapshot.healthVitals.lastNightSleepMinutes)}")
+                    }
+                    if (snapshot.digitalHabits.hasAnyUsageData) {
+                        append(" · Focus ${snapshot.digitalHabits.focusScorePct}%")
+                    }
+                }
                 PillarPulseRow(
                     icon = Icons.AutoMirrored.Filled.DirectionsWalk,
                     iconTint = EmeraldAccent,
-                    title = "Health & Watch (OP 13)",
+                    title = "Health, Watch & Habits",
                     headline = "${String.format(Locale.US, "%,d", snapshot.todaySteps)} steps",
                     subtitle = "${String.format(Locale.US, "%.2f", snapshot.todayMetrics.distanceKm)} km · ${snapshot.todayMetrics.caloriesKcal} kcal · Goal ${String.format(Locale.US, "%,d", profile.dailyStepGoal)}$watchExtra",
                     ringProgress = if (snapshot.todaySteps > 0L) stepProgress.coerceAtLeast(0.02f) else 0f,
