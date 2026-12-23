@@ -1,22 +1,24 @@
 # Work Workspace Google Apps Script Bridge (Docs, Sheets & Projects)
 
-This optional Google Apps Script Web App lets **Personal Secretary** read your recently edited **Google Docs** and **Google Sheets** from a single chosen Work folder in Google Drive, and sync your **`Work Projects`** sheet (completion %, pending items, revenue, direct cost, net profit, and gross margin %).
+This optional Google Apps Script Web App lets **Personal Secretary** read your recently edited **Google Docs** and **Google Sheets** across Google Drive (or inside one chosen Work folder), and sync your **`Work Projects`** sheet (completion %, pending items, revenue, direct cost, net profit, and gross margin %).
 
 ## Setup (3 minutes)
 
-1. Create (or open) a Google Sheet named **`Work Projects`** inside your Work folder in Google Drive.
-2. Open **Extensions → Apps Script**, paste the code below, and replace `DEFAULT_WORK_FOLDER_ID` with your Google Drive Work folder ID *(the ID after `/folders/` in your Drive URL)*.
+1. Create (or open) a Google Sheet named **`Work Projects`** in Google Drive.
+2. Open **Extensions → Apps Script**, paste the code below. Leave `DEFAULT_WORK_FOLDER_ID = ""` to automatically sync your 25 most recently edited Google Docs & Sheets across Drive, or paste a single Drive folder ID *(after `/folders/` in your Drive URL)* to limit scanning to that folder only.
 3. Click **Deploy → New deployment → Web app**:
    - **Execute as:** `Me`
    - **Who has access:** `Anyone` *(only this private URL grants access; keep it out of public repos)*.
-4. Copy the Web App URL (`https://script.google.com/macros/s/.../exec`) into **Personal Secretary → Health → Secretary Setup → Work Workspace (Docs & Sheets)** and tap **Save & Sync Work**.
+4. Copy the Web App URL (`https://script.google.com/macros/s/.../exec`) into **Personal Secretary → Health → Setup → Work Workspace (Google Docs & Sheets)** and tap **Save & Sync Work**.
 
-> **Privacy Scope:** This script only reads files inside the single folder ID you specify (up to the 25 most recently modified Google Docs and Sheets, truncated to short text previews). It never scans unrelated Drive folders.
+> **Privacy Scope:** When `DEFAULT_WORK_FOLDER_ID` (or the app's Folder ID field) is set, the script only reads files inside that single folder. When left blank, it scans your 25 most recently modified Google Docs & Sheets in Drive (short text/table previews only, with a 45-second execution guard).
 
 ```javascript
-const DEFAULT_WORK_FOLDER_ID = ""; // Paste your Google Drive Work folder ID here
+const DEFAULT_WORK_FOLDER_ID = ""; // Leave blank for 25 most recent Docs & Sheets across Drive, or paste a Drive folder ID
 const MAX_DOCS_TO_SCAN = 25;
+const MAX_CANDIDATES_TO_CHECK = 150;
 const MAX_SNIPPET_CHARS = 1200;
+const MAX_SCAN_ELAPSED_MS = 45000;
 const PROJECTS_SHEET_NAME = "Work Projects";
 
 function doGet(e) {
@@ -26,9 +28,10 @@ function doGet(e) {
   }
   const folderId = ((e && e.parameter && e.parameter.folderId) || DEFAULT_WORK_FOLDER_ID || "").trim();
   const projects = readWorkProjects();
-  const documents = folderId ? scanWorkFolderDocuments(folderId) : [];
+  const documents = folderId ? scanWorkFolderDocuments(folderId) : scanAllRecentDriveDocuments();
   return jsonResponse({
     ok: true,
+    scope: folderId ? "folder" : "all_drive",
     projects: projects,
     documents: documents
   });
@@ -158,29 +161,97 @@ function upsertWorkProjectLocked(p) {
   return { ok: true, message: "Added '" + name + "' to Work Projects sheet" };
 }
 
+function scanAllRecentDriveDocuments() {
+  const startedMs = Date.now();
+  const activeSsId = safeActiveSpreadsheetId();
+  const seen = {};
+  const collected = [];
+
+  const cutoff = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000);
+  const cutoffIso = Utilities.formatDate(cutoff, "GMT", "yyyy-MM-dd'T'HH:mm:ss");
+  const mimeClause = "(mimeType = '" + MimeType.GOOGLE_DOCS + "' or mimeType = '" + MimeType.GOOGLE_SHEETS + "')";
+
+  collectSearchResults("trashed = false and " + mimeClause + " and modifiedDate > '" + cutoffIso + "'", activeSsId, seen, collected);
+  if (collected.length < MAX_DOCS_TO_SCAN) {
+    collectSearchResults("trashed = false and " + mimeClause, activeSsId, seen, collected);
+  }
+
+  collected.sort((a, b) => b.updatedMs - a.updatedMs);
+  return buildDocumentSummaries(collected.slice(0, MAX_DOCS_TO_SCAN), startedMs);
+}
+
+function collectSearchResults(query, skipId, seen, out) {
+  const files = DriveApp.searchFiles(query);
+  while (files.hasNext() && out.length < MAX_CANDIDATES_TO_CHECK) {
+    const f = files.next();
+    const fid = f.getId();
+    if (fid === skipId || seen[fid]) continue;
+    seen[fid] = true;
+    let folderLabel = "My Drive";
+    try {
+      const parents = f.getParents();
+      if (parents.hasNext()) {
+        folderLabel = parents.next().getName();
+      }
+    } catch (err) {
+      folderLabel = "Shared / Drive";
+    }
+    out.push({
+      id: fid,
+      title: f.getName(),
+      mimeType: f.getMimeType(),
+      url: f.getUrl(),
+      folderName: folderLabel,
+      updatedMs: f.getLastUpdated().getTime()
+    });
+  }
+}
+
+function safeActiveSpreadsheetId() {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    return ss ? ss.getId() : "";
+  } catch (err) {
+    return "";
+  }
+}
+
 function scanWorkFolderDocuments(folderId) {
+  const startedMs = Date.now();
+  const activeSsId = safeActiveSpreadsheetId();
   const folder = DriveApp.getFolderById(folderId);
   const folderName = folder.getName();
   const collected = [];
-  collectFolderFiles(folder, folderName, collected, 0);
+  collectFolderFiles(folder, folderName, activeSsId, collected, 0);
 
   collected.sort((a, b) => b.updatedMs - a.updatedMs);
-  return collected.slice(0, MAX_DOCS_TO_SCAN).map((item) => ({
-    id: item.id,
-    title: item.title,
-    mimeType: item.mimeType,
-    url: item.url,
-    folderName: item.folderName,
-    lastModifiedIso: Utilities.formatDate(new Date(item.updatedMs), Session.getScriptTimeZone(), "yyyy-MM-dd"),
-    snippet: extractDocumentSnippet(item.id, item.mimeType)
-  }));
+  return buildDocumentSummaries(collected.slice(0, MAX_DOCS_TO_SCAN), startedMs);
 }
 
-function collectFolderFiles(folder, folderLabel, out, depth) {
+function buildDocumentSummaries(items, startedMs) {
+  const tz = Session.getScriptTimeZone();
+  return items.map((item) => {
+    const elapsed = Date.now() - startedMs;
+    const snippet = elapsed < MAX_SCAN_ELAPSED_MS
+      ? extractDocumentSnippet(item.id, item.mimeType)
+      : "Preview deferred to stay within Apps Script time limit.";
+    return {
+      id: item.id,
+      title: item.title,
+      mimeType: item.mimeType,
+      url: item.url,
+      folderName: item.folderName,
+      lastModifiedIso: Utilities.formatDate(new Date(item.updatedMs), tz, "yyyy-MM-dd"),
+      snippet: snippet
+    };
+  });
+}
+
+function collectFolderFiles(folder, folderLabel, skipId, out, depth) {
   const files = folder.getFiles();
   while (files.hasNext() && out.length < 80) {
     const f = files.next();
-    if (f.isTrashed()) continue;
+    if (f.isTrashed() || f.getId() === skipId) continue;
     const mime = f.getMimeType();
     if (mime !== MimeType.GOOGLE_DOCS && mime !== MimeType.GOOGLE_SHEETS) continue;
     out.push({
@@ -197,7 +268,7 @@ function collectFolderFiles(folder, folderLabel, out, depth) {
     while (subs.hasNext() && out.length < 80) {
       const sub = subs.next();
       if (!sub.isTrashed()) {
-        collectFolderFiles(sub, folderLabel + "/" + sub.getName(), out, depth + 1);
+        collectFolderFiles(sub, folderLabel + "/" + sub.getName(), skipId, out, depth + 1);
       }
     }
   }
