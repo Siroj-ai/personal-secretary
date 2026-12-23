@@ -292,6 +292,16 @@ class AdvisorToolBox(
                             }
                         }
                     }
+                    TOOL_GET_CHIEF_OF_STAFF_BRIEF -> {
+                        obj.str("weekly_headline")?.let { appendLine("• $it") }
+                        val sugs = obj["proactive_suggestions"] as? JsonArray
+                        sugs?.take(5)?.forEach { el ->
+                            val s = el as? JsonObject ?: return@forEach
+                            val title = s.str("title") ?: return@forEach
+                            val type = s.str("type") ?: ""
+                            appendLine("  - [$type] $title")
+                        }
+                    }
                     else -> {
                         val msg = obj.str("message") ?: obj.str("status") ?: obj.str("error")
                         if (msg != null) {
@@ -360,6 +370,7 @@ class AdvisorToolBox(
                 TOOL_SEARCH_WORK_DOCUMENTS -> runSearchWorkDocuments(args)
                 TOOL_SEARCH_WHATSAPP_CHATS -> runSearchWhatsAppChats(args)
                 TOOL_GET_DIGITAL_HABITS -> runGetDigitalHabits(args)
+                TOOL_GET_CHIEF_OF_STAFF_BRIEF -> runGetChiefOfStaffBrief()
                 TOOL_UPSERT_WORK_PROJECT -> runUpsertWorkProject(args)
                 TOOL_CREATE_TASK_REMINDER -> runCreateTaskReminder(args)
                 TOOL_COMPLETE_TASK -> runCompleteTask(args)
@@ -1327,6 +1338,60 @@ class AdvisorToolBox(
         }
     }
 
+    private fun runGetChiefOfStaffBrief(): JsonObject {
+        val allowEmailInCloud = !isCloudRequest || profile.allowCloudReadEmail
+        val allowWhatsAppInCloud = !isCloudRequest || profile.allowCloudReadWhatsApp
+        val allowHabitsInCloud = !isCloudRequest || profile.allowCloudReadDigitalHabits
+
+        val visibleSuggestions = snapshot.proactiveSuggestions.filter { s ->
+            when (s.sourceDomain) {
+                "EMAIL" -> allowEmailInCloud
+                "WHATSAPP" -> allowWhatsAppInCloud
+                "HABITS" -> allowHabitsInCloud
+                else -> true
+            }
+        }
+        val wp = snapshot.weeklyExecutiveProfile
+        val filteredWorkPatterns = wp.workPatterns.filterNot { line ->
+            !allowEmailInCloud && !allowWhatsAppInCloud && line.startsWith("Comms load:", ignoreCase = true)
+        }
+        val filteredRules = wp.recommendedFocusRules.filterNot { line ->
+            !allowHabitsInCloud && (line.contains("social", ignoreCase = true) || line.contains("scroll", ignoreCase = true))
+        }
+        val safeHeadline = if (!allowHabitsInCloud && wp.headline.contains("focus score", ignoreCase = true)) {
+            "Weekly executive profile active (digital habits hidden by Cloud AI privacy setting)."
+        } else {
+            wp.headline
+        }
+        return buildJsonObject {
+            put("week_label", wp.weekLabel)
+            put("weekly_headline", safeHeadline)
+            put("top_active_work_themes", buildJsonArray { wp.topActiveWorkThemes.forEach { add(JsonPrimitive(it)) } })
+            put("work_patterns", buildJsonArray { filteredWorkPatterns.forEach { add(JsonPrimitive(it)) } })
+            put("financial_patterns", buildJsonArray { wp.financialPatterns.forEach { add(JsonPrimitive(it)) } })
+            if (allowHabitsInCloud) {
+                put("personal_habit_patterns", buildJsonArray { wp.personalHabitPatterns.forEach { add(JsonPrimitive(it)) } })
+            } else {
+                put("habits_privacy_blocked", true)
+            }
+            put("recommended_focus_rules", buildJsonArray { filteredRules.forEach { add(JsonPrimitive(it)) } })
+            put("proactive_suggestions", buildJsonArray {
+                visibleSuggestions.forEach { s ->
+                    add(buildJsonObject {
+                        put("id", s.id)
+                        put("type", s.type.label)
+                        put("source", s.sourceLabel)
+                        put("title", s.title)
+                        put("detail", s.detail)
+                        put("recommended_action", s.primaryActionLabel)
+                        if (s.proposedProjectName.isNotBlank()) put("proposed_project_name", s.proposedProjectName)
+                        if (s.proposedTaskTitle.isNotBlank()) put("proposed_task_title", s.proposedTaskTitle)
+                    })
+                }
+            })
+        }
+    }
+
     private fun runUpsertWorkProject(args: JsonObject): JsonObject {
         val delegate = actionDelegate
             ?: return buildJsonObject { put("error", "Work project updates are unavailable in this context.") }
@@ -1363,6 +1428,7 @@ class AdvisorToolBox(
         const val TOOL_SEARCH_WORK_DOCUMENTS = "search_work_documents"
         const val TOOL_SEARCH_WHATSAPP_CHATS = "search_whatsapp_chats"
         const val TOOL_GET_DIGITAL_HABITS = "get_digital_habits"
+        const val TOOL_GET_CHIEF_OF_STAFF_BRIEF = "get_chief_of_staff_brief"
         const val TOOL_UPSERT_WORK_PROJECT = "upsert_work_project"
         const val TOOL_CREATE_TASK_REMINDER = "create_task_reminder"
         const val TOOL_COMPLETE_TASK = "complete_task"
@@ -1458,6 +1524,12 @@ class AdvisorToolBox(
                     AdvisorToolParamSpec("source", "string", "Optional filter for activity items: 'all', 'chrome', 'youtube', or 'shared'. Default 'all'.", listOf("all", "chrome", "youtube", "shared")),
                     AdvisorToolParamSpec("limit", "integer", "Max browsing/watch/saved items to return (1 to 25). Default 12.")
                 )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_GET_CHIEF_OF_STAFF_BRIEF,
+                description = "Get Clara's proactive Chief-of-Staff Autopilot suggestions (untracked active Google Drive projects, open Email/WhatsApp follow-up promises, personal habit resets, money levers) and the synthesized Living Weekly Executive Profile (work, financial, and personal patterns + focus rules).",
+                friendlyStatus = "Loading Chief-of-Staff Autopilot brief...",
+                params = emptyList()
             ),
             AdvisorToolSpec(
                 name = TOOL_SEARCH_WHATSAPP_CHATS,

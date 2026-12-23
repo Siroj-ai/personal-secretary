@@ -376,8 +376,54 @@ data class SecretaryProfile(
     val allowCloudReadEmail: Boolean = true,
     val allowCloudReadWhatsApp: Boolean = true,
     val dailySocialLimitMinutes: Int = 90,
-    val allowCloudReadDigitalHabits: Boolean = true
+    val allowCloudReadDigitalHabits: Boolean = true,
+    val autoSyncWorkAndImap: Boolean = true,
+    val morningDigestEnabled: Boolean = true,
+    val eveningWindDownEnabled: Boolean = true
 )
+
+@Serializable
+enum class ProactiveSuggestionType(val label: String) {
+    TRACK_WORK_PROJECT("Project Discovery"),
+    FOLLOW_UP_REMINDER("Follow-Up Radar"),
+    HABIT_RESET("Personal Reset"),
+    FINANCIAL_ACTION("Money Lever")
+}
+
+@Serializable
+data class ProactiveSuggestion(
+    val id: String,
+    val type: ProactiveSuggestionType,
+    val title: String,
+    val detail: String,
+    val sourceLabel: String,
+    val sourceDomain: String = "WORK", // "DRIVE", "EMAIL", "WHATSAPP", "HABITS", "FINANCE"
+    val primaryActionLabel: String,
+    val proposedProjectName: String = "",
+    val proposedProjectUrl: String = "",
+    val proposedProjectNotes: String = "",
+    val proposedTaskTitle: String = "",
+    val proposedTaskNotes: String = "",
+    val proposedTaskDueHoursFromNow: Int = 18,
+    val advisorPrompt: String = "",
+    val priorityScore: Int = 50
+)
+
+@Serializable
+data class WeeklyExecutiveProfile(
+    val weekLabel: String = "",
+    val generatedAtMillis: Long = 0L,
+    val headline: String = "",
+    val workPatterns: List<String> = emptyList(),
+    val financialPatterns: List<String> = emptyList(),
+    val personalHabitPatterns: List<String> = emptyList(),
+    val recommendedFocusRules: List<String> = emptyList(),
+    val topActiveWorkThemes: List<String> = emptyList(),
+    val memorySummaryLine: String = ""
+) {
+    val hasContent: Boolean
+        get() = headline.isNotBlank() || workPatterns.isNotEmpty() || personalHabitPatterns.isNotEmpty()
+}
 
 @Serializable
 enum class AppHabitCategory(val label: String) {
@@ -703,5 +749,7 @@ data class ExecutiveSnapshot(
     val activeProjects: List<WorkProject> = emptyList(),
     val recentWorkDocs: List<WorkDocumentSummary> = emptyList(),
     val digitalHabits: DigitalHabitsSummary = DigitalHabitsSummary(),
+    val proactiveSuggestions: List<ProactiveSuggestion> = emptyList(),
+    val weeklyExecutiveProfile: WeeklyExecutiveProfile = WeeklyExecutiveProfile(),
     val insights: List<ExecutiveInsight> = emptyList()
 )

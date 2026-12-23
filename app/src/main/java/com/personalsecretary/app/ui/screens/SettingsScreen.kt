@@ -138,7 +138,8 @@ fun SettingsScreen(
     onTestClaraVoice: () -> Unit,
     onStopSpeaking: () -> Unit,
     onCheckForUpdate: () -> Unit,
-    onDownloadAndInstallUpdate: () -> Unit
+    onDownloadAndInstallUpdate: () -> Unit,
+    onRunAutopilotNow: () -> Unit = {}
 ) {
     var userName by remember(profile.userName) { mutableStateOf(profile.userName) }
     var secretaryName by remember(profile.secretaryName) { mutableStateOf(profile.secretaryName) }
@@ -1326,7 +1327,70 @@ fun SettingsScreen(
                         }
                     }
 
-                    // 2. GitHub OTA Self-Updates
+                    // 2. Chief-of-Staff Autopilot Controls
+                    item {
+                        ExecutiveCard(borderColor = AccentGold.copy(alpha = 0.45f)) {
+                            SectionHeader(
+                                title = "Chief-of-Staff Autopilot",
+                                subtitle = "Proactive background sync, project discovery, follow-ups & daily digests"
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-sync Drive, IMAP & Habits", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                    Text("Silently refreshes Docs/Sheets, company IMAP & screen time in background", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                                }
+                                Switch(
+                                    checked = profile.autoSyncWorkAndImap,
+                                    onCheckedChange = { onSaveProfile(profile.copy(autoSyncWorkAndImap = it)) }
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Morning Executive Digest", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                    Text("7:30 – 11:30 AM summary of top follow-ups, daily cap & priorities", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                                }
+                                Switch(
+                                    checked = profile.morningDigestEnabled,
+                                    onCheckedChange = { onSaveProfile(profile.copy(morningDigestEnabled = it)) }
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Evening Wind-Down Check", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                    Text("8:00 – 9:55 PM check on spend, steps, social scroll & tomorrow's #1", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                                }
+                                Switch(
+                                    checked = profile.eveningWindDownEnabled,
+                                    onCheckedChange = { onSaveProfile(profile.copy(eveningWindDownEnabled = it)) }
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = onRunAutopilotNow,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Run Autopilot Sync & Check Now")
+                            }
+                        }
+                    }
+
+                    // 3. GitHub OTA Self-Updates
                     item {
                         ExecutiveCard(
                             borderColor = if (otaState.availableRelease != null) AccentGold else CardBorder

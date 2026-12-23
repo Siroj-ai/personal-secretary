@@ -9,6 +9,12 @@ import java.time.LocalTime
 internal fun isDailyBriefingQuietHours(time: LocalTime): Boolean =
     time >= LocalTime.of(22, 0) || time < LocalTime.of(7, 0)
 
+internal fun isMorningDigestWindow(time: LocalTime): Boolean =
+    time >= LocalTime.of(7, 30) && time < LocalTime.of(11, 30)
+
+internal fun isEveningWindDownWindow(time: LocalTime): Boolean =
+    time >= LocalTime.of(20, 0) && time < LocalTime.of(21, 55)
+
 internal fun dailyBriefingAlertFingerprint(
     title: String,
     body: String,

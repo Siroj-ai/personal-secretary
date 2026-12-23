@@ -24,6 +24,8 @@ import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
 import androidx.compose.material.icons.automirrored.filled.EventNote
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
@@ -38,8 +40,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -49,6 +56,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.ExecutiveSnapshot
+import com.personalsecretary.app.data.ProactiveSuggestion
+import com.personalsecretary.app.data.ProactiveSuggestionType
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.media.SecretaryPresenceBanner
@@ -95,10 +104,14 @@ fun BriefingScreen(
     onOpenSchedule: () -> Unit,
     onOpenFinances: () -> Unit,
     onOpenPhysical: () -> Unit,
+    onAcceptSuggestion: (ProactiveSuggestion) -> Unit = {},
+    onDismissSuggestion: (String) -> Unit = {},
+    onSaveWeeklyProfileToMemory: () -> Unit = {},
     onAlertBadgeClick: (() -> Unit)? = null,
     onOpenBalanceGaps: (() -> Unit)? = null
 ) {
     val cur = profile.currencySymbol
+    var expandWeeklyProfile by rememberSaveable { mutableStateOf(false) }
     val hour = LocalTime.now().hour
     val greeting = when {
         hour < 12 -> "Good morning"
@@ -322,6 +335,137 @@ fun BriefingScreen(
                     ringLabel = stepRingLabel,
                     onClick = onOpenPhysical
                 )
+            }
+        }
+
+        // Chief-of-Staff Autopilot: Proactive 1-Tap Suggestions
+        if (snapshot.proactiveSuggestions.isNotEmpty()) {
+            item {
+                SectionHeader(
+                    title = "Chief-of-Staff Autopilot",
+                    subtitle = "Proactive detections across Google Drive, Email, WhatsApp & Habits"
+                )
+            }
+            items(snapshot.proactiveSuggestions.take(4), key = { it.id }) { suggestion ->
+                ProactiveSuggestionCard(
+                    suggestion = suggestion,
+                    onPrimaryAction = {
+                        when (suggestion.type) {
+                            ProactiveSuggestionType.TRACK_WORK_PROJECT,
+                            ProactiveSuggestionType.FOLLOW_UP_REMINDER -> onAcceptSuggestion(suggestion)
+                            ProactiveSuggestionType.HABIT_RESET,
+                            ProactiveSuggestionType.FINANCIAL_ACTION -> {
+                                onOpenAdvisor(suggestion.advisorPrompt.ifBlank { suggestion.title })
+                            }
+                        }
+                    },
+                    onAskAdvisor = {
+                        onOpenAdvisor(suggestion.advisorPrompt.ifBlank { "Help me with: ${suggestion.title}" })
+                    },
+                    onDismiss = { onDismissSuggestion(suggestion.id) }
+                )
+            }
+        }
+
+        // Living Personal & Work Executive Profile (Weekly Coach)
+        if (snapshot.weeklyExecutiveProfile.hasContent) {
+            item {
+                val wp = snapshot.weeklyExecutiveProfile
+                ExecutiveCard(borderColor = VioletAccent.copy(alpha = 0.45f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.Psychology, contentDescription = null, tint = AccentGold, modifier = Modifier.size(19.dp))
+                            Column {
+                                Text(
+                                    text = "Living Personal & Work Profile",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = wp.weekLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+                        TextButton(onClick = { expandWeeklyProfile = !expandWeeklyProfile }) {
+                            Text(if (expandWeeklyProfile) "Hide" else "Patterns", color = AccentGold)
+                        }
+                    }
+                    if (wp.headline.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = wp.headline,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AccentGold,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    if (expandWeeklyProfile) {
+                        val allBullets = buildList {
+                            wp.workPatterns.forEach { add("Work: $it") }
+                            wp.financialPatterns.forEach { add("Money: $it") }
+                            wp.personalHabitPatterns.forEach { add("Habits: $it") }
+                        }
+                        if (allBullets.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            allBullets.take(6).forEach { line ->
+                                Text(
+                                    text = "• $line",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary,
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (wp.recommendedFocusRules.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text("Focus Rules This Week:", style = MaterialTheme.typography.labelSmall, color = EmeraldAccent)
+                            wp.recommendedFocusRules.take(3).forEach { rule ->
+                                Text(
+                                    text = "→ $rule",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextPrimary,
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onSaveWeeklyProfileToMemory,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save to Memory", maxLines = 1, softWrap = false)
+                        }
+                        Button(
+                            onClick = {
+                                onOpenAdvisor(
+                                    "Run my Weekly Personal & Work Executive Review using get_chief_of_staff_brief, my Google Drive docs, company emails, WhatsApp, finances, and digital habits — tell me my top 3 blind spots and exact focus rules for next week."
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Weekly Review", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
             }
         }
 
@@ -609,6 +753,107 @@ private fun PillarPulseRow(
                 ringColor = ringColor,
                 centerText = ringLabel
             )
+        }
+    }
+}
+
+@Composable
+private fun ProactiveSuggestionCard(
+    suggestion: ProactiveSuggestion,
+    onPrimaryAction: () -> Unit,
+    onAskAdvisor: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val accent = when (suggestion.type) {
+        ProactiveSuggestionType.TRACK_WORK_PROJECT -> AccentGold
+        ProactiveSuggestionType.FOLLOW_UP_REMINDER -> CoralAccent
+        ProactiveSuggestionType.HABIT_RESET -> SkyAccent
+        ProactiveSuggestionType.FINANCIAL_ACTION -> EmeraldAccent
+    }
+    val hasSecondaryAdvisor = suggestion.type == ProactiveSuggestionType.TRACK_WORK_PROJECT ||
+        suggestion.type == ProactiveSuggestionType.FOLLOW_UP_REMINDER
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = CardSurfaceElevated,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(shape = RoundedCornerShape(6.dp), color = accent.copy(alpha = 0.16f)) {
+                        Text(
+                            text = suggestion.type.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            maxLines = 1
+                        )
+                    }
+                    Text(
+                        text = suggestion.sourceLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Dismiss suggestion",
+                        tint = TextMuted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Text(
+                text = suggestion.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = suggestion.detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onPrimaryAction,
+                    colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = ObsidianBg),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = if (hasSecondaryAdvisor) Modifier.weight(1f) else Modifier.fillMaxWidth()
+                ) {
+                    Text(suggestion.primaryActionLabel, maxLines = 1, softWrap = false)
+                }
+                if (hasSecondaryAdvisor) {
+                    OutlinedButton(
+                        onClick = onAskAdvisor,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("Ask Clara", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
         }
     }
 }

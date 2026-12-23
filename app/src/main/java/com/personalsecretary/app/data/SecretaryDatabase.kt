@@ -985,6 +985,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
                 db.insertWithOnConflict("work_documents", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
             putKvTx(db, KEY_LAST_WORK_SYNC_LABEL, syncedLabel)
+            putKvTx(db, KEY_LAST_WORK_SYNC_MS, System.currentTimeMillis().toString())
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -995,12 +996,43 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         getKv(KEY_LAST_WORK_SYNC_LABEL) ?: "Not synced yet"
     }
 
+    suspend fun loadLastWorkSyncMillis(): Long = withContext(Dispatchers.IO) {
+        getKv(KEY_LAST_WORK_SYNC_MS)?.toLongOrNull() ?: 0L
+    }
+
     suspend fun saveLastImapSyncLabel(label: String) = withContext(Dispatchers.IO) {
         putKv(KEY_LAST_IMAP_SYNC_LABEL, label)
+        putKv(KEY_LAST_IMAP_SYNC_MS, System.currentTimeMillis().toString())
     }
 
     suspend fun loadLastImapSyncLabel(): String = withContext(Dispatchers.IO) {
         getKv(KEY_LAST_IMAP_SYNC_LABEL) ?: "Not synced yet"
+    }
+
+    suspend fun loadLastImapSyncMillis(): Long = withContext(Dispatchers.IO) {
+        getKv(KEY_LAST_IMAP_SYNC_MS)?.toLongOrNull() ?: 0L
+    }
+
+    suspend fun loadDismissedSuggestionIds(): Set<String> = withContext(Dispatchers.IO) {
+        val raw = getKv(KEY_DISMISSED_SUGGESTIONS) ?: return@withContext emptySet()
+        runCatching { json.decodeFromString<List<String>>(raw).toSet() }.getOrDefault(emptySet())
+    }
+
+    suspend fun dismissSuggestionId(id: String) = withContext(Dispatchers.IO) {
+        val current = loadDismissedSuggestionIds().toMutableList()
+        if (id !in current) {
+            current.add(0, id)
+        }
+        putKv(KEY_DISMISSED_SUGGESTIONS, json.encodeToString(current.take(150)))
+    }
+
+    suspend fun saveWeeklyExecutiveProfile(profile: WeeklyExecutiveProfile) = withContext(Dispatchers.IO) {
+        putKv(KEY_WEEKLY_EXEC_PROFILE, json.encodeToString(profile))
+    }
+
+    suspend fun loadWeeklyExecutiveProfile(): WeeklyExecutiveProfile = withContext(Dispatchers.IO) {
+        val raw = getKv(KEY_WEEKLY_EXEC_PROFILE) ?: return@withContext WeeklyExecutiveProfile()
+        runCatching { json.decodeFromString<WeeklyExecutiveProfile>(raw) }.getOrDefault(WeeklyExecutiveProfile())
     }
 
     suspend fun upsertWhatsAppMessages(messages: List<WhatsAppMessageItem>): Int = withContext(Dispatchers.IO) {
@@ -1308,7 +1340,11 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         private const val KEY_MARKET_SNAPSHOT = "nepal_market_v1"
         private const val KEY_LAST_DAYBOOK_SYNC_MS = "last_daybook_sync_ms_v1"
         private const val KEY_LAST_WORK_SYNC_LABEL = "last_work_sync_label_v1"
+        private const val KEY_LAST_WORK_SYNC_MS = "last_work_sync_ms_v1"
         private const val KEY_LAST_IMAP_SYNC_LABEL = "last_imap_sync_label_v1"
+        private const val KEY_LAST_IMAP_SYNC_MS = "last_imap_sync_ms_v1"
         private const val KEY_LAST_HABITS_SYNC_LABEL = "last_habits_sync_label_v1"
+        private const val KEY_DISMISSED_SUGGESTIONS = "dismissed_proactive_suggestions_v1"
+        private const val KEY_WEEKLY_EXEC_PROFILE = "weekly_exec_profile_v1"
     }
 }

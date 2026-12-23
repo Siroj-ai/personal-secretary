@@ -19,12 +19,20 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.personalsecretary.app.MainActivity
 import com.personalsecretary.app.R
+import com.personalsecretary.app.autopilot.ChiefOfStaffAutopilotEngine
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
+import com.personalsecretary.app.data.ProactiveSuggestionType
 import com.personalsecretary.app.data.SecretaryDatabase
+import com.personalsecretary.app.data.WorkWorkspaceSyncClient
 import com.personalsecretary.app.data.preserveUsableMarketSnapshot
+import com.personalsecretary.app.habits.DigitalHabitsManager
 import com.personalsecretary.app.health.OnePlusStepTracker
+import com.personalsecretary.app.mail.ImapEmailSyncClient
 import com.personalsecretary.app.market.NepalMarketClient
 import com.personalsecretary.app.schedule.DeviceCalendarReader
+import java.text.SimpleDateFormat
+import java.time.format.DateTimeFormatter
+import java.util.Date
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -51,6 +59,63 @@ class DailyBriefingWorker(
             minIntervalMs = 15L * 60L * 1000L
         )
 
+        // 1b. Autopilot Background Sync: Google Drive Work Docs/Sheets (throttled every 3h)
+        val nowMs = System.currentTimeMillis()
+        if (profile.autoSyncWorkAndImap && profile.workWorkspaceUrl.trim().startsWith("https://")) {
+            val lastWorkMs = db.loadLastWorkSyncMillis()
+            if (nowMs - lastWorkMs >= 3L * 60L * 60L * 1000L) {
+                runCatching {
+                    val wsBundle = WorkWorkspaceSyncClient().syncWorkspaceFromAppsScript(
+                        rawUrl = profile.workWorkspaceUrl.trim(),
+                        folderId = profile.workDriveFolderId
+                    ).getOrNull()
+                    if (wsBundle != null) {
+                        if (wsBundle.projects.isNotEmpty()) db.mergeRemoteWorkProjects(wsBundle.projects)
+                        db.replaceWorkDocuments(wsBundle.documents, wsBundle.syncedLabel)
+                    }
+                }
+            }
+        }
+
+        // 1c. Autopilot Background Sync: Read-Only TLS Company IMAP (throttled every 1h)
+        if (profile.autoSyncWorkAndImap &&
+            profile.imapHost.isNotBlank() &&
+            profile.imapUsername.isNotBlank() &&
+            profile.imapPassword.isNotBlank()
+        ) {
+            val lastImapMs = db.loadLastImapSyncMillis()
+            if (nowMs - lastImapMs >= 60L * 60L * 1000L) {
+                runCatching {
+                    val imapBundle = ImapEmailSyncClient().fetchRecentEmails(
+                        rawHost = profile.imapHost,
+                        port = profile.imapPort,
+                        username = profile.imapUsername,
+                        password = profile.imapPassword,
+                        folder = profile.imapFolder.ifBlank { "INBOX" },
+                        maxMessages = 35
+                    ).getOrNull()
+                    if (imapBundle != null) {
+                        imapBundle.emails.forEach { db.upsertEmailAlert(it) }
+                        db.saveLastImapSyncLabel(imapBundle.syncedLabel)
+                    }
+                }
+            }
+        }
+
+        // 1d. Autopilot Background Sync: Android Digital Habits UsageStats (if permission granted)
+        val hasUsageAccess = DigitalHabitsManager.isUsageAccessGranted(applicationContext)
+        if (hasUsageAccess) {
+            runCatching {
+                val usageRecords = DigitalHabitsManager.readUsageDailyRecords(applicationContext, days = 7)
+                if (usageRecords.isNotEmpty()) {
+                    val retentionCutoff = LocalDate.now().minusDays(30).format(DateTimeFormatter.ISO_LOCAL_DATE)
+                    db.upsertAppUsageDaily(usageRecords, retentionStartIso = retentionCutoff)
+                    val ts = SimpleDateFormat("MMM d, hh:mm a", Locale.getDefault()).format(Date())
+                    db.saveLastHabitsSyncLabel(ts)
+                }
+            }
+        }
+
         // 2. Refresh Health Connect steps + watch vitals silently if background permission was granted
         val tracker = OnePlusStepTracker(applicationContext, db, CoroutineScope(Dispatchers.IO))
         withResourceCleanup(tracker, { tracker ->
@@ -71,6 +136,12 @@ class DailyBriefingWorker(
         val events = calReader.loadUpcomingEvents(daysAhead = 7)
         val tasks = db.loadTasks()
         val transactions = db.loadTransactions()
+        val workProjects = db.loadWorkProjects()
+        val workDocs = db.loadWorkDocuments(60)
+        val whatsappMessages = db.loadWhatsAppMessages(250)
+        val appUsageRecords = db.loadRecentAppUsage(400)
+        val digitalActivityItems = db.loadDigitalActivityItems(250)
+        val dismissedIds = db.loadDismissedSuggestionIds()
 
         val snapshot = ExecutiveAnalyticsEngine.computeSnapshot(
             transactions = transactions,
@@ -84,38 +155,78 @@ class DailyBriefingWorker(
             calendarEvents = events,
             tasks = tasks,
             emailAlerts = db.loadEmailAlerts(60),
-            marketSnapshot = marketSnap
+            marketSnapshot = marketSnap,
+            workProjects = workProjects,
+            workDocuments = workDocs,
+            lastWorkSyncLabel = db.loadLastWorkSyncLabel(),
+            whatsappMessages = whatsappMessages,
+            lastImapSyncLabel = db.loadLastImapSyncLabel(),
+            appUsageRecords = appUsageRecords,
+            digitalActivityItems = digitalActivityItems,
+            hasUsagePermission = hasUsageAccess,
+            lastHabitsSyncLabel = db.loadLastHabitsSyncLabel(),
+            dismissedSuggestionIds = dismissedIds
         )
+        db.saveWeeklyExecutiveProfile(snapshot.weeklyExecutiveProfile)
 
         val cur = profile.currencySymbol
         val remainingSteps = (profile.dailyStepGoal - snapshot.todaySteps).coerceAtLeast(0L)
+        val localNow = LocalTime.now()
 
-        // Notification 1: Executive Check-In -> opens Briefing
-        val summary = buildString {
-            append("Balance ${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance)}")
-            if (snapshot.yesterdaySpend > 0.0) {
-                append(" · Yesterday ${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.yesterdaySpend)}")
-            }
-            append(" · Steps ${snapshot.todaySteps}/${profile.dailyStepGoal}")
-            if (remainingSteps > 0L) append(" ($remainingSteps to go)")
-            if (snapshot.todayEvents.isNotEmpty() || snapshot.pendingTasks.isNotEmpty()) {
-                append(" · ${snapshot.todayEvents.size} events, ${snapshot.pendingTasks.size} open tasks")
-            }
-            if (snapshot.unreadEmailsCount > 0) {
-                append(" · ${snapshot.unreadEmailsCount} unread email${if (snapshot.unreadEmailsCount == 1) "" else "s"}")
+        // Notification 1: Smart Morning Digest / Evening Wind-Down / Executive Check-In -> opens Briefing
+        val (briefTitle, briefBody) = when {
+            profile.morningDigestEnabled && isMorningDigestWindow(localNow) ->
+                ChiefOfStaffAutopilotEngine.buildMorningDigestNotification(snapshot, profile)
+            profile.eveningWindDownEnabled && isEveningWindDownWindow(localNow) ->
+                ChiefOfStaffAutopilotEngine.buildEveningWindDownNotification(snapshot, profile)
+            else -> {
+                val summary = buildString {
+                    append("Balance ${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance)}")
+                    if (snapshot.yesterdaySpend > 0.0) {
+                        append(" · Yesterday ${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.yesterdaySpend)}")
+                    }
+                    append(" · Steps ${snapshot.todaySteps}/${profile.dailyStepGoal}")
+                    if (remainingSteps > 0L) append(" ($remainingSteps to go)")
+                    if (snapshot.todayEvents.isNotEmpty() || snapshot.pendingTasks.isNotEmpty()) {
+                        append(" · ${snapshot.todayEvents.size} events, ${snapshot.pendingTasks.size} open tasks")
+                    }
+                    if (snapshot.unreadEmailsCount > 0) {
+                        append(" · ${snapshot.unreadEmailsCount} unread email${if (snapshot.unreadEmailsCount == 1) "" else "s"}")
+                    }
+                }
+                "${profile.secretaryName} · Executive Check-In" to summary
             }
         }
         postNotification(
-                database = db,
+            database = db,
             channelId = CHANNEL_BRIEFING,
             channelName = "Executive Briefings",
-            channelDesc = "Scheduled financial, schedule, and daily step check-ins",
+            channelDesc = "Scheduled financial, schedule, morning digest, and evening wind-down check-ins",
             importance = NotificationManager.IMPORTANCE_DEFAULT,
             notifId = NOTIF_ID_BRIEFING,
             targetTab = MainActivity.TAB_BRIEFING,
-            title = "${profile.secretaryName} · Executive Check-In",
-            body = summary
+            title = briefTitle,
+            body = briefBody
         )
+
+        // Notification 1b: Proactive Chief-of-Staff Action Radar (untracked Drive project or urgent Email/WhatsApp follow-up)
+        val topActionable = snapshot.proactiveSuggestions.firstOrNull {
+            it.priorityScore >= 76 &&
+                (it.type == ProactiveSuggestionType.FOLLOW_UP_REMINDER || it.type == ProactiveSuggestionType.TRACK_WORK_PROJECT)
+        }
+        if (topActionable != null) {
+            postNotification(
+                database = db,
+                channelId = CHANNEL_AUTOPILOT,
+                channelName = "Chief-of-Staff Autopilot",
+                channelDesc = "Proactive Drive project discovery and Email/WhatsApp follow-up alerts",
+                importance = NotificationManager.IMPORTANCE_HIGH,
+                notifId = NOTIF_ID_AUTOPILOT,
+                targetTab = MainActivity.TAB_BRIEFING,
+                title = "${profile.secretaryName} · ${topActionable.type.label}",
+                body = "${topActionable.title} — ${topActionable.detail}"
+            )
+        }
 
         // Notification 2: Proactive Spending Advice (Tobacco/Alcohol, Budget Burn, or Uncategorized/Missing Details) -> opens Finances
         val spendingAlert = buildSpendingCoachAlert(snapshot, profile, transactions)
@@ -307,11 +418,13 @@ class DailyBriefingWorker(
 
     companion object {
         private const val CHANNEL_BRIEFING = "executive_briefings"
+        private const val CHANNEL_AUTOPILOT = "chief_of_staff_autopilot"
         private const val CHANNEL_SPENDING = "spending_coach_alerts"
         private const val CHANNEL_INVESTING = "nepal_ipo_nepse_alerts"
         private const val NOTIF_ID_BRIEFING = 4102
         private const val NOTIF_ID_SPENDING = 4103
         private const val NOTIF_ID_INVESTING = 4104
+        private const val NOTIF_ID_AUTOPILOT = 4105
         private const val WORK_NAME = "personal_secretary_periodic_briefing"
 
         fun schedule(context: Context) {

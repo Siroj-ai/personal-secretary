@@ -421,7 +421,8 @@ private fun PersonalSecretaryAppRoot(
                             onLaunchInstaller = onLaunchApkInstaller,
                             onNeedInstallPermission = onOpenUnknownSourcesSettings
                         )
-                    }
+                    },
+                    onRunAutopilotNow = { viewModel.runAutopilotCheckNow() }
                 )
             } else when (currentTab) {
                 TopDestination.BRIEFING -> BriefingScreen(
@@ -460,6 +461,9 @@ private fun PersonalSecretaryAppRoot(
                         healthSubTab = HubSubTab.STEPS
                         currentTab = TopDestination.HEALTH
                     },
+                    onAcceptSuggestion = { viewModel.acceptProactiveSuggestion(it) },
+                    onDismissSuggestion = { viewModel.dismissProactiveSuggestion(it) },
+                    onSaveWeeklyProfileToMemory = { viewModel.saveWeeklyProfileToMemory() },
                     onAlertBadgeClick = handleActiveAlertClick,
                     onOpenBalanceGaps = { showBalanceGapsDialog = true }
                 )

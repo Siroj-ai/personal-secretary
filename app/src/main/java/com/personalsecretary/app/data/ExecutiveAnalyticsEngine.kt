@@ -1,5 +1,6 @@
 package com.personalsecretary.app.data
 
+import com.personalsecretary.app.autopilot.ChiefOfStaffAutopilotEngine
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -39,6 +40,7 @@ object ExecutiveAnalyticsEngine {
         digitalActivityItems: List<DigitalActivityItem> = emptyList(),
         hasUsagePermission: Boolean = false,
         lastHabitsSyncLabel: String = "Not synced yet",
+        dismissedSuggestionIds: Set<String> = emptySet(),
         nowMillis: Long = System.currentTimeMillis()
     ): ExecutiveSnapshot {
         val todayIso = today.format(isoFmt)
@@ -339,7 +341,31 @@ object ExecutiveAnalyticsEngine {
             profile = profile
         ) + workInsights + habitsInsights
 
-        return ExecutiveSnapshot(
+        val openIpoLabel = marketSnapshot.openIpos.firstOrNull { it.isGeneralPublic }
+            ?.let { "${it.companyName} (${it.stockSymbol}) IPO" }
+            .orEmpty()
+
+        val proactiveSuggestions = ChiefOfStaffAutopilotEngine.detectProactiveSuggestions(
+            workDocuments = workDocuments,
+            workProjects = workProjects,
+            emailAlerts = recentEmails,
+            whatsappMessages = recentWhatsApp,
+            pendingTasks = pendingTasks,
+            digitalHabits = digitalHabits,
+            healthVitals = healthVitals,
+            workPortfolio = workPortfolio,
+            budgetUsedPercent = budgetUsedPct,
+            todaySpend = todaySpend,
+            dailyBudgetAllowance = dailyBudgetAllowance,
+            uncategorizedRecentCount = uncategorizedRecentCount,
+            investableSurplus = investableSurplus,
+            openIpoLabel = openIpoLabel,
+            profile = profile,
+            dismissedIds = dismissedSuggestionIds,
+            nowMillis = nowMillis
+        )
+
+        val baseSnapshot = ExecutiveSnapshot(
             debitBalance = debitBalance,
             creditCardBalance = creditBalance,
             ssfSummary = ssf,
@@ -399,8 +425,16 @@ object ExecutiveAnalyticsEngine {
             activeProjects = workProjects,
             recentWorkDocs = workDocuments.take(25),
             digitalHabits = digitalHabits,
+            proactiveSuggestions = proactiveSuggestions,
             insights = insights
         )
+        val weeklyProfile = ChiefOfStaffAutopilotEngine.synthesizeWeeklyProfile(
+            snapshot = baseSnapshot,
+            profile = profile,
+            today = today,
+            nowMillis = nowMillis
+        )
+        return baseSnapshot.copy(weeklyExecutiveProfile = weeklyProfile)
     }
 
     fun computeDigitalHabitsSummary(
@@ -1371,6 +1405,17 @@ object ExecutiveAnalyticsEngine {
             if (dh.topTopics.isNotEmpty()) {
                 val topics = dh.topTopics.take(5).joinToString(", ") { "${it.label}(${it.count})" }
                 sb.appendLine("- Top Browsing/Watch Topics: $topics")
+            }
+        }
+
+        if (snapshot.proactiveSuggestions.isNotEmpty() || snapshot.weeklyExecutiveProfile.hasContent) {
+            sb.appendLine()
+            sb.appendLine("[10. PROACTIVE CHIEF-OF-STAFF SUGGESTIONS & WEEKLY PATTERNS]")
+            if (snapshot.weeklyExecutiveProfile.headline.isNotBlank()) {
+                sb.appendLine("- Weekly Pattern Headline: ${snapshot.weeklyExecutiveProfile.headline}")
+            }
+            snapshot.proactiveSuggestions.take(4).forEach { s ->
+                sb.appendLine("  * [${s.type.label} · ${s.sourceLabel}] ${s.title}: ${s.detail.take(120)}")
             }
         }
         return sb.toString()

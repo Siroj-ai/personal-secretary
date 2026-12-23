@@ -36,6 +36,8 @@ import com.personalsecretary.app.data.HealthVitalsSummary
 import com.personalsecretary.app.data.InsightSeverity
 import com.personalsecretary.app.data.LedgerQueryEngine
 import com.personalsecretary.app.data.NepalMarketSnapshot
+import com.personalsecretary.app.data.ProactiveSuggestion
+import com.personalsecretary.app.data.ProactiveSuggestionType
 import com.personalsecretary.app.data.preserveUsableMarketSnapshot
 import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
@@ -212,6 +214,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     private var appUsageRecordsCache = emptyList<AppUsageDailyRecord>()
     private var digitalActivityItemsCache = emptyList<DigitalActivityItem>()
     private var lastHabitsSyncLabelCache = "Not synced yet"
+    private var dismissedSuggestionIdsCache = emptySet<String>()
     private var marketSnapshotCache = NepalMarketSnapshot()
     private var lastDayBookSyncMillis: Long = 0L
 
@@ -295,6 +298,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             appUsageRecordsCache = database.loadRecentAppUsage(400)
             digitalActivityItemsCache = database.loadDigitalActivityItems(250)
             lastHabitsSyncLabelCache = database.loadLastHabitsSyncLabel()
+            dismissedSuggestionIdsCache = database.loadDismissedSuggestionIds()
             marketSnapshotCache = database.loadMarketSnapshot()
             lastDayBookSyncMillis = database.loadLastDayBookSyncMillis()
             val calGranted = calendarReader.isCalendarPermissionGranted()
@@ -388,9 +392,77 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             appUsageRecords = appUsageRecordsCache,
             digitalActivityItems = digitalActivityItemsCache,
             hasUsagePermission = current.usageAccessGranted,
-            lastHabitsSyncLabel = lastHabitsSyncLabelCache
+            lastHabitsSyncLabel = lastHabitsSyncLabelCache,
+            dismissedSuggestionIds = dismissedSuggestionIdsCache
         )
         _uiState.update { it.copy(snapshot = snap) }
+    }
+
+    fun dismissProactiveSuggestion(suggestionId: String) {
+        viewModelScope.launch {
+            database.dismissSuggestionId(suggestionId)
+            dismissedSuggestionIdsCache = database.loadDismissedSuggestionIds()
+            recomputeSnapshot()
+        }
+    }
+
+    fun acceptProactiveSuggestion(suggestion: ProactiveSuggestion) {
+        viewModelScope.launch {
+            when (suggestion.type) {
+                ProactiveSuggestionType.TRACK_WORK_PROJECT -> {
+                    val project = WorkProject(
+                        id = "wp_${UUID.randomUUID().toString().take(8)}",
+                        name = suggestion.proposedProjectName.ifBlank { suggestion.title },
+                        category = "Client Work",
+                        status = WorkProjectStatus.ACTIVE,
+                        completionPercent = 15,
+                        startDateIso = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE),
+                        linkedSheetOrDocUrl = suggestion.proposedProjectUrl,
+                        notes = suggestion.proposedProjectNotes
+                    )
+                    database.dismissSuggestionId(suggestion.id)
+                    dismissedSuggestionIdsCache = database.loadDismissedSuggestionIds()
+                    upsertWorkProject(project, pushToWorkspace = true)
+                }
+                ProactiveSuggestionType.FOLLOW_UP_REMINDER -> {
+                    val dueMs = System.currentTimeMillis() +
+                        (suggestion.proposedTaskDueHoursFromNow.coerceIn(1, 72) * 60L * 60L * 1000L)
+                    database.dismissSuggestionId(suggestion.id)
+                    dismissedSuggestionIdsCache = database.loadDismissedSuggestionIds()
+                    addSecretaryTask(
+                        title = suggestion.proposedTaskTitle.ifBlank { suggestion.title },
+                        notes = suggestion.proposedTaskNotes.ifBlank { suggestion.detail },
+                        dueAtMillis = dueMs,
+                        priority = TaskPriority.HIGH,
+                        category = TaskCategory.WORK,
+                        recurrence = TaskRecurrence.NONE,
+                        reminderEnabled = true
+                    )
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun saveWeeklyProfileToMemory() {
+        val wp = _uiState.value.snapshot.weeklyExecutiveProfile
+        val line = wp.memorySummaryLine.trim()
+        if (line.isEmpty()) return
+        val currentProfile = _uiState.value.profile
+        val existing = currentProfile.customDossierNotes.trim()
+        if (existing.contains(line, ignoreCase = true)) {
+            _uiState.update { it.copy(statusToast = "This week's executive summary is already in Clara's standing memory.") }
+            return
+        }
+        val combined = if (existing.isEmpty()) line else "$existing\n$line"
+        updateProfile(currentProfile.copy(customDossierNotes = combined.take(2400)))
+        _uiState.update { it.copy(statusToast = "Saved this week's patterns to Clara's Standing Memory.") }
+    }
+
+    fun runAutopilotCheckNow() {
+        DailyBriefingWorker.runNow(getApplication())
+        syncAllSources()
+        _uiState.update { it.copy(statusToast = "Running Chief-of-Staff Autopilot sync across Drive, IMAP, Day Book & Habits...") }
     }
 
     fun refreshDigitalHabits(silent: Boolean = false) {
@@ -970,12 +1042,21 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun syncAllSources() {
+        val p = _uiState.value.profile
         refreshPermissionsAndSteps()
         refreshScheduleAndCalendar()
         refreshEmailInbox()
         refreshWhatsAppInbox()
         refreshDigitalHabits(silent = true)
         refreshNepalMarket(silent = true)
+        if (p.autoSyncWorkAndImap) {
+            if (p.workWorkspaceUrl.trim().startsWith("https://")) {
+                syncWorkWorkspace(silent = true)
+            }
+            if (p.imapHost.isNotBlank() && p.imapUsername.isNotBlank() && p.imapPassword.isNotBlank()) {
+                syncImapEmails(silent = true)
+            }
+        }
         syncDayBook()
     }
 
