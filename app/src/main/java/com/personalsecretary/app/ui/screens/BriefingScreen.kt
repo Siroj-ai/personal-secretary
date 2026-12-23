@@ -385,10 +385,10 @@ fun BriefingScreen(
                             Icon(Icons.Default.Psychology, contentDescription = null, tint = AccentGold, modifier = Modifier.size(19.dp))
                             Column {
                                 Text(
-                                    text = "Living Personal & Work Profile",
+                                    text = "Personal & Work Profile",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = TextPrimary,
-                                    maxLines = 1,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(

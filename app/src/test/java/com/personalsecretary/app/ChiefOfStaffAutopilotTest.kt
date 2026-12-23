@@ -50,8 +50,40 @@ class ChiefOfStaffAutopilotTest {
             "Orion Cloud Migration",
             ChiefOfStaffAutopilotEngine.normalizeDriveThemeName("Orion Cloud Migration Costing v2 (Final)")
         )
+        assertEquals(
+            "Mr Alex Rivera Ms Maya Chen",
+            ChiefOfStaffAutopilotEngine.normalizeDriveThemeName("MR ALEX RIVERA / MS MAYA CHEN[ENG]")
+        )
+        assertEquals(
+            "Q1 AI Expansion",
+            ChiefOfStaffAutopilotEngine.normalizeDriveThemeName("Q1 AI Expansion [FINAL]")
+        )
 
         val docs = listOf(
+            WorkDocumentSummary(
+                id = "d0a",
+                title = "Untitled document",
+                mimeType = "google_doc",
+                url = "https://docs.google.com/document/d/untitled1",
+                lastModifiedIso = "2026-12-23",
+                snippet = "Scratch notes"
+            ),
+            WorkDocumentSummary(
+                id = "d0b",
+                title = "Untitled document",
+                mimeType = "google_doc",
+                url = "https://docs.google.com/document/d/untitled2",
+                lastModifiedIso = "2026-12-23",
+                snippet = "Draft"
+            ),
+            WorkDocumentSummary(
+                id = "d0c",
+                title = "Untitled spreadsheet",
+                mimeType = "google_sheet",
+                url = "https://docs.google.com/spreadsheets/d/untitled3",
+                lastModifiedIso = "2026-12-23",
+                snippet = ""
+            ),
             WorkDocumentSummary(
                 id = "d1",
                 title = "Alpine Trek 2027 Revised Itinerary",

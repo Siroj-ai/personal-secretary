@@ -36,7 +36,12 @@ object ChiefOfStaffAutopilotEngine {
     private val isoFmt = DateTimeFormatter.ISO_LOCAL_DATE
 
     private val ignoredPersonalFileKeywords = listOf(
-        "day book", "daybook", "work projects", "personal budget", "password", "resume", "cv "
+        "day book", "daybook", "work projects", "personal budget", "password", "resume", "cv ",
+        "untitled document", "untitled spreadsheet", "untitled presentation", "untitled form", "untitled"
+    )
+
+    private val preservedShortAcronyms = setOf(
+        "AI", "HR", "IT", "US", "UK", "EU", "UN", "NP", "Q1", "Q2", "Q3", "Q4", "II", "IV", "BOQ", "KPI", "ROI", "API"
     )
 
     private val docVersionSuffixRegex = Regex(
@@ -66,14 +71,16 @@ object ChiefOfStaffAutopilotEngine {
             .replace(Regex("""^\s*copy\s+of\s+""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\|.*$"""), "") // drop trailing "| Section Subtitle..." suffix
             .replace(Regex("""\([^)]*\)"""), " ")
+            .replace(Regex("""\[[^\]]*]"""), " ")
             .replace(docVersionSuffixRegex, " ")
             .replace(Regex("""[_/\-]+"""), " ")
             .replace(Regex("""\s{2,}"""), " ")
             .trim()
         if (cleaned.length < 3) return ""
         return cleaned.split(" ").joinToString(" ") { word ->
-            if (word.length <= 2 || word.all { it.isDigit() }) {
-                word.uppercase(Locale.US)
+            val upper = word.uppercase(Locale.US)
+            if (word.all { it.isDigit() } || upper in preservedShortAcronyms) {
+                upper
             } else {
                 word.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
             }
