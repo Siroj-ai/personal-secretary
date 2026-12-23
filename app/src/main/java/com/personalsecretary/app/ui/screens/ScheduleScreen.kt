@@ -1,6 +1,7 @@
 package com.personalsecretary.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -186,30 +188,45 @@ fun ScheduleScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        PrimaryTabRow(
-            selectedTabIndex = activeSubTab.ordinal,
-            containerColor = CardSurface,
-            contentColor = AccentGold
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(CardSurface),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            val activeProjCount = snapshot.workPortfolio.activeCount + snapshot.workPortfolio.upcomingCount
-            val projBadge = if (activeProjCount > 0) " ($activeProjCount)" else ""
-            Tab(
-                selected = activeSubTab == WorkHubSubTab.PROJECTS,
-                onClick = { onSelectSubTab(WorkHubSubTab.PROJECTS) },
-                text = { Text("Projects$projBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
-            )
-            Tab(
-                selected = activeSubTab == WorkHubSubTab.SCHEDULE,
-                onClick = { onSelectSubTab(WorkHubSubTab.SCHEDULE) },
-                text = { Text("Schedule", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
-            )
-            val totalUnreadComms = snapshot.unreadEmailsCount + snapshot.unreadWhatsAppCount
-            val unreadBadge = if (totalUnreadComms > 0) " ($totalUnreadComms)" else ""
-            Tab(
-                selected = activeSubTab == WorkHubSubTab.INBOX,
-                onClick = { onSelectSubTab(WorkHubSubTab.INBOX) },
-                text = { Text("Inbox$unreadBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
-            )
+            PrimaryTabRow(
+                selectedTabIndex = activeSubTab.ordinal,
+                containerColor = CardSurface,
+                contentColor = AccentGold,
+                modifier = Modifier.weight(1f)
+            ) {
+                val activeProjCount = snapshot.workPortfolio.activeCount + snapshot.workPortfolio.upcomingCount
+                val projBadge = if (activeProjCount > 0) " ($activeProjCount)" else ""
+                Tab(
+                    selected = activeSubTab == WorkHubSubTab.PROJECTS,
+                    onClick = { onSelectSubTab(WorkHubSubTab.PROJECTS) },
+                    text = { Text("Projects$projBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
+                )
+                Tab(
+                    selected = activeSubTab == WorkHubSubTab.SCHEDULE,
+                    onClick = { onSelectSubTab(WorkHubSubTab.SCHEDULE) },
+                    text = { Text("Schedule", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
+                )
+                val totalUnreadComms = snapshot.unreadEmailsCount + snapshot.unreadWhatsAppCount
+                val unreadBadge = if (totalUnreadComms > 0) " ($totalUnreadComms)" else ""
+                Tab(
+                    selected = activeSubTab == WorkHubSubTab.INBOX,
+                    onClick = { onSelectSubTab(WorkHubSubTab.INBOX) },
+                    text = { Text("Inbox$unreadBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
+                )
+            }
+            IconButton(onClick = onOpenWorkWorkspaceSetup) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "Work & Inbox Settings",
+                    tint = TextSecondary
+                )
+            }
         }
 
         if (activeSubTab == WorkHubSubTab.PROJECTS) {

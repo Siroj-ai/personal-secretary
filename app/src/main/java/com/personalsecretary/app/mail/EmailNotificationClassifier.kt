@@ -46,7 +46,7 @@ object EmailNotificationClassifier {
     )
 
     private val genericSummaryRegex = Regex(
-        """^\s*(\d+\s+new\s+(?:messages?|emails?)|syncing\s+mail|checking\s+for\s+mail|downloading\s+attachment|sending\s+message).*$""",
+        """^\s*(\d+\s+new\s+(?:messages?|emails?)|syncing\s+mail|checking\s+for\s+mail|downloading\s+attachment|sending\s+message|sensitive\s+notification\s+content\s+hidden|contents?\s+hidden|hidden\s+content).*$""",
         RegexOption.IGNORE_CASE
     )
 
@@ -76,7 +76,10 @@ object EmailNotificationClassifier {
         val cleanBig = bigText.trim()
 
         if (cleanTitle.isEmpty() && cleanText.isEmpty() && cleanBig.isEmpty()) return null
-        if (genericSummaryRegex.matches(cleanTitle) || genericSummaryRegex.matches(cleanText)) return null
+        if (genericSummaryRegex.matches(cleanTitle) ||
+            genericSummaryRegex.matches(cleanText) ||
+            genericSummaryRegex.matches(cleanBig)
+        ) return null
 
         // Extract sender, subject, and preview cleanly (Gmail/Outlook commonly put Sender in title, Subject\nBody in bigText)
         val sender: String

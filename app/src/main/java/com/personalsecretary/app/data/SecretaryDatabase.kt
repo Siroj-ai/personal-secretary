@@ -779,6 +779,14 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete("email_alerts", null, null)
     }
 
+    suspend fun cleanupMaskedEmailPlaceholders(): Int = withContext(Dispatchers.IO) {
+        writableDatabase.delete(
+            "email_alerts",
+            "LOWER(subject) LIKE ? OR LOWER(snippet) LIKE ? OR LOWER(subject) = ?",
+            arrayOf("%sensitive notification content hidden%", "%sensitive notification content hidden%", "contents hidden")
+        )
+    }
+
     suspend fun saveChatMessage(message: ChatMessage) = withContext(Dispatchers.IO) {
         val cv = ContentValues().apply {
             put("id", message.id)

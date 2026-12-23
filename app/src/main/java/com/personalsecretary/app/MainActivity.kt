@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -52,9 +53,11 @@ import com.personalsecretary.app.ui.components.BalanceGapDetailsDialog
 import com.personalsecretary.app.ui.screens.AdvisorScreen
 import com.personalsecretary.app.ui.screens.BriefingScreen
 import com.personalsecretary.app.ui.screens.FinancesScreen
-import com.personalsecretary.app.ui.screens.HealthAndSetupScreen
+import com.personalsecretary.app.ui.screens.HealthHubScreen
 import com.personalsecretary.app.ui.screens.HubSubTab
 import com.personalsecretary.app.ui.screens.ScheduleScreen
+import com.personalsecretary.app.ui.screens.SettingsScreen
+import com.personalsecretary.app.ui.screens.SettingsSubTab
 import com.personalsecretary.app.ui.screens.WorkHubSubTab
 import com.personalsecretary.app.ui.enumStateSaver
 import com.personalsecretary.app.ui.enumValueOrNull
@@ -71,7 +74,7 @@ private enum class TopDestination(val label: String, val icon: ImageVector) {
     ADVISOR("Advisor", Icons.Default.SupportAgent),
     WORK("Work", Icons.Default.WorkOutline),
     FINANCES("Finances", Icons.Default.AccountBalanceWallet),
-    HEALTH_SETUP("Health", Icons.AutoMirrored.Filled.DirectionsWalk)
+    HEALTH("Health", Icons.AutoMirrored.Filled.DirectionsWalk)
 }
 
 class MainActivity : ComponentActivity() {
@@ -202,8 +205,21 @@ private fun PersonalSecretaryAppRoot(
     var workSubTab by rememberSaveable(
         stateSaver = enumStateSaver(WorkHubSubTab.entries.toTypedArray(), WorkHubSubTab.PROJECTS)
     ) { mutableStateOf(WorkHubSubTab.PROJECTS) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var settingsSubTab by rememberSaveable(
+        stateSaver = enumStateSaver(SettingsSubTab.entries.toTypedArray(), SettingsSubTab.AI_VOICE)
+    ) { mutableStateOf(SettingsSubTab.AI_VOICE) }
     var pendingVideoSlotName by rememberSaveable { mutableStateOf("") }
     var showBalanceGapsDialog by rememberSaveable { mutableStateOf(false) }
+
+    fun openSettings(tab: SettingsSubTab) {
+        settingsSubTab = tab
+        showSettings = true
+    }
+
+    BackHandler(enabled = showSettings) {
+        showSettings = false
+    }
 
     val handleActiveAlertClick: (() -> Unit)? = uiState.activeAlertReason?.let { reason ->
         {
@@ -229,23 +245,33 @@ private fun PersonalSecretaryAppRoot(
 
     LaunchedEffect(pendingTab) {
         when (pendingTab) {
-            MainActivity.TAB_BRIEFING -> currentTab = TopDestination.BRIEFING
+            MainActivity.TAB_BRIEFING -> {
+                showSettings = false
+                currentTab = TopDestination.BRIEFING
+            }
             MainActivity.TAB_SCHEDULE -> {
+                showSettings = false
                 workSubTab = WorkHubSubTab.SCHEDULE
                 currentTab = TopDestination.WORK
             }
             MainActivity.TAB_INBOX -> {
+                showSettings = false
                 workSubTab = WorkHubSubTab.INBOX
                 currentTab = TopDestination.WORK
             }
-            MainActivity.TAB_FINANCES -> currentTab = TopDestination.FINANCES
+            MainActivity.TAB_FINANCES -> {
+                showSettings = false
+                currentTab = TopDestination.FINANCES
+            }
             MainActivity.TAB_HEALTH -> {
+                showSettings = false
                 healthSubTab = HubSubTab.STEPS
-                currentTab = TopDestination.HEALTH_SETUP
+                currentTab = TopDestination.HEALTH
             }
             MainActivity.TAB_HABITS -> {
+                showSettings = false
                 healthSubTab = HubSubTab.HABITS
-                currentTab = TopDestination.HEALTH_SETUP
+                currentTab = TopDestination.HEALTH
             }
             else -> return@LaunchedEffect
         }
@@ -310,8 +336,11 @@ private fun PersonalSecretaryAppRoot(
             NavigationBar(containerColor = CardSurface) {
                 TopDestination.entries.forEach { dest ->
                     NavigationBarItem(
-                        selected = currentTab == dest,
-                        onClick = { currentTab = dest },
+                        selected = !showSettings && currentTab == dest,
+                        onClick = {
+                            showSettings = false
+                            currentTab = dest
+                        },
                         icon = { Icon(dest.icon, contentDescription = dest.label) },
                         label = { Text(dest.label) },
                         colors = NavigationBarItemDefaults.colors(
@@ -333,7 +362,68 @@ private fun PersonalSecretaryAppRoot(
                 .consumeWindowInsets(innerPadding)
                 .imePadding()
         ) {
-            when (currentTab) {
+            if (showSettings) {
+                SettingsScreen(
+                    selectedTab = settingsSubTab,
+                    onSelectTab = { settingsSubTab = it },
+                    onBack = { showSettings = false },
+                    profile = uiState.profile,
+                    videoSlots = uiState.videoSlots,
+                    detectedModelFiles = uiState.detectedModels,
+                    engineStatusLabel = uiState.activeAdvisorStatusLabel,
+                    isModelLoading = uiState.engineState.isLoading,
+                    isGemmaLoaded = uiState.engineState.isReady,
+                    isTestingGeminiKey = uiState.isTestingGeminiKey,
+                    isTestingOpenAiKey = uiState.isTestingOpenAiKey,
+                    modelImportProgress = uiState.modelImportProgress,
+                    voiceState = uiState.voiceState,
+                    otaState = uiState.otaState,
+                    statusToast = uiState.statusToast,
+                    isSyncingWork = uiState.isSyncingWork,
+                    lastWorkSyncLabel = uiState.snapshot.workPortfolio.lastWorkspaceSyncLabel,
+                    isSyncingImap = uiState.isSyncingImap,
+                    isTestingImap = uiState.isTestingImap,
+                    lastImapSyncLabel = uiState.snapshot.lastImapSyncLabel,
+                    onSaveProfile = { viewModel.updateProfile(it) },
+                    onSyncDayBook = { viewModel.syncDayBook() },
+                    onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
+                    onTestImapConnection = { host, port, user, pass, folder ->
+                        viewModel.testImapConnection(host, port, user, pass, folder)
+                    },
+                    onSyncImapNow = { viewModel.syncImapEmails(silent = false) },
+                    onImportWhatsAppExport = {
+                        whatsappExportPickerLauncher.launch(arrayOf("text/plain", "application/zip", "*/*"))
+                    },
+                    onImportCsvPicker = {
+                        csvPickerLauncher.launch(arrayOf("text/*", "application/json", "*/*"))
+                    },
+                    onPickLiteRtModel = {
+                        modelPickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onScanModels = { viewModel.scanDeviceForModels() },
+                    onSelectModelPath = { viewModel.selectModelPath(it) },
+                    onLoadGemma = { viewModel.loadGemmaModel() },
+                    onUnloadGemma = { viewModel.unloadGemmaModel() },
+                    onTestGeminiConnection = { key, model -> viewModel.testGeminiCloudConnection(key, model) },
+                    onTestOpenAiConnection = { url, key, model -> viewModel.testOpenAiCloudConnection(url, key, model) },
+                    onPickFlowVideo = { slot ->
+                        pendingVideoSlotName = slot.name
+                        videoPickerLauncher.launch(arrayOf("video/mp4", "video/*"))
+                    },
+                    onRemoveFlowVideo = { viewModel.removeGoogleFlowVideo(it) },
+                    onDownloadKokoroVoice = { viewModel.downloadKokoroVoiceModel() },
+                    onScanKokoroVoice = { viewModel.scanForKokoroVoiceModel() },
+                    onTestClaraVoice = { viewModel.testClaraVoice() },
+                    onStopSpeaking = { viewModel.stopSpeaking() },
+                    onCheckForUpdate = { viewModel.checkForOtaUpdate(silent = false) },
+                    onDownloadAndInstallUpdate = {
+                        viewModel.downloadAndInstallOtaUpdate(
+                            onLaunchInstaller = onLaunchApkInstaller,
+                            onNeedInstallPermission = onOpenUnknownSourcesSettings
+                        )
+                    }
+                )
+            } else when (currentTab) {
                 TopDestination.BRIEFING -> BriefingScreen(
                     snapshot = uiState.snapshot,
                     profile = uiState.profile,
@@ -346,9 +436,11 @@ private fun PersonalSecretaryAppRoot(
                     isSpeakingVoice = uiState.voiceState.isSpeaking,
                     isSyncingAll = uiState.isSyncingFinances,
                     availableOtaVersion = uiState.otaState.availableRelease?.versionName,
-                    onOpenOtaSetup = {
-                        healthSubTab = HubSubTab.SETUP
-                        currentTab = TopDestination.HEALTH_SETUP
+                    onOpenOtaSetup = { openSettings(SettingsSubTab.PROFILE_APP) },
+                    onOpenSettings = {
+                        openSettings(
+                            if (uiState.otaState.availableRelease != null) SettingsSubTab.PROFILE_APP else SettingsSubTab.CONNECTIONS
+                        )
                     },
                     onGenerateBriefing = { viewModel.generateExecutiveBriefing() },
                     onSpeakBriefing = { viewModel.speakMessage(it) },
@@ -366,7 +458,7 @@ private fun PersonalSecretaryAppRoot(
                     onOpenFinances = { currentTab = TopDestination.FINANCES },
                     onOpenPhysical = {
                         healthSubTab = HubSubTab.STEPS
-                        currentTab = TopDestination.HEALTH_SETUP
+                        currentTab = TopDestination.HEALTH
                     },
                     onAlertBadgeClick = handleActiveAlertClick,
                     onOpenBalanceGaps = { showBalanceGapsDialog = true }
@@ -410,10 +502,7 @@ private fun PersonalSecretaryAppRoot(
                     },
                     onSyncImapNow = { viewModel.syncImapEmails(silent = false) },
                     onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
-                    onOpenWorkWorkspaceSetup = {
-                        healthSubTab = HubSubTab.SETUP
-                        currentTab = TopDestination.HEALTH_SETUP
-                    },
+                    onOpenWorkWorkspaceSetup = { openSettings(SettingsSubTab.CONNECTIONS) },
                     onImportWhatsAppExport = {
                         whatsappExportPickerLauncher.launch(arrayOf("text/plain", "application/zip", "*/*"))
                     },
@@ -476,10 +565,7 @@ private fun PersonalSecretaryAppRoot(
                     onSpeakMessage = { text, messageId -> viewModel.speakMessage(text, messageId) },
                     onStopSpeaking = { viewModel.stopSpeaking() },
                     onToggleVideoMute = { viewModel.toggleVideoMute() },
-                    onOpenBrainSetup = {
-                        healthSubTab = HubSubTab.SETUP
-                        currentTab = TopDestination.HEALTH_SETUP
-                    },
+                    onOpenBrainSetup = { openSettings(SettingsSubTab.AI_VOICE) },
                     onAlertBadgeClick = handleActiveAlertClick
                 )
 
@@ -526,35 +612,18 @@ private fun PersonalSecretaryAppRoot(
                             "Build a realistic SSF Special Loan payoff plan for me using my current SSF loan balance, FY 2083/84 interest rate, Ashad-end interest deadline, and available cash surplus. Tell me how much to pay monthly and whether I should put a lump sum now."
                         )
                     },
-                    onNavigateToSetup = {
-                        healthSubTab = HubSubTab.SETUP
-                        currentTab = TopDestination.HEALTH_SETUP
-                    }
+                    onNavigateToSetup = { openSettings(SettingsSubTab.CONNECTIONS) }
                 )
 
-                TopDestination.HEALTH_SETUP -> HealthAndSetupScreen(
+                TopDestination.HEALTH -> HealthHubScreen(
                     selectedSubTab = healthSubTab,
                     onSelectSubTab = { healthSubTab = it },
                     snapshot = uiState.snapshot,
                     profile = uiState.profile,
                     stepPermissions = uiState.stepPermissions,
-                    videoSlots = uiState.videoSlots,
-                    detectedModelFiles = uiState.detectedModels,
-                    engineStatusLabel = uiState.activeAdvisorStatusLabel,
-                    isModelLoading = uiState.engineState.isLoading,
-                    isGemmaLoaded = uiState.engineState.isReady,
-                    isTestingGeminiKey = uiState.isTestingGeminiKey,
-                    isTestingOpenAiKey = uiState.isTestingOpenAiKey,
-                    modelImportProgress = uiState.modelImportProgress,
-                    voiceState = uiState.voiceState,
-                    otaState = uiState.otaState,
                     statusToast = uiState.statusToast,
-                    isSyncingWork = uiState.isSyncingWork,
-                    lastWorkSyncLabel = uiState.snapshot.workPortfolio.lastWorkspaceSyncLabel,
-                    isSyncingImap = uiState.isSyncingImap,
-                    isTestingImap = uiState.isTestingImap,
-                    lastImapSyncLabel = uiState.snapshot.lastImapSyncLabel,
                     isImportingHabits = uiState.isImportingHabits,
+                    onOpenSettings = { openSettings(SettingsSubTab.PROFILE_APP) },
                     onRequestHealthConnectPermissions = {
                         if (uiState.stepPermissions.healthConnectAvailable) {
                             runCatching {
@@ -593,45 +662,7 @@ private fun PersonalSecretaryAppRoot(
                         viewModel.sendConsultationMessage(prompt)
                     },
                     onSyncSteps = { viewModel.refreshPermissionsAndSteps() },
-                    onLogManualSteps = { viewModel.logManualSteps(it) },
-                    onSaveProfile = { viewModel.updateProfile(it) },
-                    onSyncDayBook = { viewModel.syncDayBook() },
-                    onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
-                    onTestImapConnection = { host, port, user, pass, folder ->
-                        viewModel.testImapConnection(host, port, user, pass, folder)
-                    },
-                    onSyncImapNow = { viewModel.syncImapEmails(silent = false) },
-                    onImportWhatsAppExport = {
-                        whatsappExportPickerLauncher.launch(arrayOf("text/plain", "application/zip", "*/*"))
-                    },
-                    onImportCsvPicker = {
-                        csvPickerLauncher.launch(arrayOf("text/*", "application/json", "*/*"))
-                    },
-                    onPickLiteRtModel = {
-                        modelPickerLauncher.launch(arrayOf("*/*"))
-                    },
-                    onScanModels = { viewModel.scanDeviceForModels() },
-                    onSelectModelPath = { viewModel.selectModelPath(it) },
-                    onLoadGemma = { viewModel.loadGemmaModel() },
-                    onUnloadGemma = { viewModel.unloadGemmaModel() },
-                    onTestGeminiConnection = { key, model -> viewModel.testGeminiCloudConnection(key, model) },
-                    onTestOpenAiConnection = { url, key, model -> viewModel.testOpenAiCloudConnection(url, key, model) },
-                    onPickFlowVideo = { slot ->
-                        pendingVideoSlotName = slot.name
-                        videoPickerLauncher.launch(arrayOf("video/mp4", "video/*"))
-                    },
-                    onRemoveFlowVideo = { viewModel.removeGoogleFlowVideo(it) },
-                    onDownloadKokoroVoice = { viewModel.downloadKokoroVoiceModel() },
-                    onScanKokoroVoice = { viewModel.scanForKokoroVoiceModel() },
-                    onTestClaraVoice = { viewModel.testClaraVoice() },
-                    onStopSpeaking = { viewModel.stopSpeaking() },
-                    onCheckForUpdate = { viewModel.checkForOtaUpdate(silent = false) },
-                    onDownloadAndInstallUpdate = {
-                        viewModel.downloadAndInstallOtaUpdate(
-                            onLaunchInstaller = onLaunchApkInstaller,
-                            onNeedInstallPermission = onOpenUnknownSourcesSettings
-                        )
-                    }
+                    onLogManualSteps = { viewModel.logManualSteps(it) }
                 )
             }
         }

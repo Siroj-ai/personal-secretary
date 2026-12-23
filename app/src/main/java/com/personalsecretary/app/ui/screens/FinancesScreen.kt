@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -238,6 +239,16 @@ fun FinancesScreen(
                             text = "Log",
                             maxLines = 1,
                             softWrap = false
+                        )
+                    }
+                    IconButton(
+                        onClick = onNavigateToSetup,
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Finances & Day Book Settings",
+                            tint = TextSecondary
                         )
                     }
                 }

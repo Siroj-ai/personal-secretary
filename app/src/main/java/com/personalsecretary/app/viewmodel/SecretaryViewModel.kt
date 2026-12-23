@@ -277,6 +277,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val profile = database.loadProfile()
             database.reclassifyUncategorizedTransactions()
+            database.cleanupMaskedEmailPlaceholders()
             val txns = database.loadTransactions()
             ssfCache = database.loadSsfSummary()
             earningsCache = database.loadEarnings()
@@ -712,7 +713,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         if (!targetUrl.startsWith("https://")) {
             if (!silent) {
                 _uiState.update {
-                    it.copy(statusToast = "Add your Work Workspace Apps Script URL in Health -> Secretary Setup first.")
+                    it.copy(statusToast = "Add your Work Workspace Apps Script URL in Settings -> Connections first.")
                 }
             }
             return

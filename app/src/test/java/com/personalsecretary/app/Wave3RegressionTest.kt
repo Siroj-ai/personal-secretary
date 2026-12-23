@@ -7,6 +7,7 @@ import com.personalsecretary.app.data.preserveUsableMarketSnapshot
 import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.ui.screens.HubSubTab
+import com.personalsecretary.app.ui.screens.SettingsSubTab
 import com.personalsecretary.app.ui.enumStateName
 import com.personalsecretary.app.ui.enumStateSaver
 import com.personalsecretary.app.ui.enumValueOrNull
@@ -142,9 +143,14 @@ class Wave3RegressionTest {
     @Test
     fun enumSaveableStateRoundTripsTabsAndPendingVideoSlot() {
         val tabSaver = enumStateSaver(HubSubTab.entries.toTypedArray(), HubSubTab.STEPS)
-        val tabToken = enumStateName(HubSubTab.SETUP)
-        assertEquals(HubSubTab.SETUP, tabSaver.restore(tabToken))
+        val tabToken = enumStateName(HubSubTab.HABITS)
+        assertEquals(HubSubTab.HABITS, tabSaver.restore(tabToken))
+        assertEquals(HubSubTab.STEPS, tabSaver.restore("SETUP"))
         assertEquals(HubSubTab.STEPS, tabSaver.restore("removed-tab"))
+
+        val settingsSaver = enumStateSaver(SettingsSubTab.entries.toTypedArray(), SettingsSubTab.AI_VOICE)
+        assertEquals(SettingsSubTab.CONNECTIONS, settingsSaver.restore(enumStateName(SettingsSubTab.CONNECTIONS)))
+        assertEquals(SettingsSubTab.AI_VOICE, settingsSaver.restore("removed-tab"))
 
         val pendingSlotToken = SecretaryVideoSlot.ALERT.name
         assertEquals(SecretaryVideoSlot.ALERT, enumValueOrNull(SecretaryVideoSlot.entries.toTypedArray(), pendingSlotToken))

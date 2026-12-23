@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
@@ -162,6 +163,13 @@ fun AdvisorScreen(
                         imageVector = if (profile.voiceBriefingEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
                         contentDescription = "Toggle spoken responses",
                         tint = if (profile.voiceBriefingEnabled) AccentGold else TextMuted
+                    )
+                }
+                IconButton(onClick = onOpenBrainSetup) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "AI & Voice Settings",
+                        tint = TextSecondary
                     )
                 }
                 IconButton(onClick = onClearChat) {

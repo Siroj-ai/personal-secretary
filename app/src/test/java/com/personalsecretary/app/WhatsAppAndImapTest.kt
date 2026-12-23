@@ -12,6 +12,7 @@ import com.personalsecretary.app.data.SecretaryDatabase
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.data.WhatsAppMessageItem
+import com.personalsecretary.app.mail.EmailNotificationClassifier
 import com.personalsecretary.app.mail.ImapEmailSyncClient
 import com.personalsecretary.app.mail.RawMessagingLine
 import com.personalsecretary.app.mail.WhatsAppMessageParser
@@ -171,6 +172,64 @@ class WhatsAppAndImapTest {
             rawBodyPreview = "Your one-time password is 123456"
         )
         assertNull(otpEmail)
+    }
+
+    @Test
+    fun imapClientDecodesBase64MimeAndTruncatedBase64AndClassifierSkipsMaskedPlaceholders() {
+        // 1. Multipart MIME email with Content-Transfer-Encoding: base64
+        val samplePlain = "Dear Alex,\r\n\r\nThank you for your email. We are reviewing the revised proposal and will reply shortly."
+        val sampleB64 = java.util.Base64.getEncoder().encodeToString(samplePlain.toByteArray(Charsets.UTF_8))
+        val b64Multipart = """
+            --boundary123
+            Content-Type: text/plain; charset="utf-8"
+            Content-Transfer-Encoding: base64
+
+            $sampleB64
+            --boundary123--
+        """.trimIndent()
+        val parsedMulti = ImapEmailSyncClient.buildEmailAlertFromImapFetch(
+            host = "mail.example.com",
+            uid = "2001",
+            internalDate = "23-Dec-2026 11:37:00 +0545",
+            rawHeaders = "From: Partner Desk <partner@example.com>\r\nSubject: Re: Project Proposal Review\r\n",
+            rawBodyPreview = b64Multipart
+        )
+        assertNotNull(parsedMulti)
+        assertTrue(parsedMulti!!.snippet.contains("Dear Alex"))
+        assertTrue(parsedMulti.snippet.contains("reviewing the revised proposal"))
+        assertFalse(parsedMulti.snippet.contains(sampleB64.take(12)))
+
+        // 2. Top-level Content-Transfer-Encoding: base64 truncated mid-block by BODY.PEEK<0.4096>
+        val fullB64 = java.util.Base64.getEncoder().encodeToString(
+            "Hello Alex, please find attached the revised Q4 project costing sheet for review.".toByteArray(Charsets.UTF_8)
+        )
+        val truncatedB64 = fullB64.dropLast(2) // Simulate mid-chunk byte truncation
+        val parsedTop = ImapEmailSyncClient.buildEmailAlertFromImapFetch(
+            host = "mail.example.com",
+            uid = "2002",
+            internalDate = "23-Dec-2026 12:05:00 +0545",
+            rawHeaders = "From: Ops Team <ops@example.com>\r\nSubject: Costing Sheet\r\nContent-Transfer-Encoding: base64\r\nContent-Type: text/plain; charset=UTF-8\r\n",
+            rawBodyPreview = truncatedB64
+        )
+        assertNotNull(parsedTop)
+        assertTrue(parsedTop!!.snippet.contains("revised Q4 project costing sheet"))
+
+        // 3. Raw wrapped base64 without explicit header must also decode cleanly
+        val wrappedB64 = sampleB64.chunked(64).joinToString("\n")
+        val heuristic = ImapEmailSyncClient.extractReadableBodySnippet(wrappedB64)
+        assertTrue(heuristic.contains("Dear Alex"))
+        assertTrue(heuristic.contains("Thank you for your email"))
+
+        // 4. Android / ColorOS masked Outlook lockscreen placeholder must be dropped
+        val masked = EmailNotificationClassifier.parseEmailNotification(
+            packageName = "com.microsoft.office.outlook",
+            title = "Outlook",
+            text = "Sensitive notification content hidden",
+            bigText = "",
+            subText = "",
+            postTimeMillis = 1_766_400_000_000L
+        )
+        assertNull(masked)
     }
 
     @Test

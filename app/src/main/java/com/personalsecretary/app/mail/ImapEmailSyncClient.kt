@@ -191,7 +191,7 @@ class ImapEmailSyncClient {
         fun fetchRange(startSeq: Int, endSeq: Int): List<RawImapFetchRecord> {
             val tag = nextTag()
             writeAscii(
-                "$tag FETCH $startSeq:$endSeq (UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)] BODY.PEEK[TEXT]<0.2400>)\r\n"
+                "$tag FETCH $startSeq:$endSeq (UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.4096>)\r\n"
             )
             val records = mutableListOf<RawImapFetchRecord>()
             val uidRegex = Regex("\\bUID\\s+(\\d+)", RegexOption.IGNORE_CASE)
@@ -388,24 +388,60 @@ class ImapEmailSyncClient {
             return String(out.toByteArray(), charset)
         }
 
-        internal fun extractReadableBodySnippet(rawBody: String, maxChars: Int = 520): String {
+        private val charsetParamRegex = Regex("""charset\s*=\s*"?([A-Za-z0-9._-]+)"?""", RegexOption.IGNORE_CASE)
+        private val partEncodingRegex = Regex("""Content-Transfer-Encoding\s*:\s*([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+
+        internal fun extractReadableBodySnippet(
+            rawBody: String,
+            topLevelTransferEncoding: String = "",
+            topLevelContentType: String = "",
+            maxChars: Int = 520
+        ): String {
             if (rawBody.isBlank()) return ""
             var text = rawBody
-            // If multipart MIME preview, isolate first text/plain section if present
-            val plainIdx = text.indexOf("Content-Type: text/plain", ignoreCase = true)
-            if (plainIdx >= 0) {
-                val afterHeader = text.indexOf("\r\n\r\n", plainIdx).takeIf { it >= 0 }
-                    ?: text.indexOf("\n\n", plainIdx).takeIf { it >= 0 }
-                if (afterHeader != null) {
-                    text = text.substring(afterHeader).trimStart()
+            var effectiveEncoding = topLevelTransferEncoding.trim().lowercase(Locale.US)
+            var effectiveCharset = extractCharset(topLevelContentType)
+
+            // If multipart MIME preview, isolate first text/plain section (or fallback to text/html)
+            val partStartIdx = text.indexOf("Content-Type: text/plain", ignoreCase = true)
+                .takeIf { it >= 0 }
+                ?: text.indexOf("Content-Type: text/html", ignoreCase = true)
+
+            if (partStartIdx >= 0) {
+                val sepIdx = text.indexOf("\r\n\r\n", partStartIdx).takeIf { it >= 0 }
+                    ?: text.indexOf("\n\n", partStartIdx).takeIf { it >= 0 }
+                if (sepIdx != null) {
+                    val partHeaderBlock = text.substring(partStartIdx, sepIdx)
+                    partEncodingRegex.find(partHeaderBlock)?.groupValues?.getOrNull(1)?.let {
+                        effectiveEncoding = it.trim().lowercase(Locale.US)
+                    }
+                    extractCharsetOrNull(partHeaderBlock)?.let { effectiveCharset = it }
+
+                    val bodyStart = if (text.startsWith("\r\n\r\n", sepIdx)) sepIdx + 4 else sepIdx + 2
+                    text = text.substring(bodyStart).trimStart()
                     val nextBoundary = text.indexOf("\n--")
-                    if (nextBoundary > 20) text = text.substring(0, nextBoundary)
+                    if (nextBoundary > 12) text = text.substring(0, nextBoundary)
                 }
             }
-            if (text.contains("=3D", ignoreCase = true) || text.contains("=\r\n") || text.contains("=\n")) {
-                text = decodeQuotedPrintable(text)
+
+            if (effectiveEncoding == "base64" || looksLikeRawBase64Body(text)) {
+                decodeMimeBase64Prefix(text, effectiveCharset)?.let { decoded ->
+                    text = decoded
+                }
+            } else if (effectiveEncoding == "quoted-printable" ||
+                text.contains("=3D", ignoreCase = true) ||
+                text.contains("=\r\n") ||
+                text.contains("=\n")
+            ) {
+                text = decodeQuotedPrintable(text, effectiveCharset)
             }
-            if (text.contains("<html", ignoreCase = true) || text.contains("<div", ignoreCase = true) || text.contains("<p", ignoreCase = true) || text.contains("<br", ignoreCase = true)) {
+
+            if (text.contains("<html", ignoreCase = true) ||
+                text.contains("<div", ignoreCase = true) ||
+                text.contains("<p", ignoreCase = true) ||
+                text.contains("<br", ignoreCase = true) ||
+                text.contains("<table", ignoreCase = true)
+            ) {
                 text = styleOrScriptRegex.replace(text, " ")
                 text = htmlTagRegex.replace(text, " ")
             }
@@ -415,11 +451,59 @@ class ImapEmailSyncClient {
                 .replace("&lt;", "<", ignoreCase = true)
                 .replace("&gt;", ">", ignoreCase = true)
                 .replace("&quot;", "\"", ignoreCase = true)
+                .replace("&#39;", "'", ignoreCase = true)
+                .replace("&apos;", "'", ignoreCase = true)
                 .replace(Regex("--[A-Za-z0-9_=.-]{8,}"), " ")
                 .replace(Regex("Content-(?:Type|Transfer-Encoding|Disposition):[^\\r\\n]+", RegexOption.IGNORE_CASE), " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
                 .take(maxChars)
+        }
+
+        private fun extractCharset(headerValue: String): Charset =
+            extractCharsetOrNull(headerValue) ?: Charsets.UTF_8
+
+        private fun extractCharsetOrNull(headerBlock: String): Charset? {
+            val name = charsetParamRegex.find(headerBlock)?.groupValues?.getOrNull(1)?.trim() ?: return null
+            return runCatching { Charset.forName(name) }.getOrNull()
+        }
+
+        private fun looksLikeRawBase64Body(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.length < 48) return false
+            // Normal English sentences have short space-separated words; wrapped Base64 lines have 60-76 char tokens
+            val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(8)
+            if (lines.isEmpty()) return false
+            val base64LineRegex = Regex("^[A-Za-z0-9+/=]{16,}$")
+            val matchingLines = lines.count { base64LineRegex.matches(it) }
+            if (matchingLines >= 2 && matchingLines >= lines.size - 1) return true
+            // Single long token with no spaces or space-wrapped Base64 chunks
+            val compact = trimmed.replace(Regex("\\s+"), "")
+            return compact.length >= 48 &&
+                !trimmed.contains(". ") &&
+                compact.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '=' }
+        }
+
+        internal fun decodeMimeBase64Prefix(raw: String, charset: Charset = Charsets.UTF_8): String? {
+            // Strip whitespace and stop at any MIME boundary marker if present
+            val beforeBoundary = raw.substringBefore("\n--").substringBefore("\r\n--")
+            val compact = beforeBoundary.filter {
+                it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '='
+            }
+            if (compact.length < 8) return null
+            // Truncated <0.4096> previews may stop mid-4-byte block; trim safely to a multiple of 4
+            val alignedLen = (compact.length / 4) * 4
+            if (alignedLen < 8) return null
+            val slice = compact.substring(0, alignedLen)
+            val decodedBytes = runCatching { Base64.getDecoder().decode(slice) }.getOrNull() ?: return null
+            if (decodedBytes.isEmpty()) return null
+            val decoded = String(decodedBytes, charset)
+            // Guard against decoding binary attachments into garbled text
+            val printableCount = decoded.count { ch ->
+                ch == '\n' || ch == '\r' || ch == '\t' || (ch.code in 32..126) || ch.code >= 160
+            }
+            val ratio = printableCount.toDouble() / decoded.length.toDouble()
+            return if (ratio >= 0.82) decoded else null
         }
 
         internal fun parseEmailHeaders(rawHeaders: String): Map<String, String> {
@@ -473,7 +557,11 @@ class ImapEmailSyncClient {
             val headers = parseEmailHeaders(rawHeaders)
             val from = headers["from"].orEmpty().ifBlank { host }
             val subject = headers["subject"].orEmpty().ifBlank { "(No Subject)" }
-            val snippet = extractReadableBodySnippet(rawBodyPreview)
+            val snippet = extractReadableBodySnippet(
+                rawBody = rawBodyPreview,
+                topLevelTransferEncoding = headers["content-transfer-encoding"].orEmpty(),
+                topLevelContentType = headers["content-type"].orEmpty()
+            )
             val combined = "$from $subject $snippet"
             // Enforce identical OTP/2FA privacy filter on IMAP messages
             if (EmailNotificationClassifier.isSensitiveOtpText(combined)) return null
