@@ -160,7 +160,7 @@ class OnePlusMusicSessionTracker(
                 startedAtWallMs = System.currentTimeMillis(),
                 lastPlayingRealtimeMs = if (isPlaying) SystemClock.elapsedRealtime() else 0L
             )
-        } else if (prev != null) {
+        } else {
             updatePlayTimer(prev, isPlaying)
         }
     }

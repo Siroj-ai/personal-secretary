@@ -101,6 +101,10 @@ object OnePlusMusicBridge {
                 try {
                     browser = browserFuture.get(6, TimeUnit.SECONDS)
 
+                    // Complete MediaLibraryService root handshake on Main looper first
+                    val rootFuture = withContext(Dispatchers.Main) { browser.getLibraryRoot(null) }
+                    runCatching { rootFuture.get(4, TimeUnit.SECONDS) }
+
                     val favorites = fetchChildrenSafe(browser, FAVORITES_ROOT, 150)
                     val recents = fetchChildrenSafe(browser, RECENT_ROOT, 100)
                     val allSongs = fetchChildrenSafe(browser, SONGS_ROOT, 300)
@@ -287,9 +291,12 @@ object OnePlusMusicBridge {
     }
 
     @OptIn(UnstableApi::class)
-    private fun fetchChildrenSafe(browser: MediaBrowser, parentId: String, pageSize: Int): List<MediaItem> {
+    private suspend fun fetchChildrenSafe(browser: MediaBrowser, parentId: String, pageSize: Int): List<MediaItem> {
         return runCatching {
-            val res = browser.getChildren(parentId, 0, pageSize, null).get(5, TimeUnit.SECONDS)
+            val future = withContext(Dispatchers.Main) {
+                browser.getChildren(parentId, 0, pageSize, null)
+            }
+            val res = future.get(6, TimeUnit.SECONDS)
             res.value?.toList().orEmpty()
         }.getOrDefault(emptyList())
     }
