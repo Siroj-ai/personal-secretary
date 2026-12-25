@@ -12,6 +12,7 @@ import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.Role
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.personalsecretary.app.data.ChatRole
+import com.personalsecretary.app.data.ExecutiveAnalyticsEngine
 import com.personalsecretary.app.data.SecretaryProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -255,9 +256,9 @@ class GemmaAdvisorEngine(private val context: Context) {
                 }
 
                 val sampler = SamplerConfig(
-                    topK = 16,
-                    topP = 0.80,
-                    temperature = 0.12
+                    topK = 24,
+                    topP = 0.85,
+                    temperature = 0.22
                 )
 
                 val sb = StringBuilder()
@@ -272,6 +273,8 @@ class GemmaAdvisorEngine(private val context: Context) {
                     automaticToolCalling = hasTools
                 )
 
+                class DegenerateOutputException(message: String) : IllegalStateException(message)
+
                 suspend fun runConversation(config: ConversationConfig) {
                     withTimeout(60_000L) {
                         activeEngine.createConversation(config).use { conversation ->
@@ -283,7 +286,18 @@ class GemmaAdvisorEngine(private val context: Context) {
                                     if (textPart.isNotEmpty()) {
                                         sb.append(textPart)
                                         chunkCount++
-                                        onTokenChunk(sb.toString())
+                                        val current = sb.toString()
+                                        val refCorpus = if (toolBox != null) {
+                                            "$trimmedDossier\n${toolBox.executedReferenceCorpus()}"
+                                        } else {
+                                            trimmedDossier
+                                        }
+                                        if (ExecutiveAnalyticsEngine.isDegenerateLlmOutput(current, refCorpus)) {
+                                            throw DegenerateOutputException(
+                                                "Local model entered a repetition loop; switching to verified summary."
+                                            )
+                                        }
+                                        onTokenChunk(current)
                                     }
                                 }
                             }
@@ -296,6 +310,8 @@ class GemmaAdvisorEngine(private val context: Context) {
                 } catch (ce: CancellationException) {
                     if (ce !is TimeoutCancellationException) throw ce
                     throw ce
+                } catch (degen: DegenerateOutputException) {
+                    throw degen
                 } catch (toolErr: Throwable) {
                     if (!hasTools) throw toolErr
                     // Graceful fallback if a sideloaded .litertlm checkpoint lacks tool-calling chat template support.

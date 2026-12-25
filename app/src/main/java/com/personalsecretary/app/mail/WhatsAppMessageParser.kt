@@ -89,9 +89,13 @@ object WhatsAppMessageParser {
                 if (msgText.isEmpty()) continue
                 if (ignoredSummaryRegex.matches(msgText)) continue
                 if (EmailNotificationClassifier.isSensitiveOtpText(msgText)) continue
+                if (EmailNotificationClassifier.isHiddenPrivacyPlaceholder(msgText)) continue
 
                 val senderClean = line.sender.trim().ifBlank { cleanConv.ifBlank { "WhatsApp" } }
                 val chatClean = cleanConv.ifBlank { senderClean }
+                if (EmailNotificationClassifier.isHiddenPrivacyPlaceholder(senderClean) ||
+                    EmailNotificationClassifier.isHiddenPrivacyPlaceholder(chatClean)
+                ) continue
                 val isGroup = isGroupConversation ||
                     (!chatClean.equals(senderClean, ignoreCase = true) && cleanConv.isNotBlank())
                 if (isChatIgnored(chatClean, senderClean, ignored)) continue
@@ -116,6 +120,7 @@ object WhatsAppMessageParser {
         if (rawTitle.isEmpty() || rawBody.isEmpty()) return emptyList()
         if (ignoredSummaryRegex.matches(rawTitle) || ignoredSummaryRegex.matches(rawBody)) return emptyList()
         if (EmailNotificationClassifier.isSensitiveOtpText("$rawTitle $rawBody")) return emptyList()
+        if (EmailNotificationClassifier.isHiddenPrivacyPlaceholder("$rawTitle $rawBody")) return emptyList()
 
         // Group fallback format: title="Office Team: Ram" or title="Office Team" & body="Ram: hello"
         val (chatTitle, sender, bodyText, inferredGroup) = when {

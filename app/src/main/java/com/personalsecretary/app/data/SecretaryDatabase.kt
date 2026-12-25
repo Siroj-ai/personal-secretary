@@ -877,11 +877,33 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     suspend fun cleanupMaskedEmailPlaceholders(): Int = withContext(Dispatchers.IO) {
-        writableDatabase.delete(
+        val emailDeleted = writableDatabase.delete(
             "email_alerts",
-            "LOWER(subject) LIKE ? OR LOWER(snippet) LIKE ? OR LOWER(subject) = ?",
-            arrayOf("%sensitive notification content hidden%", "%sensitive notification content hidden%", "contents hidden")
+            """
+            LOWER(sender) LIKE ? OR LOWER(subject) LIKE ? OR LOWER(snippet) LIKE ? OR
+            LOWER(sender) LIKE ? OR LOWER(subject) LIKE ? OR LOWER(snippet) LIKE ? OR
+            LOWER(subject) LIKE ? OR LOWER(snippet) LIKE ?
+            """.trimIndent(),
+            arrayOf(
+                "%content hidden%", "%content hidden%", "%content hidden%",
+                "%contents hidden%", "%contents hidden%", "%contents hidden%",
+                "%hidden content%", "%hidden content%"
+            )
         )
+        val waDeleted = writableDatabase.delete(
+            "whatsapp_messages",
+            """
+            LOWER(chat_title) LIKE ? OR LOWER(sender) LIKE ? OR LOWER(message_text) LIKE ? OR
+            LOWER(chat_title) LIKE ? OR LOWER(sender) LIKE ? OR LOWER(message_text) LIKE ? OR
+            LOWER(message_text) LIKE ?
+            """.trimIndent(),
+            arrayOf(
+                "%content hidden%", "%content hidden%", "%content hidden%",
+                "%contents hidden%", "%contents hidden%", "%contents hidden%",
+                "%hidden content%"
+            )
+        )
+        emailDeleted + waDeleted
     }
 
     suspend fun saveChatMessage(message: ChatMessage) = withContext(Dispatchers.IO) {

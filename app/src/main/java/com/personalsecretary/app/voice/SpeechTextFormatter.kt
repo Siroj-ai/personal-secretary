@@ -94,6 +94,9 @@ object SpeechTextFormatter {
             .replace("&", " and ")
             .replace(Regex("(?m)^\\s*[•\\-*]\\s+"), "")
             .replace(Regex("(?m)^\\s*(\\d+)[.)]\\s+"), "")
+            // Guard against runaway LLM digit loops (e.g. "3000000000000000...") ever being spoken aloud
+            .replace(Regex("\\b\\d*(\\d)\\1{7,}\\d*\\b"), " ")
+            .replace(Regex("\\b\\d{12,}\\b"), " ")
 
         // Convert ISO dates: 2026-11-26 -> November twenty sixth (with year if different)
         working = Regex("\\b(20\\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\\d|3[01])\\b").replace(working) { m ->
@@ -157,11 +160,17 @@ object SpeechTextFormatter {
 
         // Expand domain abbreviations for crisp pronunciation in lexicon-based Kokoro
         working = working
-            .replace(Regex("\\b(\\d+)d\\b")) { "${integerToWords(it.groupValues[1].toLong())} day" }
-            .replace(Regex("\\b(\\d+)h\\s*(\\d+)m\\b")) {
-                "${integerToWords(it.groupValues[1].toLong())} hours ${integerToWords(it.groupValues[2].toLong())} minutes"
+            .replace(Regex("\\b(\\d+)d\\b")) { m ->
+                m.groupValues[1].toLongOrNull()?.let { "${integerToWords(it)} day" } ?: m.value
             }
-            .replace(Regex("\\b(\\d+)h\\b")) { "${integerToWords(it.groupValues[1].toLong())} hours" }
+            .replace(Regex("\\b(\\d+)h\\s*(\\d+)m\\b")) { m ->
+                val h = m.groupValues[1].toLongOrNull()
+                val min = m.groupValues[2].toLongOrNull()
+                if (h != null && min != null) "${integerToWords(h)} hours ${integerToWords(min)} minutes" else m.value
+            }
+            .replace(Regex("\\b(\\d+)h\\b")) { m ->
+                m.groupValues[1].toLongOrNull()?.let { "${integerToWords(it)} hours" } ?: m.value
+            }
             .let(::expandMonthOrMinuteDurations)
             .replace(Regex("\\bSSF\\b"), "S S F")
             .replace(Regex("\\bIPOs\\b"), "I P Os")
@@ -222,7 +231,8 @@ object SpeechTextFormatter {
                 val nextBoundary = localClauseBoundary.find(line, match.range.last + 1)?.range?.first ?: line.length
                 val clause = line.substring(clauseStart, nextBoundary)
                 val unit = if (hasLoanHorizonCue && !activityCue.containsMatchIn(clause)) "months" else "minutes"
-                "${integerToWords(match.groupValues[1].toLong())} $unit"
+                val numVal = match.groupValues[1].toLongOrNull()
+                if (numVal != null) "${integerToWords(numVal)} $unit" else match.value
             }
         }
     }

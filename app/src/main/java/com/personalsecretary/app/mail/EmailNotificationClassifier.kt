@@ -47,8 +47,16 @@ object EmailNotificationClassifier {
 
     private val genericSummaryRegex = Regex(
         """^\s*(\d+\s+new\s+(?:messages?|emails?)|syncing\s+mail|checking\s+for\s+mail|downloading\s+attachment|sending\s+message|sensitive\s+notification\s+content\s+hidden|contents?\s+hidden|hidden\s+content).*$""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+
+    private val hiddenPrivacyPlaceholderRegex = Regex(
+        """(sensitive\s+(?:notification\s+)?content\s+hidden|notification\s+content\s+hidden|contents?\s+hidden|hidden\s+content)""",
         RegexOption.IGNORE_CASE
     )
+
+    fun isHiddenPrivacyPlaceholder(text: String): Boolean =
+        text.isNotBlank() && hiddenPrivacyPlaceholderRegex.containsMatchIn(text)
 
     fun isAllowedEmailPackage(packageName: String): Boolean =
         allowedEmailPackages.containsKey(packageName)
@@ -74,11 +82,16 @@ object EmailNotificationClassifier {
         val cleanTitle = title.trim()
         val cleanText = text.trim()
         val cleanBig = bigText.trim()
+        val cleanSubText = subText.trim()
 
         if (cleanTitle.isEmpty() && cleanText.isEmpty() && cleanBig.isEmpty()) return null
         if (genericSummaryRegex.matches(cleanTitle) ||
             genericSummaryRegex.matches(cleanText) ||
-            genericSummaryRegex.matches(cleanBig)
+            genericSummaryRegex.matches(cleanBig) ||
+            isHiddenPrivacyPlaceholder(cleanTitle) ||
+            isHiddenPrivacyPlaceholder(cleanText) ||
+            isHiddenPrivacyPlaceholder(cleanBig) ||
+            isHiddenPrivacyPlaceholder(cleanSubText)
         ) return null
 
         // Extract sender, subject, and preview cleanly (Gmail/Outlook commonly put Sender in title, Subject\nBody in bigText)
@@ -100,8 +113,8 @@ object EmailNotificationClassifier {
         if (subject.isBlank() && snippet.isBlank()) return null
 
         val combined = "$sender $subject $snippet"
-        // Security shield: never store OTPs / 2FA / login codes
-        if (otpPrivacyRegex.containsMatchIn(combined)) return null
+        // Security shield: never store OTPs / 2FA / login codes or lock-screen privacy stubs
+        if (otpPrivacyRegex.containsMatchIn(combined) || isHiddenPrivacyPlaceholder(combined)) return null
 
         val lower = combined.lowercase(Locale.US)
         val tag = classifyTag(lower)

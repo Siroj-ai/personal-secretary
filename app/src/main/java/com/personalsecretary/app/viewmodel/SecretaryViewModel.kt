@@ -62,6 +62,7 @@ import com.personalsecretary.app.habits.DigitalHabitsManager
 import com.personalsecretary.app.health.OnePlusStepTracker
 import com.personalsecretary.app.health.StepPermissionStatus
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
+import com.personalsecretary.app.mail.EmailNotificationClassifier
 import com.personalsecretary.app.mail.EmailNotificationEvents
 import com.personalsecretary.app.mail.ImapEmailSyncClient
 import com.personalsecretary.app.mail.WhatsAppMessageParser
@@ -382,7 +383,19 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             TaskReminderScheduler.rescheduleAllPending(getApplication(), tasksCache)
             val chat = database.loadChatMessages(80)
             val videos = database.loadVideoSlots()
-            val briefing = database.loadLatestBriefing()
+            val rawBriefing = database.loadLatestBriefing()
+            val briefing = if (
+                rawBriefing.isNotBlank() && (
+                    ExecutiveAnalyticsEngine.isDegenerateLlmOutput(rawBriefing) ||
+                        ExecutiveAnalyticsEngine.hasImpossibleStepCount(rawBriefing) ||
+                        EmailNotificationClassifier.isHiddenPrivacyPlaceholder(rawBriefing)
+                    )
+            ) {
+                database.saveLatestBriefing("")
+                ""
+            } else {
+                rawBriefing
+            }
             val detected = withContext(Dispatchers.IO) { mediaStore.scanKnownModelPaths() }
 
             // Auto-fill model path if not set yet and gemma-4-E4B-it.litertlm is already on device
@@ -2453,17 +2466,46 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         isCloudRequest = isCloud
                     )
 
+                    val maxBriefingEntries = (st.transactions.size * 2).coerceAtLeast(250)
+                    fun auditBriefingCandidate(raw: String?, referenceCorpus: String, isLocalGemma: Boolean): String? {
+                        val text = raw?.trim().orEmpty()
+                        if (text.isEmpty()) return null
+                        if (ExecutiveAnalyticsEngine.isDegenerateLlmOutput(text, referenceCorpus) ||
+                            ExecutiveAnalyticsEngine.hasImpossibleStepCount(text, referenceCorpus) ||
+                            EmailNotificationClassifier.isHiddenPrivacyPlaceholder(text)
+                        ) {
+                            return null
+                        }
+                        if (!isLocalGemma) return text
+                        val audit = ExecutiveAnalyticsEngine.auditAndSanitizeGemmaOutput(
+                            raw = text,
+                            referenceText = referenceCorpus,
+                            strictReferenceGrounding = true,
+                            isStreamingPartial = false,
+                            currencySymbol = st.profile.currencySymbol,
+                            hasVerifiedHeaderAbove = false,
+                            maxPlausibleEntryCount = maxBriefingEntries
+                        )
+                        return if (audit.hasIntegrityFailure) null else audit.sanitizedText.trim().ifBlank { null }
+                    }
+
                     val generatedText: String? = when (activeBrain) {
                         ResolvedAdvisorBrain.GEMINI_CLOUD -> {
-                            geminiCloudAdvisor.generateConsultation(
+                            val cloudBox = buildToolBox(isCloud = true)
+                            val cloudRaw = geminiCloudAdvisor.generateConsultation(
                                 profile = st.profile,
                                 compactContextHeader = cloudHeader,
                                 recentTurns = emptyList(),
                                 userQuestion = prompt,
-                                toolBox = buildToolBox(isCloud = true)
-                            ).getOrNull()?.text ?: if (st.engineState.isReady) {
+                                toolBox = cloudBox
+                            ).getOrNull()?.text
+                            auditBriefingCandidate(
+                                raw = cloudRaw,
+                                referenceCorpus = "$dossier\n${cloudBox.executedReferenceCorpus()}",
+                                isLocalGemma = false
+                            ) ?: if (st.engineState.isReady) {
                                 val localFallbackBox = buildToolBox(isCloud = false)
-                                gemmaEngine.generateConsultation(
+                                val localRaw = gemmaEngine.generateConsultation(
                                     profile = st.profile,
                                     dossierContext = dossier,
                                     recentHistorySummary = "",
@@ -2471,41 +2513,42 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                     toolBox = localFallbackBox,
                                     onTokenChunk = { partial ->
                                         val corpus = "$dossier\n${localFallbackBox.executedReferenceCorpus()}"
-                                        _uiState.update {
-                                            it.copy(
-                                                briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
-                                                    raw = partial,
-                                                    referenceText = corpus,
-                                                    strictReferenceGrounding = true,
-                                                    isStreamingPartial = true,
-                                                    currencySymbol = st.profile.currencySymbol
-                                                )
-                                            )
-                                        }
+                                        val sanitized = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                            raw = partial,
+                                            referenceText = corpus,
+                                            strictReferenceGrounding = true,
+                                            isStreamingPartial = true,
+                                            currencySymbol = st.profile.currencySymbol
+                                        )
+                                        val safePartial = ExecutiveAnalyticsEngine.stripDegenerateTail(sanitized, corpus)
+                                        _uiState.update { it.copy(briefingText = safePartial) }
                                     }
-                                ).getOrNull()?.text?.let {
-                                    val corpus = "$dossier\n${localFallbackBox.executedReferenceCorpus()}"
-                                    ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
-                                        raw = it,
-                                        referenceText = corpus,
-                                        strictReferenceGrounding = true,
-                                        currencySymbol = st.profile.currencySymbol
-                                    )
-                                }
+                                ).getOrNull()?.text
+                                auditBriefingCandidate(
+                                    raw = localRaw,
+                                    referenceCorpus = "$dossier\n${localFallbackBox.executedReferenceCorpus()}",
+                                    isLocalGemma = true
+                                )
                             } else null
                         }
                         ResolvedAdvisorBrain.OPENAI_COMPATIBLE -> {
-                            openAiCloudAdvisor.generateConsultation(
+                            val cloudBox = buildToolBox(isCloud = true)
+                            val cloudRaw = openAiCloudAdvisor.generateConsultation(
                                 profile = st.profile,
                                 compactContextHeader = cloudHeader,
                                 recentTurns = emptyList(),
                                 userQuestion = prompt,
-                                toolBox = buildToolBox(isCloud = true)
+                                toolBox = cloudBox
                             ).getOrNull()?.text
+                            auditBriefingCandidate(
+                                raw = cloudRaw,
+                                referenceCorpus = "$dossier\n${cloudBox.executedReferenceCorpus()}",
+                                isLocalGemma = false
+                            )
                         }
                         ResolvedAdvisorBrain.LOCAL_LITERT -> {
                             val localBox = buildToolBox(isCloud = false)
-                            gemmaEngine.generateConsultation(
+                            val localRaw = gemmaEngine.generateConsultation(
                                 profile = st.profile,
                                 dossierContext = dossier,
                                 recentHistorySummary = "",
@@ -2513,27 +2556,22 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 toolBox = localBox,
                                 onTokenChunk = { partial ->
                                     val corpus = "$dossier\n${localBox.executedReferenceCorpus()}"
-                                    _uiState.update {
-                                        it.copy(
-                                            briefingText = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
-                                                raw = partial,
-                                                referenceText = corpus,
-                                                strictReferenceGrounding = true,
-                                                isStreamingPartial = true,
-                                                currencySymbol = st.profile.currencySymbol
-                                            )
-                                        )
-                                    }
+                                    val sanitized = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                        raw = partial,
+                                        referenceText = corpus,
+                                        strictReferenceGrounding = true,
+                                        isStreamingPartial = true,
+                                        currencySymbol = st.profile.currencySymbol
+                                    )
+                                    val safePartial = ExecutiveAnalyticsEngine.stripDegenerateTail(sanitized, corpus)
+                                    _uiState.update { it.copy(briefingText = safePartial) }
                                 }
-                            ).getOrNull()?.text?.let {
-                                val corpus = "$dossier\n${localBox.executedReferenceCorpus()}"
-                                ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
-                                    raw = it,
-                                    referenceText = corpus,
-                                    strictReferenceGrounding = true,
-                                    currencySymbol = st.profile.currencySymbol
-                                )
-                            }
+                            ).getOrNull()?.text
+                            auditBriefingCandidate(
+                                raw = localRaw,
+                                referenceCorpus = "$dossier\n${localBox.executedReferenceCorpus()}",
+                                isLocalGemma = true
+                            )
                         }
                         ResolvedAdvisorBrain.DETERMINISTIC -> null
                     }
@@ -2677,25 +2715,32 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     if (cloudResult.isSuccess) {
                         val out = cloudResult.getOrThrow()
-                        val assistantMsg = ChatMessage(
-                            id = "a_${UUID.randomUUID().toString().take(8)}",
-                            role = ChatRole.ASSISTANT,
-                            content = out.text,
-                            engineTag = out.engineTag,
-                            tokensPerSec = out.tokensPerSec
-                        )
-                        database.saveChatMessage(assistantMsg)
-                        _uiState.update {
-                            it.copy(
-                                chatMessages = it.chatMessages + assistantMsg,
-                                isGeneratingChat = false,
-                                isThinkingChat = false,
-                                advisorThinkingStatus = null,
-                                streamingReply = ""
+                        val cloudCorpus = "$verifiedFacts\n${toolBox.executedReferenceCorpus()}"
+                        if (ExecutiveAnalyticsEngine.isDegenerateLlmOutput(out.text, cloudCorpus) ||
+                            ExecutiveAnalyticsEngine.hasImpossibleStepCount(out.text, cloudCorpus)
+                        ) {
+                            cloudFallbackNote = "Cloud reply failed integrity check"
+                        } else {
+                            val assistantMsg = ChatMessage(
+                                id = "a_${UUID.randomUUID().toString().take(8)}",
+                                role = ChatRole.ASSISTANT,
+                                content = out.text,
+                                engineTag = out.engineTag,
+                                tokensPerSec = out.tokensPerSec
                             )
+                            database.saveChatMessage(assistantMsg)
+                            _uiState.update {
+                                it.copy(
+                                    chatMessages = it.chatMessages + assistantMsg,
+                                    isGeneratingChat = false,
+                                    isThinkingChat = false,
+                                    advisorThinkingStatus = null,
+                                    streamingReply = ""
+                                )
+                            }
+                            if (_uiState.value.profile.voiceBriefingEnabled) speakText(assistantMsg.content, assistantMsg.id)
+                            return@launch
                         }
-                        if (_uiState.value.profile.voiceBriefingEnabled) speakText(assistantMsg.content, assistantMsg.id)
-                        return@launch
                     } else {
                         cloudFallbackNote = cloudResult.exceptionOrNull()?.localizedMessage ?: "Cloud Assistant unavailable"
                     }
@@ -2767,13 +2812,16 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                         toolBox = localToolBox,
                         onTokenChunk = { partial ->
                             val referenceCorpus = "$verifiedFacts\n$dossier\n${localToolBox.executedReferenceCorpus()}"
-                            val cleaned = ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
-                                raw = partial,
-                                referenceText = referenceCorpus,
-                                strictReferenceGrounding = true,
-                                isStreamingPartial = true,
-                                currencySymbol = st.profile.currencySymbol,
-                                hasVerifiedHeaderAbove = hasDirectVerifiedMatch
+                            val cleaned = ExecutiveAnalyticsEngine.stripDegenerateTail(
+                                ExecutiveAnalyticsEngine.sanitizeGemmaNumericGlitches(
+                                    raw = partial,
+                                    referenceText = referenceCorpus,
+                                    strictReferenceGrounding = true,
+                                    isStreamingPartial = true,
+                                    currencySymbol = st.profile.currencySymbol,
+                                    hasVerifiedHeaderAbove = hasDirectVerifiedMatch
+                                ),
+                                referenceText = referenceCorpus
                             )
                             _uiState.update {
                                 it.copy(
@@ -2852,10 +2900,15 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                             guardedMessage
                         },
                         onFailure = { err ->
+                            val safeFallback = if (localToolBox.executedCalls().isNotEmpty()) {
+                                localToolBox.formatExecutedCallsForUser()
+                            } else {
+                                verifiedFacts
+                            }
                             ChatMessage(
                                 id = "a_${UUID.randomUUID().toString().take(8)}",
                                 role = ChatRole.ASSISTANT,
-                                content = "$verifiedFacts\n\n(Local model note: ${err.localizedMessage})",
+                                content = "$safeFallback\n\n(Local model note: ${err.localizedMessage})",
                                 engineTag = "Verified Deterministic"
                             )
                         }

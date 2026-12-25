@@ -1645,10 +1645,118 @@ object ExecutiveAnalyticsEngine {
         val sanitizedText: String,
         val unverifiedCurrencyCount: Int,
         val hasCorruptedNumericToken: Boolean,
-        val hasImpossibleEntryCount: Boolean
+        val hasImpossibleEntryCount: Boolean,
+        val hasDegenerateRepetition: Boolean = false,
+        val hasImpossibleStepCount: Boolean = false
     ) {
         val hasIntegrityFailure: Boolean
-            get() = unverifiedCurrencyCount > 0 || hasCorruptedNumericToken || hasImpossibleEntryCount
+            get() = unverifiedCurrencyCount > 0 ||
+                hasCorruptedNumericToken ||
+                hasImpossibleEntryCount ||
+                hasDegenerateRepetition ||
+                hasImpossibleStepCount
+    }
+
+    private val repeatedDigitRunRegex = Regex("(\\d)\\1{7,}")
+    private val longNumberTokenRegex = Regex("\\b\\d{8,}\\b")
+    private val repeatedNonDividerCharRegex = Regex("([^\\s\\-=_*~])\\1{11,}")
+    private val repeatedChunkLoopRegex = Regex("([^\\s\\-=_*~.]{2,20})\\1{5,}")
+
+    /**
+     * Detects runaway LLM token/digit repetition loops (e.g. "3000000000000000000...",
+     * "9999999999", repeated chunk/word loops) while sparing verbatim long reference IDs
+     * already present in [referenceText] and normal Markdown dividers.
+     */
+    fun isDegenerateLlmOutput(text: String, referenceText: String = ""): Boolean {
+        if (text.isBlank()) return false
+        for (match in longNumberTokenRegex.findAll(text)) {
+            val digits = match.value
+            if (referenceText.isNotBlank() && referenceText.contains(digits)) continue
+            if (repeatedDigitRunRegex.containsMatchIn(digits) || digits.length >= 12) {
+                return true
+            }
+        }
+        if (repeatedNonDividerCharRegex.containsMatchIn(text)) {
+            return true
+        }
+        if (repeatedChunkLoopRegex.containsMatchIn(text)) {
+            return true
+        }
+        val words = text.lowercase(Locale.US).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        for (span in 1..4) {
+            if (words.size < span * 5) continue
+            var i = 0
+            while (i <= words.size - span * 5) {
+                var reps = 1
+                while (i + (reps + 1) * span <= words.size) {
+                    var allMatch = true
+                    for (k in 0 until span) {
+                        if (words[i + k] != words[i + reps * span + k]) {
+                            allMatch = false
+                            break
+                        }
+                    }
+                    if (allMatch) reps++ else break
+                }
+                if (reps >= 5) return true
+                i++
+            }
+        }
+        return false
+    }
+
+    /**
+     * Trims any runaway repeated-digit or 12+ digit loop tail from streaming output so
+     * corrupted tokens never flash across the UI before the fallback completes.
+     */
+    fun stripDegenerateTail(text: String, referenceText: String = ""): String {
+        if (text.isBlank()) return text
+        val badNumber = longNumberTokenRegex.findAll(text).firstOrNull { m ->
+            val digits = m.value
+            !(referenceText.isNotBlank() && referenceText.contains(digits)) &&
+                (repeatedDigitRunRegex.containsMatchIn(digits) || digits.length >= 12)
+        }
+        if (badNumber != null) {
+            return text.substring(0, badNumber.range.first).trimEnd()
+        }
+        val badCharRun = repeatedNonDividerCharRegex.find(text)
+        if (badCharRun != null) {
+            return text.substring(0, badCharRun.range.first).trimEnd()
+        }
+        return text
+    }
+
+    /**
+     * Catches quantized FP16 digit stutters in daily step metrics (e.g. "999916 steps/day")
+     * while leaving legitimate weekly totals and any value verbatim present in [referenceText] intact.
+     */
+    fun hasImpossibleStepCount(text: String, referenceText: String = ""): Boolean {
+        if (text.isBlank()) return false
+        val dailyStepsRegex = Regex(
+            "\\b([\\d,]{6,})\\s*steps\\s*(?:/\\s*day|per\\s+day)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        for (m in dailyStepsRegex.findAll(text)) {
+            val rawToken = m.groupValues[1]
+            val rawDigits = rawToken.replace(",", "")
+            val count = rawDigits.toLongOrNull() ?: continue
+            if (count > 100_000L && (referenceText.isBlank() || (!referenceText.contains(rawToken) && !referenceText.contains(rawDigits)))) {
+                return true
+            }
+        }
+        val contextualStepsRegex = Regex(
+            "(?:today|daily|average|avg|goal|walked)\\D{0,24}\\b([\\d,]{6,})\\s*steps\\b",
+            RegexOption.IGNORE_CASE
+        )
+        for (m in contextualStepsRegex.findAll(text)) {
+            val rawToken = m.groupValues[1]
+            val rawDigits = rawToken.replace(",", "")
+            val count = rawDigits.toLongOrNull() ?: continue
+            if (count > 100_000L && (referenceText.isBlank() || (!referenceText.contains(rawToken) && !referenceText.contains(rawDigits)))) {
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -1949,11 +2057,21 @@ object ExecutiveAnalyticsEngine {
                     claimed > maxPlausibleEntryCount && !referenceText.contains(m.groupValues[1])
                 }
 
+        val hasDegenerateRepetition = isDegenerateLlmOutput(raw, referenceText) ||
+            isDegenerateLlmOutput(out, referenceText)
+        if (hasDegenerateRepetition) {
+            out = stripDegenerateTail(out, referenceText)
+        }
+
+        val hasImpossibleSteps = hasImpossibleStepCount(out, referenceText)
+
         return GemmaGroundingAudit(
             sanitizedText = out,
             unverifiedCurrencyCount = unverifiedCount,
             hasCorruptedNumericToken = hasCorruptedNumericToken,
-            hasImpossibleEntryCount = hasImpossibleEntryCount
+            hasImpossibleEntryCount = hasImpossibleEntryCount,
+            hasDegenerateRepetition = hasDegenerateRepetition,
+            hasImpossibleStepCount = hasImpossibleSteps
         )
     }
 
