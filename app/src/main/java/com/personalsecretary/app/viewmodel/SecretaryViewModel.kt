@@ -35,6 +35,8 @@ import com.personalsecretary.app.data.FinancialHygieneReport
 import com.personalsecretary.app.data.HealthVitalsSummary
 import com.personalsecretary.app.data.InsightSeverity
 import com.personalsecretary.app.data.LedgerQueryEngine
+import com.personalsecretary.app.data.MusicPlayEvent
+import com.personalsecretary.app.data.MusicSyncMeta
 import com.personalsecretary.app.data.NepalMarketSnapshot
 import com.personalsecretary.app.data.ProactiveSuggestion
 import com.personalsecretary.app.data.ProactiveSuggestionType
@@ -66,6 +68,9 @@ import com.personalsecretary.app.mail.WhatsAppMessageParser
 import com.personalsecretary.app.mail.WhatsAppNotificationEvents
 import com.personalsecretary.app.market.NepalMarketClient
 import com.personalsecretary.app.media.SecretaryMediaStore
+import com.personalsecretary.app.music.MusicListeningEvents
+import com.personalsecretary.app.music.NowPlayingMusicState
+import com.personalsecretary.app.music.OnePlusMusicBridge
 import com.personalsecretary.app.schedule.DeviceCalendarReader
 import com.personalsecretary.app.schedule.TaskDueDateInput
 import com.personalsecretary.app.schedule.TaskReminderScheduler
@@ -118,6 +123,7 @@ data class SecretaryUiState(
     val notificationAccessGranted: Boolean = false,
     val usageAccessGranted: Boolean = false,
     val isImportingHabits: Boolean = false,
+    val isSyncingMusic: Boolean = false,
     val chatMessages: List<ChatMessage> = emptyList(),
     val streamingReply: String = "",
     val isGeneratingChat: Boolean = false,
@@ -217,6 +223,10 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     private var appUsageRecordsCache = emptyList<AppUsageDailyRecord>()
     private var digitalActivityItemsCache = emptyList<DigitalActivityItem>()
     private var lastHabitsSyncLabelCache = "Not synced yet"
+    private var musicPlayEventsCache = emptyList<MusicPlayEvent>()
+    private var musicSyncMetaCache = MusicSyncMeta()
+    private var isOnePlusMusicInstalledCache = false
+    private var nowPlayingMusicCache = NowPlayingMusicState()
     private var dismissedSuggestionIdsCache = emptySet<String>()
     private var marketSnapshotCache = NepalMarketSnapshot()
     private var lastDayBookSyncMillis: Long = 0L
@@ -264,6 +274,18 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 refreshWhatsAppInbox()
             }
         }
+        viewModelScope.launch {
+            MusicListeningEvents.updates.collect {
+                musicPlayEventsCache = database.loadMusicPlayEvents(500)
+                recomputeSnapshot()
+            }
+        }
+        viewModelScope.launch {
+            MusicListeningEvents.nowPlaying.collect { np ->
+                nowPlayingMusicCache = np
+                recomputeSnapshot()
+            }
+        }
         // Auto-clear transient status banner after 4s so it doesn't stay stuck across tabs
         viewModelScope.launch {
             _uiState
@@ -302,6 +324,10 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             appUsageRecordsCache = database.loadRecentAppUsage(400)
             digitalActivityItemsCache = database.loadDigitalActivityItems(250)
             lastHabitsSyncLabelCache = database.loadLastHabitsSyncLabel()
+            musicPlayEventsCache = database.loadMusicPlayEvents(500)
+            musicSyncMetaCache = database.loadMusicSyncMeta()
+            isOnePlusMusicInstalledCache = OnePlusMusicBridge.findInstalledOnePlusMusicPackage(getApplication()) != null
+            nowPlayingMusicCache = MusicListeningEvents.nowPlaying.value
             dismissedSuggestionIdsCache = database.loadDismissedSuggestionIds()
             marketSnapshotCache = database.loadMarketSnapshot()
             lastDayBookSyncMillis = database.loadLastDayBookSyncMillis()
@@ -361,6 +387,9 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             }
             refreshPermissionsAndSteps()
             refreshDigitalHabits(silent = true)
+            if (resolvedProfile.onePlusMusicSyncEnabled && isOnePlusMusicInstalledCache) {
+                syncOnePlusMusic(silent = true)
+            }
             voiceEngine.preloadKokoroIfInstalled(resolvedProfile)
             if (resolvedProfile.autoLoadModelOnStart && resolvedProfile.modelPath.isNotBlank() && File(resolvedProfile.modelPath).exists()) {
                 loadGemmaModel()
@@ -400,6 +429,13 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             digitalActivityItems = digitalActivityItemsCache,
             hasUsagePermission = current.usageAccessGranted,
             lastHabitsSyncLabel = lastHabitsSyncLabelCache,
+            musicPlayEvents = musicPlayEventsCache,
+            musicSyncMeta = musicSyncMetaCache,
+            isOnePlusMusicInstalled = isOnePlusMusicInstalledCache,
+            nowPlayingMusicTitle = nowPlayingMusicCache.title,
+            nowPlayingMusicArtist = nowPlayingMusicCache.artist,
+            nowPlayingMusicAlbum = nowPlayingMusicCache.album,
+            isNowPlayingMusic = nowPlayingMusicCache.isPlaying,
             dismissedSuggestionIds = dismissedSuggestionIdsCache
         )
         _uiState.update { it.copy(snapshot = snap) }
@@ -1654,6 +1690,59 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(statusToast = "Previewing ${slot.title} in Digital Companion overlay.") }
     }
 
+    fun syncOnePlusMusic(silent: Boolean = false) {
+        if (_uiState.value.isSyncingMusic) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSyncingMusic = true,
+                    statusToast = if (silent) it.statusToast else "Syncing OnePlus Music beta favorites & listening history..."
+                )
+            }
+            try {
+                isOnePlusMusicInstalledCache = OnePlusMusicBridge.findInstalledOnePlusMusicPackage(getApplication()) != null
+                val res = OnePlusMusicBridge.syncFromOnePlusMusic(getApplication())
+                res.onSuccess { bundle ->
+                    if (bundle.events.isNotEmpty()) {
+                        database.upsertMusicPlayEvents(bundle.events)
+                    }
+                    database.saveMusicSyncMeta(bundle.meta)
+                    musicPlayEventsCache = database.loadMusicPlayEvents(500)
+                    musicSyncMetaCache = bundle.meta
+                    if (bundle.nowPlaying.title.isNotBlank()) {
+                        nowPlayingMusicCache = bundle.nowPlaying
+                    }
+                    recomputeSnapshot()
+                    if (!silent) {
+                        _uiState.update {
+                            it.copy(
+                                statusToast = "Synced OnePlus Music (${bundle.meta.favoritesCount} favorites · ${bundle.meta.librarySize} songs analyzed)."
+                            )
+                        }
+                    }
+                }.onFailure { err ->
+                    recomputeSnapshot()
+                    if (!silent) {
+                        _uiState.update {
+                            it.copy(statusToast = "OnePlus Music sync: ${err.localizedMessage ?: "Open OnePlus Music beta once and retry."}")
+                        }
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isSyncingMusic = false) }
+            }
+        }
+    }
+
+    fun clearMusicHistory() {
+        viewModelScope.launch {
+            database.clearMusicHistory()
+            musicPlayEventsCache = emptyList()
+            recomputeSnapshot()
+            _uiState.update { it.copy(statusToast = "Cleared stored OnePlus Music history.") }
+        }
+    }
+
     fun testGeminiCloudConnection(apiKeyOverride: String? = null, modelOverride: String? = null) {
         if (_uiState.value.isTestingGeminiKey) return
         val st = _uiState.value
@@ -2035,6 +2124,19 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 val cur = _uiState.value.profile.currencySymbol
                 "${if (existing == null) "Created" else "Updated"} project '${updated.name}' (${updated.status.label}, ${updated.completionPercent}% done, profit ${ExecutiveAnalyticsEngine.formatSignedMoney(cur, updated.netProfit)} / ${String.format(Locale.US, "%.1f%%", updated.marginPercent)} margin).$syncNote"
             }
+        }
+
+        override fun controlOnePlusMusic(
+            action: String,
+            query: String?,
+            sleepMinutes: Int?
+        ): Result<String> = runBlocking(Dispatchers.IO) {
+            OnePlusMusicBridge.controlOnePlusMusic(
+                context = getApplication(),
+                action = action,
+                query = query,
+                sleepMinutes = sleepMinutes
+            )
         }
     }
 

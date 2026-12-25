@@ -90,6 +90,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         createWhatsAppMessagesTable(db)
         createAppUsageDailyTable(db)
         createDigitalActivityItemsTable(db)
+        createMusicListeningHistoryTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -117,6 +118,33 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
             createAppUsageDailyTable(db)
             createDigitalActivityItemsTable(db)
         }
+        if (oldVersion < 9) {
+            createMusicListeningHistoryTable(db)
+        }
+    }
+
+    private fun createMusicListeningHistoryTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS music_listening_history (
+                id TEXT PRIMARY KEY,
+                source_package TEXT NOT NULL,
+                media_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT NOT NULL,
+                genre TEXT NOT NULL,
+                release_year INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                listened_ms INTEGER NOT NULL,
+                played_at_millis INTEGER NOT NULL,
+                is_favorite INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                time_bucket TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_music_played_at ON music_listening_history(played_at_millis DESC)")
     }
 
     private fun createAppUsageDailyTable(db: SQLiteDatabase) {
@@ -1035,6 +1063,94 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         runCatching { json.decodeFromString<WeeklyExecutiveProfile>(raw) }.getOrDefault(WeeklyExecutiveProfile())
     }
 
+    suspend fun upsertMusicPlayEvents(events: List<MusicPlayEvent>): Int = withContext(Dispatchers.IO) {
+        if (events.isEmpty()) return@withContext 0
+        val db = writableDatabase
+        var count = 0
+        db.beginTransaction()
+        try {
+            for (ev in events) {
+                val cv = ContentValues().apply {
+                    put("id", ev.id)
+                    put("source_package", ev.sourcePackage.take(80))
+                    put("media_id", ev.mediaId.take(80))
+                    put("title", ev.title.take(160))
+                    put("artist", ev.artist.take(140))
+                    put("album", ev.album.take(140))
+                    put("genre", ev.genre.take(80))
+                    put("release_year", ev.releaseYear)
+                    put("duration_ms", ev.durationMs)
+                    put("listened_ms", ev.listenedMs)
+                    put("played_at_millis", ev.playedAtMillis)
+                    put("is_favorite", if (ev.isFavorite) 1 else 0)
+                    put("outcome", ev.outcome.take(32))
+                    put("time_bucket", ev.timeBucket.take(24))
+                }
+                db.insertWithOnConflict("music_listening_history", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                count++
+            }
+            // Keep latest 1500 rows so local DB remains lean
+            db.execSQL(
+                """
+                DELETE FROM music_listening_history WHERE id NOT IN (
+                    SELECT id FROM music_listening_history ORDER BY played_at_millis DESC LIMIT 1500
+                )
+                """.trimIndent()
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        count
+    }
+
+    suspend fun loadMusicPlayEvents(limit: Int = 500): List<MusicPlayEvent> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<MusicPlayEvent>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, source_package, media_id, title, artist, album, genre, release_year,
+                   duration_ms, listened_ms, played_at_millis, is_favorite, outcome, time_bucket
+            FROM music_listening_history
+            ORDER BY played_at_millis DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += MusicPlayEvent(
+                    id = c.getString(0),
+                    sourcePackage = c.getString(1),
+                    mediaId = c.getString(2),
+                    title = c.getString(3),
+                    artist = c.getString(4),
+                    album = c.getString(5),
+                    genre = c.getString(6),
+                    releaseYear = c.getInt(7),
+                    durationMs = c.getLong(8),
+                    listenedMs = c.getLong(9),
+                    playedAtMillis = c.getLong(10),
+                    isFavorite = c.getInt(11) == 1,
+                    outcome = c.getString(12),
+                    timeBucket = c.getString(13)
+                )
+            }
+        }
+        out
+    }
+
+    suspend fun clearMusicHistory() = withContext(Dispatchers.IO) {
+        writableDatabase.delete("music_listening_history", null, null)
+    }
+
+    suspend fun saveMusicSyncMeta(meta: MusicSyncMeta) = withContext(Dispatchers.IO) {
+        putKv(KEY_MUSIC_SYNC_META, json.encodeToString(meta))
+    }
+
+    suspend fun loadMusicSyncMeta(): MusicSyncMeta = withContext(Dispatchers.IO) {
+        val raw = getKv(KEY_MUSIC_SYNC_META) ?: return@withContext MusicSyncMeta()
+        runCatching { json.decodeFromString<MusicSyncMeta>(raw) }.getOrDefault(MusicSyncMeta())
+    }
+
     suspend fun upsertWhatsAppMessages(messages: List<WhatsAppMessageItem>): Int = withContext(Dispatchers.IO) {
         if (messages.isEmpty()) return@withContext 0
         val db = writableDatabase
@@ -1327,7 +1443,7 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "personal_secretary.db"
-        private const val DB_VERSION = 8
+        private const val DB_VERSION = 9
         private const val KEY_PROFILE = "profile_v1"
         private const val KEY_SSF = "ssf_v1"
         private const val KEY_EARNINGS = "earnings_v1"
@@ -1346,5 +1462,6 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         private const val KEY_LAST_HABITS_SYNC_LABEL = "last_habits_sync_label_v1"
         private const val KEY_DISMISSED_SUGGESTIONS = "dismissed_proactive_suggestions_v1"
         private const val KEY_WEEKLY_EXEC_PROFILE = "weekly_exec_profile_v1"
+        private const val KEY_MUSIC_SYNC_META = "music_sync_meta_v1"
     }
 }

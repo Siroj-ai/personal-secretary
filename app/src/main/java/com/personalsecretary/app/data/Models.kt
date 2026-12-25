@@ -389,7 +389,9 @@ data class SecretaryProfile(
     val allowCloudReadDigitalHabits: Boolean = true,
     val autoSyncWorkAndImap: Boolean = true,
     val morningDigestEnabled: Boolean = true,
-    val eveningWindDownEnabled: Boolean = true
+    val eveningWindDownEnabled: Boolean = true,
+    val onePlusMusicSyncEnabled: Boolean = true,
+    val allowCloudReadMusic: Boolean = true
 )
 
 @Serializable
@@ -699,6 +701,67 @@ data class SsfLoanPayoffPlan(
     val claraTips: List<String>
 )
 
+@Serializable
+data class MusicPlayEvent(
+    val id: String,
+    val sourcePackage: String = "com.oneplusmusic.app.v2.beta",
+    val mediaId: String = "",
+    val title: String,
+    val artist: String = "Unknown Artist",
+    val album: String = "",
+    val genre: String = "",
+    val releaseYear: Int = 0,
+    val durationMs: Long = 0L,
+    val listenedMs: Long = 0L,
+    val playedAtMillis: Long = System.currentTimeMillis(),
+    val isFavorite: Boolean = false,
+    val outcome: String = "PLAYED", // "COMPLETED", "SKIPPED", "PLAYED", "FAVORITE_SYNC", "RECENT_SYNC", "LIBRARY_SYNC"
+    val timeBucket: String = "Evening" // "Morning", "Afternoon", "Evening", "Late Night"
+)
+
+@Serializable
+data class MusicSyncMeta(
+    val connectedPackage: String = "",
+    val librarySize: Int = 0,
+    val favoritesCount: Int = 0,
+    val lastSyncLabel: String = "Not synced yet",
+    val lastSyncMillis: Long = 0L
+)
+
+data class MusicRankItem(
+    val label: String,
+    val count: Int,
+    val minutes: Int = 0,
+    val detail: String = ""
+)
+
+data class MusicTasteProfile(
+    val isOnePlusMusicInstalled: Boolean = false,
+    val connectedPackage: String = "",
+    val nowPlayingTitle: String = "",
+    val nowPlayingArtist: String = "",
+    val nowPlayingAlbum: String = "",
+    val isNowPlaying: Boolean = false,
+    val totalTrackedPlays: Int = 0,
+    val totalListenMinutes: Int = 0,
+    val favoritesCount: Int = 0,
+    val librarySize: Int = 0,
+    val topArtists: List<MusicRankItem> = emptyList(),
+    val topGenres: List<MusicRankItem> = emptyList(),
+    val topSongs: List<MusicRankItem> = emptyList(),
+    val favoriteSongs: List<MusicPlayEvent> = emptyList(),
+    val recentPlays: List<MusicPlayEvent> = emptyList(),
+    val peakListeningWindow: String = "",
+    val skipRatePct: Int = 0,
+    val preferredEra: String = "",
+    val moodTraits: List<String> = emptyList(),
+    val tasteHeadline: String = "",
+    val lastMusicSyncLabel: String = "Not synced yet"
+) {
+    val hasMusicData: Boolean
+        get() = totalTrackedPlays > 0 || favoritesCount > 0 || librarySize > 0 || nowPlayingTitle.isNotBlank()
+}
+
 data class ExecutiveSnapshot(
     val debitBalance: Double = 0.0,
     val creditCardBalance: Double = 0.0,
@@ -759,6 +822,7 @@ data class ExecutiveSnapshot(
     val activeProjects: List<WorkProject> = emptyList(),
     val recentWorkDocs: List<WorkDocumentSummary> = emptyList(),
     val digitalHabits: DigitalHabitsSummary = DigitalHabitsSummary(),
+    val musicTaste: MusicTasteProfile = MusicTasteProfile(),
     val proactiveSuggestions: List<ProactiveSuggestion> = emptyList(),
     val weeklyExecutiveProfile: WeeklyExecutiveProfile = WeeklyExecutiveProfile(),
     val insights: List<ExecutiveInsight> = emptyList()

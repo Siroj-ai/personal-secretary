@@ -375,7 +375,7 @@ fun BoxScope.DigitalCompanionOverlay(
                     val isAlertClickable = activeSlot == SecretaryVideoSlot.ALERT && onAlertBadgeClick != null
                     Surface(
                         onClick = {
-                            if (isAlertClickable) onAlertBadgeClick?.invoke()
+                            if (isAlertClickable) onAlertBadgeClick.invoke()
                             else showQuickActions = !showQuickActions
                         },
                         color = ObsidianBg.copy(alpha = 0.84f),

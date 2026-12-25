@@ -114,6 +114,12 @@ interface AdvisorActionDelegate {
         dueDateIso: String?,
         notes: String?
     ): Result<String> = Result.failure(UnsupportedOperationException("Work project updates are unavailable in this context."))
+
+    fun controlOnePlusMusic(
+        action: String,
+        query: String? = null,
+        sleepMinutes: Int? = null
+    ): Result<String> = Result.failure(UnsupportedOperationException("OnePlus Music playback control is unavailable in this context."))
 }
 
 /**
@@ -302,6 +308,19 @@ class AdvisorToolBox(
                             appendLine("  - [$type] $title")
                         }
                     }
+                    TOOL_GET_MUSIC_PREFERENCES -> {
+                        val blocked = obj.str("privacy_note")
+                        if (blocked != null) {
+                            appendLine("• $blocked")
+                        } else {
+                            obj.str("taste_headline")?.let { appendLine("• $it") }
+                            obj.str("now_playing")?.takeIf { it.isNotBlank() }?.let { appendLine("• Now Playing: **$it**") }
+                            val artists = (obj["top_artists"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.str("artist") }.orEmpty()
+                            if (artists.isNotEmpty()) appendLine("• Top Artists: ${artists.take(5).joinToString(", ")}")
+                            val genres = (obj["top_genres"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.str("genre") }.orEmpty()
+                            if (genres.isNotEmpty()) appendLine("• Top Genres: ${genres.take(5).joinToString(", ")}")
+                        }
+                    }
                     else -> {
                         val msg = obj.str("message") ?: obj.str("status") ?: obj.str("error")
                         if (msg != null) {
@@ -371,6 +390,8 @@ class AdvisorToolBox(
                 TOOL_SEARCH_WHATSAPP_CHATS -> runSearchWhatsAppChats(args)
                 TOOL_GET_DIGITAL_HABITS -> runGetDigitalHabits(args)
                 TOOL_GET_CHIEF_OF_STAFF_BRIEF -> runGetChiefOfStaffBrief()
+                TOOL_GET_MUSIC_PREFERENCES -> runGetMusicPreferences(args)
+                TOOL_CONTROL_ONEPLUS_MUSIC -> runControlOnePlusMusic(args)
                 TOOL_UPSERT_WORK_PROJECT -> runUpsertWorkProject(args)
                 TOOL_CREATE_TASK_REMINDER -> runCreateTaskReminder(args)
                 TOOL_COMPLETE_TASK -> runCompleteTask(args)
@@ -960,6 +981,12 @@ class AdvisorToolBox(
                 put("error", "Digital habits & browsing queries by Cloud AI are disabled in Secretary Setup.")
             }
         }
+        if (isCloudRequest && !profile.allowCloudReadMusic && sql.contains("music_listening_history", ignoreCase = true)) {
+            return buildJsonObject {
+                put("privacy_blocked", true)
+                put("error", "OnePlus Music history queries by Cloud AI are disabled in Settings.")
+            }
+        }
         val maxRows = (args.intVal("max_rows") ?: 30).coerceIn(1, 50)
         return delegate.runReadOnlySql(sql, maxRows).fold(
             onSuccess = { table ->
@@ -1392,6 +1419,98 @@ class AdvisorToolBox(
         }
     }
 
+    private fun runGetMusicPreferences(args: JsonObject): JsonObject {
+        if (isCloudRequest && !profile.allowCloudReadMusic) {
+            return buildJsonObject {
+                put("privacy_blocked", true)
+                put("privacy_note", "OnePlus Music preference access for Cloud AI is disabled in Settings. Enable 'Allow Cloud AI to read Music' or use local Gemma.")
+            }
+        }
+        val limit = (args.intVal("limit") ?: 10).coerceIn(1, 20)
+        val mt = snapshot.musicTaste
+        val dtFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+        val zone = ZoneId.systemDefault()
+
+        return buildJsonObject {
+            put("oneplus_music_installed", mt.isOnePlusMusicInstalled)
+            put("connected_package", mt.connectedPackage)
+            put("last_sync", mt.lastMusicSyncLabel)
+            put("taste_headline", mt.tasteHeadline)
+            if (mt.nowPlayingTitle.isNotBlank()) {
+                put("now_playing", "${mt.nowPlayingTitle} — ${mt.nowPlayingArtist}")
+                put("is_currently_playing", mt.isNowPlaying)
+            }
+            put("total_tracked_plays", mt.totalTrackedPlays)
+            put("total_listen_minutes", mt.totalListenMinutes)
+            put("favorites_count", mt.favoritesCount)
+            put("library_size", mt.librarySize)
+            if (mt.peakListeningWindow.isNotBlank()) put("peak_listening_window", mt.peakListeningWindow)
+            if (mt.preferredEra.isNotBlank()) put("preferred_era", mt.preferredEra)
+            put("skip_rate_pct", mt.skipRatePct)
+            put("mood_traits", buildJsonArray { mt.moodTraits.forEach { add(JsonPrimitive(it)) } })
+            put("top_artists", buildJsonArray {
+                mt.topArtists.take(limit).forEach { a ->
+                    add(buildJsonObject {
+                        put("artist", a.label)
+                        put("plays_or_likes", a.count)
+                        if (a.minutes > 0) put("minutes", a.minutes)
+                    })
+                }
+            })
+            put("top_genres", buildJsonArray {
+                mt.topGenres.take(limit).forEach { g ->
+                    add(buildJsonObject {
+                        put("genre", g.label)
+                        put("count", g.count)
+                    })
+                }
+            })
+            put("top_songs", buildJsonArray {
+                mt.topSongs.take(limit).forEach { s ->
+                    add(buildJsonObject {
+                        put("title", s.label)
+                        put("artist", s.detail)
+                        put("count", s.count)
+                    })
+                }
+            })
+            put("favorite_songs", buildJsonArray {
+                mt.favoriteSongs.take(limit).forEach { f ->
+                    add(buildJsonObject {
+                        put("title", f.title)
+                        put("artist", f.artist)
+                        if (f.genre.isNotBlank()) put("genre", f.genre)
+                    })
+                }
+            })
+            put("recent_plays", buildJsonArray {
+                mt.recentPlays.take(limit).forEach { r ->
+                    add(buildJsonObject {
+                        put("title", r.title)
+                        put("artist", r.artist)
+                        if (r.genre.isNotBlank()) put("genre", r.genre)
+                        put("outcome", r.outcome)
+                        put("time_window", r.timeBucket)
+                        put("played_at", Instant.ofEpochMilli(r.playedAtMillis).atZone(zone).format(dtFmt))
+                    })
+                }
+            })
+        }
+    }
+
+    private fun runControlOnePlusMusic(args: JsonObject): JsonObject {
+        val delegate = actionDelegate
+            ?: return buildJsonObject { put("error", "OnePlus Music playback control is unavailable in this context.") }
+        val action = args.str("action")
+            ?: return buildJsonObject { put("error", "Parameter 'action' is required (play, pause, next, previous, toggle_favorite, set_sleep_timer, play_match).") }
+        val query = args.str("query")
+        val sleepMinutes = args.intVal("sleep_minutes")
+        return delegate.controlOnePlusMusic(action, query, sleepMinutes).fold(
+            onSuccess = { msg -> buildJsonObject { put("ok", true); put("message", msg) } },
+            onFailure = { err -> buildJsonObject { put("ok", false); put("error", err.localizedMessage ?: "Failed to control OnePlus Music.") } }
+        )
+    }
+
     private fun runUpsertWorkProject(args: JsonObject): JsonObject {
         val delegate = actionDelegate
             ?: return buildJsonObject { put("error", "Work project updates are unavailable in this context.") }
@@ -1429,6 +1548,8 @@ class AdvisorToolBox(
         const val TOOL_SEARCH_WHATSAPP_CHATS = "search_whatsapp_chats"
         const val TOOL_GET_DIGITAL_HABITS = "get_digital_habits"
         const val TOOL_GET_CHIEF_OF_STAFF_BRIEF = "get_chief_of_staff_brief"
+        const val TOOL_GET_MUSIC_PREFERENCES = "get_music_preferences"
+        const val TOOL_CONTROL_ONEPLUS_MUSIC = "control_oneplus_music"
         const val TOOL_UPSERT_WORK_PROJECT = "upsert_work_project"
         const val TOOL_CREATE_TASK_REMINDER = "create_task_reminder"
         const val TOOL_COMPLETE_TASK = "complete_task"
@@ -1507,7 +1628,7 @@ class AdvisorToolBox(
             ),
             AdvisorToolSpec(
                 name = TOOL_RUN_SQL_QUERY,
-                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions, project margins, comms, app habits). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read), whatsapp_messages(chat_title, sender, message_text, timestamp_millis, is_group, source, is_read), work_projects(id, name, client_or_org, category, status, completion_pct, pending_items, estimated_revenue, direct_cost, net_profit, margin_pct, start_date_iso, due_date_iso, notes), work_documents(id, title, mime_type, folder_name, last_modified_iso, snippet, linked_project_name), app_usage_daily(date_iso, package_name, app_label, category, foreground_minutes, launch_count, late_night_minutes), digital_activity_items(source, title, url, domain_or_channel, topic_tag, timestamp_millis, notes). Filter out date_iso='0000-00-00' in financial queries.",
+                description = "Execute a safe read-only SQLite SELECT query for arbitrary ad-hoc analytics (aggregations, weekday/weekend splits, top merchants, monthly trends, custom exclusions, project margins, comms, app habits, music listening). Allowed tables & columns: transactions(account_type ['DEBIT'|'CREDIT'], date_iso ['YYYY-MM-DD'], description, normalized_description, debit, credit, balance, category, is_balance_anomaly), daily_steps(date_iso, steps, source), secretary_tasks(title, notes, due_at_millis, priority, category, recurrence, is_completed), email_alerts(sender, subject, snippet, received_at_millis, tag, is_urgent, is_read), whatsapp_messages(chat_title, sender, message_text, timestamp_millis, is_group, source, is_read), work_projects(id, name, client_or_org, category, status, completion_pct, pending_items, estimated_revenue, direct_cost, net_profit, margin_pct, start_date_iso, due_date_iso, notes), work_documents(id, title, mime_type, folder_name, last_modified_iso, snippet, linked_project_name), app_usage_daily(date_iso, package_name, app_label, category, foreground_minutes, launch_count, late_night_minutes), digital_activity_items(source, title, url, domain_or_channel, topic_tag, timestamp_millis, notes), music_listening_history(title, artist, album, genre, release_year, duration_ms, listened_ms, played_at_millis, is_favorite, outcome, time_bucket). Filter out date_iso='0000-00-00' in financial queries.",
                 friendlyStatus = "Running SQLite analytics query...",
                 requiresActionDelegate = true,
                 params = listOf(
@@ -1530,6 +1651,25 @@ class AdvisorToolBox(
                 description = "Get Clara's proactive Chief-of-Staff Autopilot suggestions (untracked active Google Drive projects, open Email/WhatsApp follow-up promises, personal habit resets, money levers) and the synthesized Living Weekly Executive Profile (work, financial, and personal patterns + focus rules).",
                 friendlyStatus = "Loading Chief-of-Staff Autopilot brief...",
                 params = emptyList()
+            ),
+            AdvisorToolSpec(
+                name = TOOL_GET_MUSIC_PREFERENCES,
+                description = "Analyze what songs the user listens to in OnePlus Music beta: live Now Playing track, top artists, top genres/vibes, most repeated songs, favorited tracks, recent plays (completed vs skipped), peak listening hours, preferred decade/era, and music mood traits.",
+                friendlyStatus = "Analyzing OnePlus Music beta taste...",
+                params = listOf(
+                    AdvisorToolParamSpec("limit", "integer", "Max items per list (1 to 20). Default 10.")
+                )
+            ),
+            AdvisorToolSpec(
+                name = TOOL_CONTROL_ONEPLUS_MUSIC,
+                description = "Directly control OnePlus Music beta playback via Media3: play/resume, pause, skip to next/previous track, toggle favorite on current song, set sleep timer, or search and play matching songs by title, artist, album, or genre.",
+                friendlyStatus = "Communicating with OnePlus Music beta...",
+                requiresActionDelegate = true,
+                params = listOf(
+                    AdvisorToolParamSpec("action", "string", "Command: 'play', 'pause', 'next', 'previous', 'toggle_favorite', 'set_sleep_timer', or 'play_match'.", listOf("play", "pause", "next", "previous", "toggle_favorite", "set_sleep_timer", "play_match"), required = true),
+                    AdvisorToolParamSpec("query", "string", "For 'play_match': song title, artist name, album, or genre to find and play in OnePlus Music beta."),
+                    AdvisorToolParamSpec("sleep_minutes", "integer", "For 'set_sleep_timer': minutes until fade-out pause (1 to 180).")
+                )
             ),
             AdvisorToolSpec(
                 name = TOOL_SEARCH_WHATSAPP_CHATS,

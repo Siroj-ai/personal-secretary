@@ -119,9 +119,12 @@ fun SettingsScreen(
     isSyncingImap: Boolean = false,
     isTestingImap: Boolean = false,
     lastImapSyncLabel: String = "Not synced yet",
+    isSyncingMusic: Boolean = false,
+    lastMusicSyncLabel: String = "Not synced yet",
     onSaveProfile: (SecretaryProfile) -> Unit,
     onSyncDayBook: () -> Unit,
     onSyncWorkWorkspace: () -> Unit = {},
+    onSyncOnePlusMusic: () -> Unit = {},
     onTestImapConnection: (String, Int, String, String, String) -> Unit = { _, _, _, _, _ -> },
     onSyncImapNow: () -> Unit = {},
     onImportWhatsAppExport: () -> Unit = {},
@@ -1356,6 +1359,52 @@ fun SettingsScreen(
                                     checked = profile.allowCloudReadDigitalHabits,
                                     onCheckedChange = { onSaveProfile(profile.copy(allowCloudReadDigitalHabits = it)) }
                                 )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Allow Cloud AI to read OnePlus Music taste", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                Switch(
+                                    checked = profile.allowCloudReadMusic,
+                                    onCheckedChange = { onSaveProfile(profile.copy(allowCloudReadMusic = it)) }
+                                )
+                            }
+                        }
+                    }
+
+                    // 5. OnePlus Music Beta Bridge
+                    item {
+                        ExecutiveCard {
+                            SectionHeader(
+                                title = "OnePlus Music Beta Bridge",
+                                subtitle = "Reads favorites, recent plays & live listening sessions via Media3 · Last sync: $lastMusicSyncLabel"
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-track OnePlus Music beta", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                    Text("Learns favorite artists, genres, skips & listening moods locally", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                                }
+                                Switch(
+                                    checked = profile.onePlusMusicSyncEnabled,
+                                    onCheckedChange = { onSaveProfile(profile.copy(onePlusMusicSyncEnabled = it)) }
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Button(
+                                onClick = onSyncOnePlusMusic,
+                                enabled = !isSyncingMusic,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (isSyncingMusic) "Syncing OnePlus Music Beta..." else "Sync OnePlus Music Beta Now")
                             }
                         }
                     }

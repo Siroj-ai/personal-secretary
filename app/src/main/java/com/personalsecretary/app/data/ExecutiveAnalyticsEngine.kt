@@ -1,6 +1,7 @@
 package com.personalsecretary.app.data
 
 import com.personalsecretary.app.autopilot.ChiefOfStaffAutopilotEngine
+import com.personalsecretary.app.music.MusicTasteAnalyzer
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -40,6 +41,13 @@ object ExecutiveAnalyticsEngine {
         digitalActivityItems: List<DigitalActivityItem> = emptyList(),
         hasUsagePermission: Boolean = false,
         lastHabitsSyncLabel: String = "Not synced yet",
+        musicPlayEvents: List<MusicPlayEvent> = emptyList(),
+        musicSyncMeta: MusicSyncMeta = MusicSyncMeta(),
+        isOnePlusMusicInstalled: Boolean = false,
+        nowPlayingMusicTitle: String = "",
+        nowPlayingMusicArtist: String = "",
+        nowPlayingMusicAlbum: String = "",
+        isNowPlayingMusic: Boolean = false,
         dismissedSuggestionIds: Set<String> = emptySet(),
         nowMillis: Long = System.currentTimeMillis()
     ): ExecutiveSnapshot {
@@ -365,6 +373,16 @@ object ExecutiveAnalyticsEngine {
             nowMillis = nowMillis
         )
 
+        val musicTaste = MusicTasteAnalyzer.buildTasteProfile(
+            events = musicPlayEvents,
+            syncMeta = musicSyncMeta,
+            isInstalled = isOnePlusMusicInstalled || musicSyncMeta.connectedPackage.isNotBlank(),
+            nowPlayingTitle = nowPlayingMusicTitle,
+            nowPlayingArtist = nowPlayingMusicArtist,
+            nowPlayingAlbum = nowPlayingMusicAlbum,
+            isNowPlaying = isNowPlayingMusic
+        )
+
         val baseSnapshot = ExecutiveSnapshot(
             debitBalance = debitBalance,
             creditCardBalance = creditBalance,
@@ -425,6 +443,7 @@ object ExecutiveAnalyticsEngine {
             activeProjects = workProjects,
             recentWorkDocs = workDocuments.take(25),
             digitalHabits = digitalHabits,
+            musicTaste = musicTaste,
             proactiveSuggestions = proactiveSuggestions,
             insights = insights
         )
@@ -1416,6 +1435,26 @@ object ExecutiveAnalyticsEngine {
             }
             snapshot.proactiveSuggestions.take(4).forEach { s ->
                 sb.appendLine("  * [${s.type.label} · ${s.sourceLabel}] ${s.title}: ${s.detail.take(120)}")
+            }
+        }
+
+        val mt = snapshot.musicTaste
+        if (mt.hasMusicData) {
+            sb.appendLine()
+            sb.appendLine("[11. MUSIC TASTE & ONEPLUS MUSIC BETA]")
+            if (mt.nowPlayingTitle.isNotBlank()) {
+                val playWord = if (mt.isNowPlaying) "Now Playing" else "Paused"
+                sb.appendLine("- $playWord: ${mt.nowPlayingTitle} — ${mt.nowPlayingArtist}")
+            }
+            sb.appendLine("- Taste Summary: ${mt.tasteHeadline} (Tracked plays: ${mt.totalTrackedPlays} · Favorites: ${mt.favoritesCount} · Library: ${mt.librarySize})")
+            if (mt.topArtists.isNotEmpty()) {
+                sb.appendLine("- Top Artists: ${mt.topArtists.take(6).joinToString(", ") { "${it.label}(${it.count})" }}")
+            }
+            if (mt.topGenres.isNotEmpty()) {
+                sb.appendLine("- Top Genres/Vibes: ${mt.topGenres.take(5).joinToString(", ") { it.label }}")
+            }
+            if (mt.moodTraits.isNotEmpty()) {
+                sb.appendLine("- Listening Traits: ${mt.moodTraits.joinToString(" · ")}")
             }
         }
         return sb.toString()

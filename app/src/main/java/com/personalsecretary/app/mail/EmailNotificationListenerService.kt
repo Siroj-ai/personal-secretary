@@ -1,10 +1,12 @@
 package com.personalsecretary.app.mail
 
 import android.app.Notification
+import android.content.ComponentName
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import com.personalsecretary.app.data.SecretaryDatabase
+import com.personalsecretary.app.music.OnePlusMusicSessionTracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,14 +22,22 @@ class EmailNotificationListenerService : NotificationListenerService() {
     private val serviceJob = SupervisorJob()
     private val scope = CoroutineScope(serviceJob + Dispatchers.IO)
     private lateinit var database: SecretaryDatabase
+    private var musicSessionTracker: OnePlusMusicSessionTracker? = null
 
     override fun onCreate() {
         super.onCreate()
         database = SecretaryDatabase(applicationContext)
+        musicSessionTracker = OnePlusMusicSessionTracker(
+            context = applicationContext,
+            listenerComponent = ComponentName(applicationContext, EmailNotificationListenerService::class.java),
+            database = database,
+            scope = scope
+        )
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        musicSessionTracker?.start()
         // Sweep any active email notifications already sitting in the tray when access is granted
         runCatching {
             activeNotifications?.forEach { sbn ->
@@ -115,6 +125,8 @@ class EmailNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        musicSessionTracker?.stop()
+        musicSessionTracker = null
         scope.cancel()
         if (::database.isInitialized) {
             val databaseToClose = database

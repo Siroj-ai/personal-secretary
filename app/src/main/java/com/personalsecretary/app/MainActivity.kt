@@ -385,9 +385,12 @@ private fun PersonalSecretaryAppRoot(
                     isSyncingImap = uiState.isSyncingImap,
                     isTestingImap = uiState.isTestingImap,
                     lastImapSyncLabel = uiState.snapshot.lastImapSyncLabel,
+                    isSyncingMusic = uiState.isSyncingMusic,
+                    lastMusicSyncLabel = uiState.snapshot.musicTaste.lastMusicSyncLabel,
                     onSaveProfile = { viewModel.updateProfile(it) },
                     onSyncDayBook = { viewModel.syncDayBook() },
                     onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
+                    onSyncOnePlusMusic = { viewModel.syncOnePlusMusic(silent = false) },
                     onTestImapConnection = { host, port, user, pass, folder ->
                         viewModel.testImapConnection(host, port, user, pass, folder)
                     },
@@ -631,6 +634,7 @@ private fun PersonalSecretaryAppRoot(
                     stepPermissions = uiState.stepPermissions,
                     statusToast = uiState.statusToast,
                     isImportingHabits = uiState.isImportingHabits,
+                    isSyncingMusic = uiState.isSyncingMusic,
                     onOpenSettings = { openSettings(SettingsSubTab.PROFILE_APP) },
                     onRequestHealthConnectPermissions = {
                         if (uiState.stepPermissions.healthConnectAvailable) {
@@ -660,6 +664,7 @@ private fun PersonalSecretaryAppRoot(
                     onOpenHealthConnectSettings = onOpenHealthConnectSettings,
                     onOpenUsageAccessSettings = onOpenUsageAccessSettings,
                     onRefreshDigitalHabits = { viewModel.refreshDigitalHabits(silent = false) },
+                    onSyncOnePlusMusic = { viewModel.syncOnePlusMusic(silent = false) },
                     onImportTakeoutHistory = {
                         takeoutHistoryPickerLauncher.launch(arrayOf("application/json", "application/zip", "*/*"))
                     },

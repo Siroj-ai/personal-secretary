@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Insights
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -76,15 +77,18 @@ fun DigitalHabitsTabContent(
     snapshot: ExecutiveSnapshot,
     profile: SecretaryProfile,
     isImportingHabits: Boolean,
+    isSyncingMusic: Boolean = false,
     onOpenUsageAccessSettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
     onRefreshDigitalHabits: () -> Unit,
+    onSyncOnePlusMusic: () -> Unit = {},
     onImportTakeoutHistory: () -> Unit,
     onDeleteDigitalActivityItem: (String) -> Unit,
     onClearDigitalActivityItems: () -> Unit,
     onAskClaraAboutHabits: (String) -> Unit
 ) {
     val habits = snapshot.digitalHabits
+    val music = snapshot.musicTaste
     var showSevenDayApps by remember { mutableStateOf(false) }
     var selectedSourceFilter by remember { mutableStateOf("ALL") }
     var searchQuery by remember { mutableStateOf("") }
@@ -473,6 +477,190 @@ fun DigitalHabitsTabContent(
                     item = item,
                     onDelete = { onDeleteDigitalActivityItem(item.id) }
                 )
+            }
+        }
+
+        // 5. OnePlus Music Beta · Listening & Music Preferences
+        item {
+            ExecutiveCard(
+                borderColor = if (music.hasMusicData || music.isOnePlusMusicInstalled) {
+                    VioletAccent.copy(alpha = 0.55f)
+                } else {
+                    CardBorder
+                }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.MusicNote, contentDescription = null, tint = VioletAccent)
+                        Column {
+                            Text(
+                                text = "OnePlus Music Beta · Taste Profile",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = when {
+                                    music.connectedPackage.isNotBlank() -> "Linked · Sync: ${music.lastMusicSyncLabel}"
+                                    music.isOnePlusMusicInstalled -> "Detected on device · Tap Sync"
+                                    else -> "Not detected yet"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (music.connectedPackage.isNotBlank()) EmeraldAccent else TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    IconButton(onClick = onSyncOnePlusMusic, enabled = !isSyncingMusic) {
+                        if (isSyncingMusic) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VioletAccent)
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = "Sync OnePlus Music beta", tint = VioletAccent)
+                        }
+                    }
+                }
+
+                if (music.nowPlayingTitle.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = VioletAccent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, VioletAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "${if (music.isNowPlaying) "♪ Now Playing" else "⏸ Paused"}: ${music.nowPlayingTitle} — ${music.nowPlayingArtist}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = music.tasteHeadline.ifBlank { "Tap Sync to read favorites, recently played & library genres directly from OnePlus Music beta." },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+
+                if (music.hasMusicData) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HabitMetricChip(
+                            label = "Favorites",
+                            value = "${music.favoritesCount}",
+                            sub = "${music.librarySize} in library",
+                            tint = VioletAccent,
+                            modifier = Modifier.weight(1f)
+                        )
+                        HabitMetricChip(
+                            label = "Tracked Plays",
+                            value = "${music.totalTrackedPlays}",
+                            sub = if (music.peakListeningWindow.isNotBlank()) "Peak: ${music.peakListeningWindow}" else "${music.totalListenMinutes}m",
+                            tint = AccentGold,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (music.topArtists.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Top Artists", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            music.topArtists.take(6).forEach { a ->
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = CardSurfaceElevated,
+                                    border = BorderStroke(1.dp, VioletAccent.copy(alpha = 0.35f))
+                                ) {
+                                    Text(
+                                        text = "${a.label} (${a.count})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (music.topGenres.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Top Genres & Vibes", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            music.topGenres.take(5).forEach { g ->
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = AccentGold.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.35f))
+                                ) {
+                                    Text(
+                                        text = g.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = AccentGold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (music.moodTraits.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        music.moodTraits.take(3).forEach { trait ->
+                            Text(
+                                text = "• $trait",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onSyncOnePlusMusic,
+                        enabled = !isSyncingMusic,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (isSyncingMusic) "Syncing..." else "Sync Music", maxLines = 1)
+                    }
+                    Button(
+                        onClick = {
+                            onAskClaraAboutHabits(
+                                "Analyze my OnePlus Music beta listening history, favorite songs, top artists, genres, and time-of-day moods using get_music_preferences — summarize my music personality and suggest 5 fresh songs or artists I'd love."
+                            )
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = VioletAccent, contentColor = ObsidianBg),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Analyze Taste", maxLines = 1)
+                    }
+                }
             }
         }
     }

@@ -22,6 +22,15 @@
 
     <queries>
         <package android:name="com.google.android.apps.healthdata" />
+        <package android:name="com.oneplusmusic.app.v2.beta" />
+        <package android:name="com.oneplusmusic.app.v2" />
+        <package android:name="com.oneplusmusic.app.v2.debug" />
+        <intent>
+            <action android:name="androidx.media3.session.MediaLibraryService" />
+        </intent>
+        <intent>
+            <action android:name="android.media.browse.MediaBrowserService" />
+        </intent>
     </queries>
 
     <application
@@ -88,10 +97,10 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- On-device read-only Email Notification Listener (Gmail, Outlook, etc.) -->
+        <!-- On-device read-only Smart Listener (Email, WhatsApp & OnePlus Music Beta sessions) -->
         <service
             android:name=".mail.EmailNotificationListenerService"
-            android:label="Personal Secretary Email Reader"
+            android:label="Digital Companion Smart Listener"
             android:exported="true"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
