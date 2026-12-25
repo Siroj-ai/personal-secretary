@@ -90,6 +90,7 @@ fun SecretaryPresenceBanner(
     isMuted: Boolean,
     onToggleMute: () -> Unit,
     onStatusBadgeClick: (() -> Unit)? = null,
+    chromaKeyConfig: ChromaKeyConfig? = null,
     height: Dp = 188.dp,
     modifier: Modifier = Modifier
 ) {
@@ -109,12 +110,26 @@ fun SecretaryPresenceBanner(
             .border(1.dp, CardBorder, RoundedCornerShape(20.dp))
     ) {
         if (validFile != null && !playbackFailed) {
-            GoogleFlowVideoSurface(
-                file = validFile,
-                isMuted = isMuted,
-                onError = { playbackFailed = true },
-                modifier = Modifier.fillMaxSize()
-            )
+            if (chromaKeyConfig != null && chromaKeyConfig.enabled) {
+                ExecutiveFallbackStage(
+                    activeSlot = activeSlot,
+                    modifier = Modifier.fillMaxSize()
+                )
+                ChromaKeyExoVideoPlayer(
+                    file = validFile,
+                    chromaConfig = chromaKeyConfig,
+                    isMuted = isMuted,
+                    onError = { playbackFailed = true },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                GoogleFlowVideoSurface(
+                    file = validFile,
+                    isMuted = isMuted,
+                    onError = { playbackFailed = true },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
             // Subtle bottom gradient for readable executive overlay
             Box(
                 modifier = Modifier
@@ -162,6 +177,8 @@ fun SecretaryPresenceBanner(
                                 when (activeSlot) {
                                     SecretaryVideoSlot.THINKING -> AccentGold
                                     SecretaryVideoSlot.SPEAKING -> EmeraldAccent
+                                    SecretaryVideoSlot.CELEBRATING -> EmeraldAccent
+                                    SecretaryVideoSlot.GREETING -> Color(0xFF38BDF8)
                                     SecretaryVideoSlot.ALERT -> Color(0xFFF87171)
                                     SecretaryVideoSlot.IDLE -> EmeraldAccent
                                 }
@@ -232,16 +249,20 @@ fun SecretaryPresenceBanner(
         ) {
             Column {
                 Text(
-                    text = "$secretaryName · Executive Secretary",
+                    text = "$secretaryName · Digital Companion",
                     style = MaterialTheme.typography.titleSmall,
                     color = TextPrimary,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
                     text = if (validFile != null && !playbackFailed) {
-                        "Google Flow · ${activeSlot.title}"
+                        if (chromaKeyConfig?.enabled == true) {
+                            "Green-Screen Live · ${activeSlot.title}"
+                        } else {
+                            "Google Flow · ${activeSlot.title}"
+                        }
                     } else {
-                        "Financial & Physical Activity Consultant · Import Flow MP4 in Setup"
+                        "Personal & Work Digital Companion · Import Flow MP4 in Settings"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextMuted
@@ -352,6 +373,8 @@ private fun ExecutiveFallbackStage(
     val accent = when (activeSlot) {
         SecretaryVideoSlot.THINKING -> AccentGold
         SecretaryVideoSlot.SPEAKING -> EmeraldAccent
+        SecretaryVideoSlot.CELEBRATING -> EmeraldAccent
+        SecretaryVideoSlot.GREETING -> Color(0xFF38BDF8)
         SecretaryVideoSlot.ALERT -> Color(0xFFF87171)
         SecretaryVideoSlot.IDLE -> AccentGold
     }

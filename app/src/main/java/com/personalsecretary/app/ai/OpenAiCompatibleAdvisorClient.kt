@@ -271,7 +271,7 @@ class OpenAiCompatibleAdvisorClient(
                 val reqBuilder = Request.Builder()
                     .url(url)
                     .header("Content-Type", "application/json")
-                    .header("X-Title", "Personal Secretary Android")
+                    .header("X-Title", "Digital Companion Android")
                     .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 if (apiKey.isNotEmpty()) {
                     reqBuilder.header("Authorization", "Bearer $apiKey")

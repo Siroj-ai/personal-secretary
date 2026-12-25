@@ -134,6 +134,7 @@ data class SecretaryUiState(
     val engineState: GemmaEngineState = GemmaEngineState(),
     val voiceState: VoiceEngineState = VoiceEngineState(),
     val videoSlots: Map<String, String> = emptyMap(),
+    val transientVideoSlot: SecretaryVideoSlot? = null,
     val detectedModels: List<File> = emptyList(),
     val modelImportProgress: String? = null,
     val otaState: OtaUpdateState = OtaUpdateState(),
@@ -166,6 +167,8 @@ data class SecretaryUiState(
             voiceState.isSpeaking -> SecretaryVideoSlot.SPEAKING
             isThinkingChat || isGeneratingBriefing -> SecretaryVideoSlot.THINKING
             isGeneratingChat && streamingReply.isNotEmpty() -> SecretaryVideoSlot.SPEAKING
+            transientVideoSlot != null &&
+                videoSlots.containsKey(transientVideoSlot.slotKey) -> transientVideoSlot
             activeAlertReason != null &&
                 videoSlots.containsKey(SecretaryVideoSlot.ALERT.slotKey) -> SecretaryVideoSlot.ALERT
             else -> SecretaryVideoSlot.IDLE
@@ -219,6 +222,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     private var lastDayBookSyncMillis: Long = 0L
 
     private var generationJob: Job? = null
+    private var companionReactionJob: Job? = null
 
     init {
         observeEngineAndSensors()
@@ -352,6 +356,9 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
             recomputeSnapshot()
+            if (videos.containsKey(SecretaryVideoSlot.GREETING.slotKey)) {
+                triggerCompanionReaction(SecretaryVideoSlot.GREETING, durationMillis = 8_000L)
+            }
             refreshPermissionsAndSteps()
             refreshDigitalHabits(silent = true)
             voiceEngine.preloadKokoroIfInstalled(resolvedProfile)
@@ -964,6 +971,9 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             tasksCache = database.loadTasks()
             _uiState.update { it.copy(tasks = tasksCache) }
             recomputeSnapshot()
+            if (nowDone) {
+                triggerCompanionReaction(SecretaryVideoSlot.CELEBRATING, durationMillis = 7_500L)
+            }
         }
     }
 
@@ -1602,9 +1612,46 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             database.saveVideoSlotPath(slot, null)
             mediaStore.deleteSlotVideo(existing)
             _uiState.update {
-                it.copy(videoSlots = it.videoSlots - slot.slotKey, statusToast = "Removed video from ${slot.title}.")
+                it.copy(
+                    videoSlots = it.videoSlots - slot.slotKey,
+                    transientVideoSlot = if (it.transientVideoSlot == slot) null else it.transientVideoSlot,
+                    statusToast = "Removed video from ${slot.title}."
+                )
             }
         }
+    }
+
+    fun triggerCompanionReaction(slot: SecretaryVideoSlot, durationMillis: Long = 7_500L) {
+        if (!_uiState.value.videoSlots.containsKey(slot.slotKey)) return
+        companionReactionJob?.cancel()
+        _uiState.update { it.copy(transientVideoSlot = slot) }
+        companionReactionJob = viewModelScope.launch {
+            delay(durationMillis)
+            _uiState.update { cur ->
+                if (cur.transientVideoSlot == slot) cur.copy(transientVideoSlot = null) else cur
+            }
+        }
+    }
+
+    fun clearCompanionReaction() {
+        companionReactionJob?.cancel()
+        companionReactionJob = null
+        _uiState.update { it.copy(transientVideoSlot = null) }
+    }
+
+    fun setCompanionOverlaySide(anchorRight: Boolean) {
+        val current = _uiState.value.profile
+        if (current.companionOverlayAnchorRight == anchorRight) return
+        updateProfile(current.copy(companionOverlayAnchorRight = anchorRight))
+    }
+
+    fun previewCompanionSlot(slot: SecretaryVideoSlot) {
+        if (!_uiState.value.videoSlots.containsKey(slot.slotKey)) {
+            _uiState.update { it.copy(statusToast = "Import an MP4 clip for ${slot.title} first.") }
+            return
+        }
+        triggerCompanionReaction(slot, durationMillis = 8_000L)
+        _uiState.update { it.copy(statusToast = "Previewing ${slot.title} in Digital Companion overlay.") }
     }
 
     fun testGeminiCloudConnection(apiKeyOverride: String? = null, modelOverride: String? = null) {
@@ -2663,7 +2710,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 statusMessage = if (canInstall) {
                                     "Verified APK ready. Opening Android installer..."
                                 } else {
-                                    "Verified APK downloaded. Allow 'Install unknown apps' for Personal Secretary, then tap Install."
+                                    "Verified APK downloaded. Allow 'Install unknown apps' for Digital Companion, then tap Install."
                                 }
                             )
                         )
@@ -2733,7 +2780,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                                 statusMessage = if (canInstall) {
                                     "Verified APK ready. Opening Android installer..."
                                 } else {
-                                    "Verified APK downloaded. Allow 'Install unknown apps' for Personal Secretary, then tap Install."
+                                    "Verified APK downloaded. Allow 'Install unknown apps' for Digital Companion, then tap Install."
                                 }
                             )
                         )

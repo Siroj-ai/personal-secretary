@@ -558,7 +558,7 @@ class OtaUpdateManager(private val context: Context) {
             return GitHubReleaseInfo(
                 tagName = tagName,
                 versionName = normalizeVersion(tagName),
-                title = "Personal Secretary $tagName",
+                title = "Digital Companion $tagName",
                 releaseNotes = "Fetched via public GitHub Releases (bypassed shared-IP API rate limit). Verified with published SHA-256 checksum.",
                 publishedAt = "",
                 apkName = selectedApkName,

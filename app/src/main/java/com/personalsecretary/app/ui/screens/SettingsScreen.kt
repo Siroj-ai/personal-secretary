@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -68,6 +69,7 @@ import com.personalsecretary.app.ai.GeminiCloudAdvisorClient
 import com.personalsecretary.app.ai.OpenAiCompatibleAdvisorClient
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SecretaryVideoSlot
+import com.personalsecretary.app.media.ChromaKeyConfig
 import com.personalsecretary.app.ui.FileUiMetadata
 import com.personalsecretary.app.ui.VoiceSpeedEdit
 import com.personalsecretary.app.ui.components.ExecutiveCard
@@ -133,6 +135,7 @@ fun SettingsScreen(
     onTestOpenAiConnection: (String, String, String) -> Unit = { _, _, _ -> },
     onPickFlowVideo: (SecretaryVideoSlot) -> Unit,
     onRemoveFlowVideo: (SecretaryVideoSlot) -> Unit,
+    onPreviewFlowVideo: (SecretaryVideoSlot) -> Unit = {},
     onDownloadKokoroVoice: () -> Unit,
     onScanKokoroVoice: () -> Unit,
     onTestClaraVoice: () -> Unit,
@@ -198,13 +201,13 @@ fun SettingsScreen(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Settings",
+                        text = "Digital Companion Settings",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = TextPrimary
                     )
                     Text(
-                        text = "AI Brain · Connected Services · Profile & Updates",
+                        text = "AI Brain · Companion Overlay · Services · Profile",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted
                     )
@@ -792,14 +795,20 @@ fun SettingsScreen(
                         }
                     }
 
-                    // 3. Google Flow Realistic Secretary Videos
+                    // 3. Digital Companion Overlay Studio (Green-Screen GPU Chroma Key + 6 Flow Slots)
                     item {
-                        ExecutiveCard {
+                        ExecutiveCard(
+                            borderColor = if (profile.companionOverlayEnabled && profile.companionGreenScreenEnabled) {
+                                AccentGold.copy(alpha = 0.55f)
+                            } else {
+                                CardBorder
+                            }
+                        ) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(Icons.Default.Videocam, contentDescription = null, tint = AccentGold)
                                 SectionHeader(
-                                    title = "Google Flow Secretary Videos",
-                                    subtitle = "Attach realistic executive MP4 clips for ambient presence"
+                                    title = "Digital Companion Overlay Studio",
+                                    subtitle = "Real-time GPU green-screen transparent cutout inside the app UI"
                                 )
                             }
                             Spacer(Modifier.height(10.dp))
@@ -808,12 +817,128 @@ fun SettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Show video presence header", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Enable companion video presence", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                    Text("Shows ${profile.secretaryName} reacting live to voice, alerts & wins", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                                }
                                 Switch(
                                     checked = profile.showVideoPresence,
                                     onCheckedChange = { onSaveProfile(profile.copy(showVideoPresence = it)) }
                                 )
                             }
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Floating in-UI overlay across tabs", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                    Text("Stands cleanly above bottom bar; drag left/right or tap to minimize", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                                }
+                                Switch(
+                                    checked = profile.companionOverlayEnabled,
+                                    onCheckedChange = { onSaveProfile(profile.copy(companionOverlayEnabled = it)) }
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Green-screen transparent cutout (GPU)", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                    Text("Removes Google Flow chroma-green backdrop with edge despill", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                                }
+                                Switch(
+                                    checked = profile.companionGreenScreenEnabled,
+                                    onCheckedChange = { onSaveProfile(profile.copy(companionGreenScreenEnabled = it)) }
+                                )
+                            }
+
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Companion Overlay Size", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+                                Text(
+                                    text = "${String.format(Locale.US, "%.2f", profile.companionOverlayScale)}x",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AccentGold
+                                )
+                            }
+                            Slider(
+                                value = profile.companionOverlayScale.coerceIn(0.75f, 1.35f),
+                                onValueChange = { onSaveProfile(profile.copy(companionOverlayScale = it.coerceIn(0.75f, 1.35f))) },
+                                valueRange = 0.75f..1.35f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = AccentGold,
+                                    activeTrackColor = AccentGold,
+                                    inactiveTrackColor = CardBorder
+                                )
+                            )
+
+                            if (profile.companionGreenScreenEnabled) {
+                                Spacer(Modifier.height(6.dp))
+                                Text("Green-Screen Key Preset", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                Spacer(Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    ChromaKeyConfig.PRESETS.forEach { preset ->
+                                        FilterChip(
+                                            selected = profile.chromaKeyHex.equals(preset.hex, ignoreCase = true),
+                                            onClick = { onSaveProfile(profile.copy(chromaKeyHex = preset.hex)) },
+                                            label = { Text("${preset.label} (${preset.hex})") },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = EmeraldAccent.copy(alpha = 0.22f),
+                                                selectedLabelColor = EmeraldAccent
+                                            )
+                                        )
+                                    }
+                                }
+
+                                Spacer(Modifier.height(6.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Chroma Sensitivity", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                    Text("${(profile.chromaKeySensitivity * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = AccentGold)
+                                }
+                                Slider(
+                                    value = profile.chromaKeySensitivity.coerceIn(0.12f, 0.50f),
+                                    onValueChange = { onSaveProfile(profile.copy(chromaKeySensitivity = it.coerceIn(0.12f, 0.50f))) },
+                                    valueRange = 0.12f..0.50f,
+                                    colors = SliderDefaults.colors(thumbColor = AccentGold, activeTrackColor = AccentGold, inactiveTrackColor = CardBorder)
+                                )
+
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Edge Feathering", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                    Text("${(profile.chromaKeySmoothness * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = AccentGold)
+                                }
+                                Slider(
+                                    value = profile.chromaKeySmoothness.coerceIn(0.03f, 0.28f),
+                                    onValueChange = { onSaveProfile(profile.copy(chromaKeySmoothness = it.coerceIn(0.03f, 0.28f))) },
+                                    valueRange = 0.03f..0.28f,
+                                    colors = SliderDefaults.colors(thumbColor = AccentGold, activeTrackColor = AccentGold, inactiveTrackColor = CardBorder)
+                                )
+
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Green Spill Removal (Despill)", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                    Text("${(profile.chromaKeyDespill * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = AccentGold)
+                                }
+                                Slider(
+                                    value = profile.chromaKeyDespill.coerceIn(0f, 1f),
+                                    onValueChange = { onSaveProfile(profile.copy(chromaKeyDespill = it.coerceIn(0f, 1f))) },
+                                    valueRange = 0f..1f,
+                                    colors = SliderDefaults.colors(thumbColor = AccentGold, activeTrackColor = AccentGold, inactiveTrackColor = CardBorder)
+                                )
+                            }
+
+                            Spacer(Modifier.height(10.dp))
+                            Text("Google Flow Video Slots (9:16 Green-Screen MP4)", style = MaterialTheme.typography.labelMedium, color = AccentGold)
                             Spacer(Modifier.height(8.dp))
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 SecretaryVideoSlot.entries.forEach { slot ->
@@ -845,12 +970,20 @@ fun SettingsScreen(
                                                 )
                                             }
                                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                                if (exists) {
+                                                    IconButton(onClick = {
+                                                        onPreviewFlowVideo(slot)
+                                                        onBack()
+                                                    }) {
+                                                        Icon(Icons.Default.PlayArrow, contentDescription = "Preview", tint = AccentGold, modifier = Modifier.size(19.dp))
+                                                    }
+                                                }
                                                 OutlinedButton(
                                                     onClick = { onPickFlowVideo(slot) },
                                                     shape = RoundedCornerShape(10.dp),
                                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                                 ) {
-                                                    Text(if (exists) "Replace" else "Import MP4")
+                                                    Text(if (exists) "Replace" else "Import")
                                                 }
                                                 if (exists) {
                                                     IconButton(onClick = { onRemoveFlowVideo(slot) }) {

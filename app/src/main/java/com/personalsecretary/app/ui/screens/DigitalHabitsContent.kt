@@ -271,7 +271,7 @@ fun DigitalHabitsTabContent(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Grant Usage Access", maxLines = 1, softWrap = false)
+                            Text("Grant Access", maxLines = 1, softWrap = false)
                         }
                     }
                 }

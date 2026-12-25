@@ -60,6 +60,7 @@ import com.personalsecretary.app.data.ProactiveSuggestion
 import com.personalsecretary.app.data.ProactiveSuggestionType
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SecretaryVideoSlot
+import com.personalsecretary.app.media.ChromaKeyConfig
 import com.personalsecretary.app.media.SecretaryPresenceBanner
 import com.personalsecretary.app.ui.components.ExecutiveCard
 import com.personalsecretary.app.ui.components.InsightCard
@@ -108,7 +109,8 @@ fun BriefingScreen(
     onDismissSuggestion: (String) -> Unit = {},
     onSaveWeeklyProfileToMemory: () -> Unit = {},
     onAlertBadgeClick: (() -> Unit)? = null,
-    onOpenBalanceGaps: (() -> Unit)? = null
+    onOpenBalanceGaps: (() -> Unit)? = null,
+    useFloatingOverlay: Boolean = false
 ) {
     val cur = profile.currencySymbol
     var expandWeeklyProfile by rememberSaveable { mutableStateOf(false) }
@@ -224,8 +226,8 @@ fun BriefingScreen(
             }
         }
 
-        // Google Flow Secretary Presence Banner (optional via Setup toggle)
-        if (profile.showVideoPresence) {
+        // Inline Companion Presence Banner (shown when floating overlay is off or no clip is assigned yet)
+        if (profile.showVideoPresence && (!useFloatingOverlay || resolvedVideoPath == null)) {
             item {
                 SecretaryPresenceBanner(
                     secretaryName = profile.secretaryName,
@@ -233,13 +235,16 @@ fun BriefingScreen(
                     videoPath = resolvedVideoPath,
                     statusBadge = when {
                         isSpeakingVoice -> "Speaking Live"
-                        activeVideoSlot == SecretaryVideoSlot.THINKING -> "Reviewing Dossier..."
-                        activeVideoSlot == SecretaryVideoSlot.ALERT -> activeAlertReason ?: "Executive Alert"
+                        activeVideoSlot == SecretaryVideoSlot.THINKING -> "Thinking..."
+                        activeVideoSlot == SecretaryVideoSlot.GREETING -> "Welcome!"
+                        activeVideoSlot == SecretaryVideoSlot.CELEBRATING -> "Nice Win!"
+                        activeVideoSlot == SecretaryVideoSlot.ALERT -> activeAlertReason ?: "Companion Alert"
                         else -> engineStatusLabel
                     },
                     isMuted = profile.videoMuted,
                     onToggleMute = onToggleMute,
                     onStatusBadgeClick = if (activeVideoSlot == SecretaryVideoSlot.ALERT) onAlertBadgeClick else null,
+                    chromaKeyConfig = ChromaKeyConfig.fromProfile(profile),
                     height = 196.dp
                 )
             }

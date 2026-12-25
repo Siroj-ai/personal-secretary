@@ -305,10 +305,12 @@ enum class SecretaryVideoSlot(
     val title: String,
     val subtitle: String
 ) {
-    IDLE("idle", "At Desk (Ambient)", "Default executive presence on Briefing & Consultation screens"),
-    THINKING("thinking", "Reviewing Dossier", "Plays while Gemma 4 E4B analyzes your finances and activity"),
-    SPEAKING("speaking", "Delivering Briefing", "Plays while streaming consultation advice or voice briefing"),
-    ALERT("alert", "Executive Alert", "Plays when overdue tasks, urgent emails, budget overrun, daily spend spike, balance gap, or SSF Ashad deadline alerts are active")
+    IDLE("idle", "Idle / Ambient Loop", "Default calm presence inside the Digital Companion UI"),
+    THINKING("thinking", "Thinking / Analyzing", "Plays while analyzing your data or running companion tools"),
+    SPEAKING("speaking", "Speaking Live", "Plays in sync with spoken answers and executive briefings"),
+    ALERT("alert", "Urgent Alert", "Plays when urgent emails, overdue tasks, or budget alerts are active"),
+    GREETING("greeting", "Welcome Greeting", "One-shot wave & smile when you first open Digital Companion"),
+    CELEBRATING("celebrating", "Celebrating Win", "One-shot celebration when tasks complete or goals are achieved")
 }
 
 @Serializable
@@ -361,6 +363,14 @@ data class SecretaryProfile(
     val voicePitch: Float = 1.0f,
     val showVideoPresence: Boolean = true,
     val videoMuted: Boolean = true,
+    val companionOverlayEnabled: Boolean = true,
+    val companionGreenScreenEnabled: Boolean = true,
+    val companionOverlayAnchorRight: Boolean = true,
+    val companionOverlayScale: Float = 1.0f,
+    val chromaKeyHex: String = "#00B140",
+    val chromaKeySensitivity: Float = 0.28f,
+    val chromaKeySmoothness: Float = 0.14f,
+    val chromaKeyDespill: Float = 0.85f,
     val githubRepo: String = "Siroj-ai/personal-secretary",
     val githubToken: String = "",
     val autoCheckUpdates: Boolean = true,

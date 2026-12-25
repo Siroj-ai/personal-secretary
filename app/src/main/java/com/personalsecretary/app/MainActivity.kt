@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.habits.DigitalHabitsManager
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
+import com.personalsecretary.app.media.DigitalCompanionOverlay
 import com.personalsecretary.app.ui.components.BalanceGapDetailsDialog
 import com.personalsecretary.app.ui.screens.AdvisorScreen
 import com.personalsecretary.app.ui.screens.BriefingScreen
@@ -411,6 +412,7 @@ private fun PersonalSecretaryAppRoot(
                         videoPickerLauncher.launch(arrayOf("video/mp4", "video/*"))
                     },
                     onRemoveFlowVideo = { viewModel.removeGoogleFlowVideo(it) },
+                    onPreviewFlowVideo = { viewModel.previewCompanionSlot(it) },
                     onDownloadKokoroVoice = { viewModel.downloadKokoroVoiceModel() },
                     onScanKokoroVoice = { viewModel.scanForKokoroVoiceModel() },
                     onTestClaraVoice = { viewModel.testClaraVoice() },
@@ -465,7 +467,8 @@ private fun PersonalSecretaryAppRoot(
                     onDismissSuggestion = { viewModel.dismissProactiveSuggestion(it) },
                     onSaveWeeklyProfileToMemory = { viewModel.saveWeeklyProfileToMemory() },
                     onAlertBadgeClick = handleActiveAlertClick,
-                    onOpenBalanceGaps = { showBalanceGapsDialog = true }
+                    onOpenBalanceGaps = { showBalanceGapsDialog = true },
+                    useFloatingOverlay = uiState.profile.companionOverlayEnabled
                 )
 
                 TopDestination.WORK -> ScheduleScreen(
@@ -570,7 +573,8 @@ private fun PersonalSecretaryAppRoot(
                     onStopSpeaking = { viewModel.stopSpeaking() },
                     onToggleVideoMute = { viewModel.toggleVideoMute() },
                     onOpenBrainSetup = { openSettings(SettingsSubTab.AI_VOICE) },
-                    onAlertBadgeClick = handleActiveAlertClick
+                    onAlertBadgeClick = handleActiveAlertClick,
+                    useFloatingOverlay = uiState.profile.companionOverlayEnabled
                 )
 
                 TopDestination.FINANCES -> FinancesScreen(
@@ -667,6 +671,49 @@ private fun PersonalSecretaryAppRoot(
                     },
                     onSyncSteps = { viewModel.refreshPermissionsAndSteps() },
                     onLogManualSteps = { viewModel.logManualSteps(it) }
+                )
+            }
+
+            // Persistent global floating green-screen Digital Companion overlay across all 5 tabs
+            val resolvedOverlayVideoPath = uiState.videoSlots[uiState.activeVideoSlot.slotKey]
+                ?: uiState.videoSlots[SecretaryVideoSlot.IDLE.slotKey]
+            if (!showSettings &&
+                uiState.profile.showVideoPresence &&
+                uiState.profile.companionOverlayEnabled &&
+                resolvedOverlayVideoPath != null
+            ) {
+                DigitalCompanionOverlay(
+                    profile = uiState.profile,
+                    activeSlot = uiState.activeVideoSlot,
+                    videoPath = resolvedOverlayVideoPath,
+                    statusBadge = when {
+                        uiState.voiceState.isSpeaking -> "Speaking Live"
+                        uiState.activeVideoSlot == SecretaryVideoSlot.THINKING -> "Thinking..."
+                        uiState.activeVideoSlot == SecretaryVideoSlot.GREETING -> "Welcome!"
+                        uiState.activeVideoSlot == SecretaryVideoSlot.CELEBRATING -> "Nice Win!"
+                        uiState.activeVideoSlot == SecretaryVideoSlot.ALERT -> uiState.activeAlertReason ?: "Alert"
+                        else -> uiState.profile.secretaryName
+                    },
+                    isSpeakingVoice = uiState.voiceState.isSpeaking,
+                    onAskCompanion = { currentTab = TopDestination.ADVISOR },
+                    onSpeakOrStopBriefing = {
+                        if (uiState.voiceState.isSpeaking) {
+                            viewModel.stopSpeaking()
+                        } else {
+                            val textToRead = uiState.briefingText.ifBlank {
+                                uiState.snapshot.weeklyExecutiveProfile.headline
+                            }
+                            if (textToRead.isNotBlank()) {
+                                viewModel.speakMessage(textToRead)
+                            } else {
+                                viewModel.generateExecutiveBriefing()
+                            }
+                        }
+                    },
+                    onToggleMute = { viewModel.toggleVideoMute() },
+                    onAnchorSideChanged = { right -> viewModel.setCompanionOverlaySide(right) },
+                    onAlertBadgeClick = handleActiveAlertClick,
+                    onOneShotFinished = { viewModel.clearCompanionReaction() }
                 )
             }
         }
