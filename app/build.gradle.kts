@@ -18,7 +18,7 @@ fun parseSemverCode(version: String): Int {
 val resolvedVersionName: String = (
     providers.gradleProperty("RELEASE_VERSION_NAME").orNull
         ?: System.getenv("RELEASE_VERSION_NAME")
-        ?: "3.1.0"
+        ?: "3.1.1"
     ).trim().removePrefix("v").removePrefix("V")
 
 val resolvedVersionCode: Int = (

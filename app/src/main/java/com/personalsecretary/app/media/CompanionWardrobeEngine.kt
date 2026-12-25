@@ -294,13 +294,31 @@ object CompanionWardrobeEngine {
             )
         }
 
-        // 3. If target is a Festival or manual wardrobe and only its IDLE/GREETING exists, keep the festive outfit on screen!
-        if (targetWardrobe.isFestival || manualWardrobe != CompanionWardrobe.AUTO) {
-            val wardrobeAny = availableScenarios.filter { it.first.wardrobe == targetWardrobe }
-            val preferredFallback = wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.IDLE }
-                ?: wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.GREETING }
-                ?: wardrobeAny.firstOrNull()
-            if (preferredFallback != null && (activeSlot == SecretaryVideoSlot.IDLE || activeSlot == SecretaryVideoSlot.GREETING || manualWardrobe != CompanionWardrobe.AUTO)) {
+        // 3. Keep real-life outfit continuity! If the active festival, time-of-day wardrobe (Night/Morning/Work/Trend),
+        // or manual selection has clips loaded, stay in THAT outfit for IDLE, GREETING, and ALERT (e.g. overdue tasks /
+        // budget alerts) instead of teleporting back to Evening Gold just because an alert badge is active.
+        val wardrobeAny = availableScenarios.filter { it.first.wardrobe == targetWardrobe }
+        if (wardrobeAny.isNotEmpty()) {
+            val shouldStayInWardrobe = manualWardrobe != CompanionWardrobe.AUTO ||
+                activeSlot == SecretaryVideoSlot.IDLE ||
+                activeSlot == SecretaryVideoSlot.GREETING ||
+                activeSlot == SecretaryVideoSlot.ALERT
+            if (shouldStayInWardrobe) {
+                val preferredFallback = when (activeSlot) {
+                    SecretaryVideoSlot.ALERT ->
+                        wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.ALERT }
+                            ?: wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.IDLE }
+                            ?: wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.GREETING }
+                            ?: wardrobeAny.first()
+                    SecretaryVideoSlot.GREETING ->
+                        wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.GREETING }
+                            ?: wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.IDLE }
+                            ?: wardrobeAny.first()
+                    else ->
+                        wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.IDLE }
+                            ?: wardrobeAny.firstOrNull { it.first.baseSlot == SecretaryVideoSlot.GREETING }
+                            ?: wardrobeAny.first()
+                }
                 return ResolvedCompanionVideo(
                     filePath = preferredFallback.second,
                     scenarioKey = preferredFallback.first.key,

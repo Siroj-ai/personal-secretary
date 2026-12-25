@@ -56,7 +56,7 @@ class CompanionWardrobeEngineTest {
         assertEquals("/data/idle.mp4", fallback.filePath)
 
         // With Christmas clip loaded -> automatically wears Christmas outfit on Dec 25!
-        val withXmas = coreOnly + ("dc_fest_xmas_idle" to "/data/xmas_idle.mp4")
+        val withXmas = coreOnly + ("dc_fest_xmas_idle" to "/data/xmas_idle.mp4") + ("alert" to "/data/evening_alert.mp4")
         val festive = CompanionWardrobeEngine.selectBestVideoClip(
             videoSlots = withXmas,
             activeSlot = SecretaryVideoSlot.IDLE,
@@ -64,6 +64,30 @@ class CompanionWardrobeEngineTest {
         )
         assertEquals("/data/xmas_idle.mp4", festive.filePath)
         assertEquals(CompanionWardrobe.FEST_CHRISTMAS, festive.wardrobe)
+
+        // Even when an ALERT (e.g. Overdue Tasks or Over-Budget) is active, Clara stays in her Christmas outfit
+        // instead of teleporting back to Evening Gold!
+        val festiveUnderAlert = CompanionWardrobeEngine.selectBestVideoClip(
+            videoSlots = withXmas,
+            activeSlot = SecretaryVideoSlot.ALERT,
+            contextTag = "over_budget",
+            now = xmasAfternoon
+        )
+        assertEquals("/data/xmas_idle.mp4", festiveUnderAlert.filePath)
+        assertEquals(CompanionWardrobe.FEST_CHRISTMAS, festiveUnderAlert.wardrobe)
+
+        // Same at Night (10:30 PM): stays in Night Sleepwear even with overdue-task alert!
+        val withNight = coreOnly +
+            ("alert" to "/data/evening_alert.mp4") +
+            ("dc_night_idle" to "/data/night_idle.mp4") +
+            ("dc_night_scroll_stop" to "/data/night_scroll.mp4")
+        val nightUnderAlert = CompanionWardrobeEngine.selectBestVideoClip(
+            videoSlots = withNight,
+            activeSlot = SecretaryVideoSlot.ALERT,
+            now = LocalDateTime.of(2026, 6, 16, 22, 30)
+        )
+        assertEquals("/data/night_scroll.mp4", nightUnderAlert.filePath)
+        assertEquals(CompanionWardrobe.NIGHT, nightUnderAlert.wardrobe)
     }
 
     @Test
