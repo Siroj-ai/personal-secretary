@@ -504,6 +504,133 @@ object DayBookParserAndHygiene {
         }
     }
 
+    /**
+     * Infers the exact Google Sheets category name for an itemized purchase label
+     * (separating 'Alcohol' and 'Cigarette' to match the live Day Book sheet taxonomy).
+     * Returns empty string when no confident keyword matches.
+     */
+    fun inferSheetCategory(description: String): String {
+        val d = description.trim().lowercase(Locale.US)
+        if (d.isEmpty()) return ""
+        return when {
+            Regex("\\b(cig|cigar|cigare|ciggar|cigarette|churot|surya|shikhar|pilot|cg|ciggy|tobacco|smoke)\\b").containsMatchIn(d) ||
+                d.contains("cigar") || d.contains("churot") || d.contains("surya") || d.contains("shikhar") -> "Cigarette"
+            Regex("\\b(rum|beer|wine|whisky|whiskey|vodka|gin|soju|raksi|khukuri|mustang|musta|tuborg|carlsberg|barahsinghe|ruslan|8848|tongba|chhyang|liquor|alcohol|quarter|qtr)\\b").containsMatchIn(d) ||
+                d.contains("khukuri") || d.contains("mustang") || d.contains("old durbar") || d.contains("gorkha strong") || d.contains("blue diamond") -> "Alcohol"
+            d.contains("milk") || d.contains("dudh") || d.contains("egg") || d.contains("paneer") ||
+                d.contains("vegetable") || d.contains("veggie") || d.contains("mustard") || d.contains("fruit") ||
+                d.contains("apple") || d.contains("banana") || d.contains("kiwi") || d.contains("strawberry") ||
+                d.contains("pomegranate") || d.contains("aamala") || d.contains("curd") || d.contains("dahi") ||
+                d.contains("ghee") || d.contains("coriander") || d.contains("tomato") || d.contains("onion") ||
+                d.contains("potato") || d.contains("chilli") || d.contains("khurs") || d.contains("kirana") ||
+                d.contains("rice") || d.contains("flour") || d.contains("atta") || d.contains("oil") ||
+                d.contains("sugar") || d.contains("salt") || d.contains("spices") -> "Groceries"
+            d.contains("soup") || d.contains("chicken") || d.contains("mutton") || d.contains("buff") ||
+                d.contains("pork") || d.contains("fish") || d.contains("sausage") || d.contains("sekuwa") ||
+                d.contains("khaja") || d.contains("chiya") || d.contains("tea") || d.contains("coffee") ||
+                d.contains("breakfast") || d.contains("lunch") || d.contains("dinner") || d.contains("meal") ||
+                d.contains("dal") || d.contains("bhat") || d.contains("thakali") || d.contains("noodle") ||
+                d.contains("wai wai") || d.contains("samosa") || d.contains("chowmein") || d.contains("momo") ||
+                d.contains("burger") || d.contains("pizza") || d.contains("bakery") || d.contains("cake") ||
+                d.contains("sweets") || d.contains("laddu") || d.contains("biscuit") || d.contains("lays") ||
+                d.contains("chips") || d.contains("choco") || d.contains("ice cream") || d.contains("juice") ||
+                d.contains("frooti") || d.contains("coke") || d.contains("pepsi") || d.contains("sprite") ||
+                d.contains("katti roll") || d.contains("aloo chop") || d.contains("canteen") ||
+                d.contains("refreshment") || d.contains("kitkat") || d.contains("snack") ||
+                d.contains("water bottle") || d.contains("restaurant") || d.contains("cafe") -> "Food & Dining"
+            d.contains("pathao") || d.contains("indrive") || d.contains("taxi") || d.contains("micro bus") ||
+                d.contains("bus") || d.contains("petrol") || d.contains("diesel") || d.contains("fuel") ||
+                d.contains("parking") || d.contains("travel") -> "Transportation"
+            d.contains("recharge") || d.contains("ntc") || d.contains("ncell") || d.contains("netflix") ||
+                d.contains("google one") || d.contains("internet") || d.contains("electricity") ||
+                d.contains("water bill") -> "Utilities & Subscriptions"
+            d.contains("med") || d.contains("pharmacy") || d.contains("hospital") || d.contains("clinic") ||
+                d.contains("dental") || d.contains("optical") || d.contains("doctor") -> "Healthcare"
+            d.contains("house") || d.contains("garden") || d.contains("mop") || d.contains("bulb") ||
+                d.contains("dustbin") || d.contains("table") || d.contains("detergent") ||
+                d.contains("cleaner") -> "Home & Garden"
+            d.contains("hair") || d.contains("salon") || d.contains("beauty") || d.contains("wipes") ||
+                d.contains("powder") || d.contains("happydent") || d.contains("socks") || d.contains("gloves") ||
+                d.contains("slipper") || d.contains("clothes") || d.contains("shirt") || d.contains("shoe") -> "Personal & Lifestyle"
+            else -> {
+                val base = inferCategory(description, 1.0, 0.0)
+                if (base == "Uncategorized" || base == "Tobacco & Alcohol") "" else base
+            }
+        }
+    }
+
+    /**
+     * Expands a bulk Debit transaction into separate itemized [TransactionRecord] rows with exact
+     * step-by-step running balances ending at [base.balance], matching the live Debit Card sheet.
+     */
+    fun expandBulkDebitTransaction(
+        base: TransactionRecord,
+        splits: List<TransactionSplitItem>,
+        fallbackCategory: String,
+        abbreviations: List<AbbreviationRule> = emptyList(),
+        idPrefix: String = base.id
+    ): List<TransactionRecord> {
+        val cleanSplits = splits
+            .map {
+                val cleanLabel = it.label.trim().ifBlank { it.category.trim().ifBlank { "Item" } }
+                val inferred = inferSheetCategory(cleanLabel)
+                val cat = when {
+                    it.category.trim().isNotBlank() &&
+                        !it.category.equals("Uncategorized", ignoreCase = true) &&
+                        !it.category.equals("Split", ignoreCase = true) -> it.category.trim()
+                    inferred.isNotBlank() -> inferred
+                    else -> "Other"
+                }
+                TransactionSplitItem(label = cleanLabel, category = cat, amount = round2(it.amount))
+            }
+            .filter { it.amount > 0.0 }
+        if (cleanSplits.isEmpty() || base.debit <= 0.0) return listOf(base)
+
+        val items = cleanSplits.toMutableList()
+        val allocated = round2(items.sumOf { it.amount })
+        val remainder = round2(base.debit - allocated)
+        if (remainder >= 0.01) {
+            val cleanFallback = fallbackCategory.trim().takeIf {
+                it.isNotBlank() &&
+                    !it.equals("Uncategorized", ignoreCase = true) &&
+                    !it.equals("Split", ignoreCase = true)
+            } ?: items.first().category
+            val remBase = stripSplitTag(base.normalizedDescription.ifBlank { base.description }).ifBlank { "Bulk purchase" }
+            items += TransactionSplitItem(
+                label = "$remBase (remainder)",
+                category = cleanFallback,
+                amount = remainder
+            )
+        }
+
+        val activeAbbrev = abbreviations.ifEmpty { defaultAbbreviations() }
+        var runningBalance = round2(base.balance + base.debit - base.credit)
+        return items.mapIndexed { idx, part ->
+            runningBalance = if (idx == items.lastIndex) {
+                round2(base.balance)
+            } else {
+                round2(runningBalance - part.amount)
+            }
+            val norm = normalizeDescription(part.label, activeAbbrev).ifBlank { part.label }
+            TransactionRecord(
+                id = "${idPrefix}_part_${idx + 1}",
+                accountType = base.accountType,
+                dateIso = base.dateIso,
+                rawDate = base.rawDate,
+                description = part.label,
+                normalizedDescription = norm,
+                debit = part.amount,
+                credit = 0.0,
+                balance = runningBalance,
+                category = part.category,
+                autoCategorized = false,
+                isBalanceAnomaly = false,
+                balanceDiff = 0.0,
+                splits = emptyList()
+            )
+        }
+    }
+
     private fun parseSsf(rows: List<List<String>>): SsfSummary {
         val dataRow = rows.firstOrNull { row ->
             row.isNotEmpty() && parseMoney(row[0]) > 0.0

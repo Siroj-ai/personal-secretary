@@ -476,6 +476,66 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     /**
+     * Atomically replaces one bulk transaction row with its itemized breakdown rows in exact
+     * chronological [sort_order], removing any legacy split-item cache for the original row.
+     */
+    suspend fun replaceTransactionWithExpandedRows(
+        oldTxId: String,
+        oldFingerprint: String?,
+        expandedRows: List<TransactionRecord>
+    ) = withContext(Dispatchers.IO) {
+        if (expandedRows.isEmpty()) return@withContext
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val baseSort = db.rawQuery(
+                "SELECT sort_order FROM transactions WHERE id = ? LIMIT 1",
+                arrayOf(oldTxId)
+            ).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else null
+            } ?: db.rawQuery("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM transactions", null).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else 0
+            }
+
+            val shift = expandedRows.size - 1
+            if (shift > 0) {
+                db.execSQL(
+                    "UPDATE transactions SET sort_order = sort_order + ? WHERE sort_order > ?",
+                    arrayOf<Any>(shift, baseSort)
+                )
+            }
+            db.delete("transactions", "id = ?", arrayOf(oldTxId))
+            if (!oldFingerprint.isNullOrBlank()) {
+                db.delete("transaction_splits", "tx_fingerprint = ?", arrayOf(oldFingerprint))
+            }
+
+            expandedRows.forEachIndexed { idx, tx ->
+                val cv = ContentValues().apply {
+                    put("id", tx.id)
+                    put("account_type", tx.accountType.name)
+                    put("date_iso", tx.dateIso)
+                    put("raw_date", tx.rawDate)
+                    put("description", tx.description)
+                    put("normalized_description", tx.normalizedDescription)
+                    put("debit", tx.debit)
+                    put("credit", tx.credit)
+                    put("balance", tx.balance)
+                    put("category", tx.category)
+                    put("auto_categorized", if (tx.autoCategorized) 1 else 0)
+                    put("is_balance_anomaly", if (tx.isBalanceAnomaly) 1 else 0)
+                    put("balance_diff", tx.balanceDiff)
+                    put("sort_order", baseSort + idx)
+                    put("splits_json", "[]")
+                }
+                db.insertWithOnConflict("transactions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
      * Re-applies upgraded categorization and deduplication rules to existing rows on app upgrades
      * without overwriting user-edited descriptions or custom non-generic categories.
      */

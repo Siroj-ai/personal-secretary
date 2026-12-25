@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -30,7 +31,8 @@ private data class AddTxRequestBody(
     val balance: Double,
     val category: String = "",
     val clientRequestId: String = "",
-    val splits: List<TransactionSplitItem> = emptyList()
+    val splits: List<TransactionSplitItem> = emptyList(),
+    val expandRows: Boolean = true
 )
 
 @Serializable
@@ -44,12 +46,14 @@ private data class UpdateTxRequestBody(
     val newDescription: String,
     val newCategory: String,
     val splits: List<TransactionSplitItem> = emptyList(),
-    val syncSplits: Boolean = false
+    val syncSplits: Boolean = false,
+    val expandRows: Boolean = true
 )
 
 data class AppsScriptWriteReceipt(
     val message: String,
-    val balance: Double? = null
+    val balance: Double? = null,
+    val expandedRows: Int = 0
 )
 
 internal data class ManualWritePreflight(
@@ -130,7 +134,8 @@ class DayBookSyncClient {
         newBalance: Double,
         category: String,
         requestId: String,
-        splits: List<TransactionSplitItem> = emptyList()
+        splits: List<TransactionSplitItem> = emptyList(),
+        expandRows: Boolean = true
     ): Result<AppsScriptWriteReceipt> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawUrl.trim()
@@ -144,7 +149,8 @@ class DayBookSyncClient {
                 balance = newBalance,
                 category = category,
                 clientRequestId = requestId,
-                splits = splits.filter { it.amount > 0.0 }
+                splits = splits.filter { it.amount > 0.0 },
+                expandRows = expandRows
             )
             val body = json.encodeToString(payload)
                 .toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -169,8 +175,9 @@ class DayBookSyncClient {
         newDescription: String,
         newCategory: String,
         splits: List<TransactionSplitItem> = emptyList(),
-        syncSplits: Boolean = false
-    ): Result<String> = withContext(Dispatchers.IO) {
+        syncSplits: Boolean = false,
+        expandRows: Boolean = true
+    ): Result<AppsScriptWriteReceipt> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawUrl.trim()
             require(trimmed.startsWith("https://")) { "Configure an Apps Script Web App URL first." }
@@ -183,7 +190,8 @@ class DayBookSyncClient {
                 newDescription = newDescription,
                 newCategory = newCategory,
                 splits = splits.filter { it.amount > 0.0 },
-                syncSplits = syncSplits
+                syncSplits = syncSplits,
+                expandRows = expandRows
             )
             val body = json.encodeToString(payload)
                 .toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -193,7 +201,7 @@ class DayBookSyncClient {
                 if (!resp.isSuccessful || text.trimStart().startsWith("<")) {
                     throw IllegalStateException("Sheet sync failed (HTTP ${resp.code}).")
                 }
-                parseWriteResponse(text).message
+                parseWriteResponse(text)
             }
         }
     }
@@ -233,9 +241,10 @@ class DayBookSyncClient {
             }
             val balance = (parsed["balance"] as? JsonPrimitive)?.doubleOrNull
                 ?.takeIf { it.isFinite() }
+            val expandedRows = (parsed["expandedRows"] as? JsonPrimitive)?.intOrNull ?: 0
             val message = (parsed["message"] as? JsonPrimitive)?.contentOrNull
                 ?: "Synced to Google Sheets"
-            return AppsScriptWriteReceipt(message, balance)
+            return AppsScriptWriteReceipt(message, balance, expandedRows)
         }
 
         fun extractSpreadsheetId(input: String): String {

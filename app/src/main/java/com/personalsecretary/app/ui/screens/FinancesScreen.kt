@@ -188,36 +188,41 @@ fun FinancesScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            AuroraHubTopBar(
-                title = "Money & Wealth",
-                subtitle = snapshot.hygieneReport.lastSyncedLabel,
-                onOpenSearch = onOpenSearch,
-                onOpenSettings = onNavigateToSetup,
-                extraAction = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                AuroraHubTopBar(
+                    title = "Money & Wealth",
+                    subtitle = snapshot.hygieneReport.lastSyncedLabel,
+                    onOpenSearch = onOpenSearch,
+                    onOpenSettings = onNavigateToSetup
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Button(
                         onClick = { showAddDialog = true },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.size(3.dp))
-                        Text("Log", maxLines = 1, softWrap = false)
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(5.dp))
+                        Text("Log Expense", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                     }
-                    Spacer(Modifier.size(6.dp))
                     OutlinedButton(
                         onClick = onSyncNow,
                         enabled = !isSyncing,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp)
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.size(3.dp))
-                        Text(if (isSyncing) "..." else "Sync", maxLines = 1, softWrap = false)
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(5.dp))
+                        Text(if (isSyncing) "Syncing..." else "Sync Day Book", maxLines = 1, softWrap = false)
                     }
-                    Spacer(Modifier.size(6.dp))
                 }
-            )
+            }
         }
 
         if (!syncMessage.isNullOrBlank()) {
@@ -1665,6 +1670,7 @@ private fun ClarifyTransactionDialog(
     var category by remember(tx.id) { mutableStateOf(tx.category) }
     var splitMode by remember(tx.id) { mutableStateOf(tx.hasSplits) }
     var splits by remember(tx.id) { mutableStateOf(tx.splits) }
+    var pendingSplitItem by remember(tx.id) { mutableStateOf<TransactionSplitItem?>(null) }
     val categories = remember(availableCategories) {
         availableCategories.ifEmpty { DayBookParserAndHygiene.SHEET_CATEGORIES }
     }
@@ -1675,7 +1681,10 @@ private fun ClarifyTransactionDialog(
     } else {
         "+${ExecutiveAnalyticsEngine.formatMoney(currency, tx.credit)}"
     }
-    val allocated = splits.sumOf { it.amount }
+    val combinedSplits = remember(splits, pendingSplitItem) {
+        if (pendingSplitItem != null) splits + pendingSplitItem!! else splits
+    }
+    val allocated = combinedSplits.sumOf { it.amount }
     val overAllocated = splitMode && isDebit && allocated > totalAmount + 0.01
 
     AlertDialog(
@@ -1764,14 +1773,15 @@ private fun ClarifyTransactionDialog(
                             if (dominant != null && (category.isBlank() || category.equals("Uncategorized", ignoreCase = true) || category.equals("Other", ignoreCase = true))) {
                                 category = dominant
                             }
-                        }
+                        },
+                        onPendingItemChange = { pendingSplitItem = it }
                     )
                 }
 
                 if (hasAppsScript) {
                     Text(
-                        text = if (splitMode && splits.isNotEmpty()) {
-                            "Syncs split items directly to your 'Split Items' tab in Google Sheets without altering bank balance."
+                        text = if (splitMode && combinedSplits.isNotEmpty()) {
+                            "Breaks into ${combinedSplits.size} separate itemized row(s) directly on Google Sheets 'Debit Card' with step-by-step running balances."
                         } else {
                             "Syncs description & Category directly to Google Sheets."
                         },
@@ -1785,7 +1795,7 @@ private fun ClarifyTransactionDialog(
             Button(
                 enabled = !overAllocated,
                 onClick = {
-                    val effectiveSplits = if (splitMode && isDebit) splits.filter { it.amount > 0.0 } else emptyList()
+                    val effectiveSplits = if (splitMode && isDebit) combinedSplits.filter { it.amount > 0.0 } else emptyList()
                     val dominantCat = effectiveSplits
                         .groupBy { it.category }
                         .maxByOrNull { (_, items) -> items.sumOf { it.amount } }
@@ -1816,11 +1826,32 @@ private fun BulkSplitBreakdownEditor(
     fallbackCategory: String,
     categories: List<String>,
     splits: List<TransactionSplitItem>,
-    onSplitsChange: (List<TransactionSplitItem>) -> Unit
+    onSplitsChange: (List<TransactionSplitItem>) -> Unit,
+    onPendingItemChange: (TransactionSplitItem?) -> Unit = {}
 ) {
+    val defaultItemCat = remember(categories) {
+        categories.firstOrNull { !it.equals("Other", ignoreCase = true) && !it.equals("Transfers", ignoreCase = true) }
+            ?: "Food & Dining"
+    }
     var itemLabel by remember { mutableStateOf("") }
     var itemAmountText by remember { mutableStateOf("") }
-    var itemCategory by remember(categories) { mutableStateOf(categories.firstOrNull() ?: "Groceries") }
+    var itemCategory by remember(defaultItemCat) { mutableStateOf(defaultItemCat) }
+    var manualCategorySelected by remember { mutableStateOf(false) }
+
+    fun publishPending(label: String, amtText: String, cat: String) {
+        val parsed = amtText.trim().replace(",", "").toDoubleOrNull()
+        if (parsed != null && parsed > 0.0) {
+            onPendingItemChange(
+                TransactionSplitItem(
+                    label = label.trim().ifBlank { cat },
+                    category = cat,
+                    amount = DayBookParserAndHygiene.round2(parsed)
+                )
+            )
+        } else {
+            onPendingItemChange(null)
+        }
+    }
 
     val allocated = DayBookParserAndHygiene.round2(splits.sumOf { it.amount })
     val remaining = DayBookParserAndHygiene.round2(totalAmount - allocated)
@@ -1954,7 +1985,17 @@ private fun BulkSplitBreakdownEditor(
         )
         OutlinedTextField(
             value = itemLabel,
-            onValueChange = { itemLabel = it },
+            onValueChange = { updatedLabel ->
+                itemLabel = updatedLabel
+                if (!manualCategorySelected) {
+                    val inferred = DayBookParserAndHygiene.inferSheetCategory(updatedLabel)
+                    if (inferred.isNotBlank()) {
+                        val matched = categories.firstOrNull { it.equals(inferred, ignoreCase = true) } ?: inferred
+                        itemCategory = matched
+                    }
+                }
+                publishPending(updatedLabel, itemAmountText, itemCategory)
+            },
             label = { Text("Item / Note (e.g. Rice, Khaja, Cigarettes)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
@@ -1966,7 +2007,10 @@ private fun BulkSplitBreakdownEditor(
         ) {
             OutlinedTextField(
                 value = itemAmountText,
-                onValueChange = { itemAmountText = it },
+                onValueChange = { updatedAmt ->
+                    itemAmountText = updatedAmt
+                    publishPending(itemLabel, updatedAmt, itemCategory)
+                },
                 label = { Text("Amount ($currency)") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -1975,11 +2019,13 @@ private fun BulkSplitBreakdownEditor(
             if (remaining >= 0.01) {
                 OutlinedButton(
                     onClick = {
-                        itemAmountText = if (kotlin.math.abs(remaining - remaining.toLong().toDouble()) < 0.005) {
+                        val filled = if (kotlin.math.abs(remaining - remaining.toLong().toDouble()) < 0.005) {
                             remaining.toLong().toString()
                         } else {
                             String.format(Locale.US, "%.2f", remaining)
                         }
+                        itemAmountText = filled
+                        publishPending(itemLabel, filled, itemCategory)
                     },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                 ) {
@@ -1996,7 +2042,11 @@ private fun BulkSplitBreakdownEditor(
             categories.forEach { cat ->
                 FilterChip(
                     selected = itemCategory.equals(cat, ignoreCase = true),
-                    onClick = { itemCategory = cat },
+                    onClick = {
+                        itemCategory = cat
+                        manualCategorySelected = true
+                        publishPending(itemLabel, itemAmountText, cat)
+                    },
                     label = { Text(cat, maxLines = 1, softWrap = false) }
                 )
             }
@@ -2005,14 +2055,23 @@ private fun BulkSplitBreakdownEditor(
             onClick = {
                 val amt = itemAmountText.trim().replace(",", "").toDoubleOrNull() ?: return@OutlinedButton
                 if (amt > 0.0) {
+                    val resolvedCat = if (!manualCategorySelected) {
+                        val inferred = DayBookParserAndHygiene.inferSheetCategory(itemLabel)
+                        if (inferred.isNotBlank()) {
+                            categories.firstOrNull { it.equals(inferred, ignoreCase = true) } ?: inferred
+                        } else itemCategory
+                    } else itemCategory
                     val newItem = TransactionSplitItem(
-                        label = itemLabel.trim().ifBlank { itemCategory },
-                        category = itemCategory,
+                        label = itemLabel.trim().ifBlank { resolvedCat },
+                        category = resolvedCat,
                         amount = DayBookParserAndHygiene.round2(amt)
                     )
                     onSplitsChange(splits + newItem)
                     itemLabel = ""
                     itemAmountText = ""
+                    itemCategory = defaultItemCat
+                    manualCategorySelected = false
+                    onPendingItemChange(null)
                 }
             },
             modifier = Modifier.fillMaxWidth()
@@ -2038,13 +2097,17 @@ private fun AddTransactionDialog(
     var category by remember { mutableStateOf("Food & Dining") }
     var splitMode by remember { mutableStateOf(false) }
     var splits by remember { mutableStateOf<List<TransactionSplitItem>>(emptyList()) }
+    var pendingSplitItem by remember { mutableStateOf<TransactionSplitItem?>(null) }
     var pushRemote by remember { mutableStateOf(hasAppsScript) }
 
     val quickCategories = remember(availableCategories) {
         availableCategories.ifEmpty { DayBookParserAndHygiene.SHEET_CATEGORIES }
     }
     val parsedTotal = amountText.trim().replace(",", "").toDoubleOrNull() ?: 0.0
-    val allocated = splits.sumOf { it.amount }
+    val combinedSplits = remember(splits, pendingSplitItem) {
+        if (pendingSplitItem != null) splits + pendingSplitItem!! else splits
+    }
+    val allocated = combinedSplits.sumOf { it.amount }
     val overAllocated = isDebit && splitMode && parsedTotal > 0.0 && allocated > parsedTotal + 0.01
 
     AlertDialog(
@@ -2150,7 +2213,8 @@ private fun AddTransactionDialog(
                                 .maxByOrNull { (_, items) -> items.sumOf { it.amount } }
                                 ?.key
                             if (dominant != null) category = dominant
-                        }
+                        },
+                        onPendingItemChange = { pendingSplitItem = it }
                     )
                 }
                 if (hasAppsScript) {
@@ -2168,7 +2232,7 @@ private fun AddTransactionDialog(
                 onClick = {
                     val amt = parsedTotal
                     if (amt > 0.0 && desc.isNotBlank()) {
-                        val effectiveSplits = if (isDebit && splitMode) splits.filter { it.amount > 0.0 } else emptyList()
+                        val effectiveSplits = if (isDebit && splitMode) combinedSplits.filter { it.amount > 0.0 } else emptyList()
                         val dominantCat = effectiveSplits
                             .groupBy { it.category }
                             .maxByOrNull { (_, items) -> items.sumOf { it.amount } }

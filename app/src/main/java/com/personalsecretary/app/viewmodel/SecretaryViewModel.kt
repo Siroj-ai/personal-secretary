@@ -1157,39 +1157,75 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 .groupBy { it.category.ifBlank { "Other" } }
                 .maxByOrNull { (_, list) -> list.sumOf { it.amount } }
                 ?.key
+            val isDebitSheet = existing?.accountType == AccountType.DEBIT
+            val shouldExpandDebitRows = existing != null && isDebitSheet && validSplits.isNotEmpty() && existing.debit > 0.0
             val cleanCat = when {
-                validSplits.isNotEmpty() && existing?.accountType == AccountType.DEBIT -> "Split"
                 newCategory.trim().isNotBlank() &&
-                    !newCategory.equals("Uncategorized", ignoreCase = true) -> newCategory.trim()
+                    !newCategory.equals("Uncategorized", ignoreCase = true) &&
+                    !newCategory.equals("Split", ignoreCase = true) -> newCategory.trim()
                 dominantSplitCat != null -> dominantSplitCat
                 else -> "Uncategorized"
             }
 
-            database.updateTransactionDetails(
-                txId = txId,
-                newDescription = cleanDesc,
-                newCategory = cleanCat,
-                splits = validSplits,
-                txFingerprint = existing?.fingerprintKey()
-            )
+            val expandedCount: Int
+            if (shouldExpandDebitRows && existing != null) {
+                val abbrev = database.loadAbbreviations().ifEmpty { DayBookParserAndHygiene.defaultAbbreviations() }
+                val baseForExpansion = existing.copy(
+                    description = cleanDesc,
+                    normalizedDescription = cleanDesc
+                )
+                val expandedRows = DayBookParserAndHygiene.expandBulkDebitTransaction(
+                    base = baseForExpansion,
+                    splits = validSplits,
+                    fallbackCategory = cleanCat,
+                    abbreviations = abbrev,
+                    idPrefix = txId
+                )
+                expandedCount = expandedRows.size
+                database.replaceTransactionWithExpandedRows(
+                    oldTxId = txId,
+                    oldFingerprint = existing.fingerprintKey(),
+                    expandedRows = expandedRows
+                )
+            } else {
+                expandedCount = 0
+                database.updateTransactionDetails(
+                    txId = txId,
+                    newDescription = cleanDesc,
+                    newCategory = cleanCat,
+                    splits = validSplits,
+                    txFingerprint = existing?.fingerprintKey()
+                )
+            }
             val updated = database.loadTransactions()
             val scriptUrl = _uiState.value.profile.appsScriptUrl
             val shouldSyncRemote = existing != null && scriptUrl.startsWith("https://")
-            val splitSuffix = if (validSplits.isNotEmpty()) " (${validSplits.size} split items)" else ""
+            val splitSuffix = if (expandedCount > 0) {
+                " ($expandedCount itemized rows)"
+            } else if (validSplits.isNotEmpty()) {
+                " (${validSplits.size} split items)"
+            } else ""
             _uiState.update {
                 it.copy(
                     transactions = updated,
                     statusToast = if (shouldSyncRemote) {
-                        "Saved '$cleanCat'$splitSuffix locally — syncing to Google Sheets..."
+                        if (expandedCount > 0) {
+                            "Broken down into $expandedCount rows locally — syncing to Google Sheets..."
+                        } else {
+                            "Saved '$cleanCat'$splitSuffix locally — syncing to Google Sheets..."
+                        }
                     } else {
-                        "Updated entry as '$cleanCat'$splitSuffix."
+                        if (expandedCount > 0) {
+                            "Broken down into $expandedCount itemized rows."
+                        } else {
+                            "Updated entry as '$cleanCat'$splitSuffix."
+                        }
                     }
                 )
             }
             recomputeSnapshot()
 
             if (existing != null && scriptUrl.startsWith("https://")) {
-                val isDebitSheet = existing.accountType == AccountType.DEBIT
                 val sheetName = if (isDebitSheet) "Debit Card" else "Credit Card"
                 val remoteDesc = if (isDebitSheet) {
                     cleanDesc
@@ -1204,12 +1240,23 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     credit = existing.credit,
                     balance = existing.balance,
                     newDescription = remoteDesc,
-                    newCategory = if (isDebitSheet && validSplits.isNotEmpty()) "" else cleanCat,
+                    newCategory = cleanCat,
                     splits = if (isDebitSheet) validSplits else emptyList(),
-                    syncSplits = isDebitSheet
+                    syncSplits = isDebitSheet,
+                    expandRows = shouldExpandDebitRows
                 )
-                res.onSuccess { msg ->
-                    _uiState.update { it.copy(statusToast = "$msg ('$cleanCat'$splitSuffix).") }
+                res.onSuccess { receipt ->
+                    val toast = when {
+                        shouldExpandDebitRows && receipt.expandedRows > 0 ->
+                            "${receipt.message}."
+                        shouldExpandDebitRows ->
+                            "Broken down locally into $expandedCount rows; redeploy your Apps Script Web App to expand rows directly on Debit Card."
+                        else -> "${receipt.message} ('$cleanCat'$splitSuffix)."
+                    }
+                    _uiState.update { it.copy(statusToast = toast) }
+                    if (shouldExpandDebitRows && receipt.expandedRows > 0) {
+                        syncDayBook(silent = true)
+                    }
                 }.onFailure { err ->
                     _uiState.update {
                         it.copy(statusToast = "Saved locally; Sheet sync note: ${err.localizedMessage}")
@@ -1386,13 +1433,17 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 .maxByOrNull { (_, list) -> list.sumOf { it.amount } }
                 ?.key
             val resolvedCat = when {
-                validSplits.isNotEmpty() -> "Split"
-                category.isNotBlank() -> category
-                else -> dominantSplitCat ?: DayBookParserAndHygiene.inferCategory(
-                    normalized,
-                    if (isDebit) amount else 0.0,
-                    if (!isDebit) amount else 0.0
-                )
+                category.isNotBlank() &&
+                    !category.equals("Uncategorized", ignoreCase = true) &&
+                    !category.equals("Split", ignoreCase = true) -> category
+                dominantSplitCat != null -> dominantSplitCat
+                else -> DayBookParserAndHygiene.inferSheetCategory(normalized).ifBlank {
+                    DayBookParserAndHygiene.inferCategory(
+                        normalized,
+                        if (isDebit) amount else 0.0,
+                        if (!isDebit) amount else 0.0
+                    )
+                }
             }
 
             val record = TransactionRecord(
@@ -1408,10 +1459,25 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 category = resolvedCat,
                 splits = validSplits
             )
-            database.appendSingleTransaction(record)
+            val expandedRows = if (isDebit && validSplits.isNotEmpty()) {
+                DayBookParserAndHygiene.expandBulkDebitTransaction(
+                    base = record,
+                    splits = validSplits,
+                    fallbackCategory = resolvedCat,
+                    abbreviations = abbrev,
+                    idPrefix = txId
+                )
+            } else {
+                emptyList()
+            }
+            if (expandedRows.isNotEmpty()) {
+                expandedRows.forEach { database.appendSingleTransaction(it) }
+            } else {
+                database.appendSingleTransaction(record)
+            }
             val updated = database.loadTransactions()
             hygieneCache = hygieneCache.copy(uniqueDebitRows = updated.count { it.accountType == AccountType.DEBIT })
-            val splitMsg = if (validSplits.isNotEmpty()) " (${validSplits.size} split items)" else ""
+            val splitMsg = if (expandedRows.isNotEmpty()) " (${expandedRows.size} itemized rows)" else ""
             val initialToast = remotePreflight.localOnlyMessage ?: "Transaction$splitMsg saved locally."
             _uiState.update { it.copy(transactions = updated, statusToast = initialToast) }
             recomputeSnapshot()
@@ -1425,19 +1491,30 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                     amount = amount,
                     isDebit = isDebit,
                     newBalance = nextBal,
-                    category = if (validSplits.isNotEmpty()) "" else resolvedCat,
+                    category = resolvedCat,
                     requestId = txId,
-                    splits = validSplits
+                    splits = validSplits,
+                    expandRows = expandedRows.isNotEmpty()
                 )
                 res.onSuccess { receipt ->
                     val actualBalance = receipt.balance ?: nextBal
-                    if (actualBalance.isFinite() && kotlin.math.abs(actualBalance - nextBal) >= 0.005) {
+                    if (expandedRows.isEmpty() && actualBalance.isFinite() && kotlin.math.abs(actualBalance - nextBal) >= 0.005) {
                         database.updateTransactionBalance(txId, actualBalance)
                         val refreshedTransactions = database.loadTransactions()
                         _uiState.update { it.copy(transactions = refreshedTransactions) }
                         recomputeSnapshot()
                     }
-                    _uiState.update { it.copy(statusToast = "Saved locally and pushed to Day Book$splitMsg.") }
+                    val toast = when {
+                        expandedRows.isNotEmpty() && receipt.expandedRows > 0 ->
+                            "Added ${receipt.expandedRows} itemized rows to Day Book."
+                        expandedRows.isNotEmpty() ->
+                            "Saved ${expandedRows.size} itemized rows locally; redeploy your Apps Script Web App to expand rows directly on Debit Card."
+                        else -> "Saved locally and pushed to Day Book$splitMsg."
+                    }
+                    _uiState.update { it.copy(statusToast = toast) }
+                    if (expandedRows.isNotEmpty() && receipt.expandedRows > 0) {
+                        syncDayBook(silent = true)
+                    }
                 }.onFailure { err ->
                     _uiState.update {
                         it.copy(statusToast = "Saved locally only; Day Book write failed: ${err.localizedMessage ?: "unknown error"}")

@@ -116,6 +116,13 @@ class MockSheet {
     return this;
   }
 
+  insertRowsAfter(afterPosition, howMany) {
+    assert.equal(lockHeld, true, "Row inserts are protected by LockService");
+    const blanks = Array.from({ length: howMany }, () => []);
+    this.rows.splice(afterPosition, 0, ...blanks);
+    return this;
+  }
+
   hideSheet() {
     this.hidden = true;
     return this;
@@ -147,6 +154,7 @@ const spreadsheet = {
 const context = {
   SpreadsheetApp: {
     getActiveSpreadsheet: () => spreadsheet,
+    flush: () => {},
   },
   LockService: {
     getScriptLock: () => ({
@@ -308,7 +316,98 @@ assert.equal("_ClientRequestIds" in exported.data, false, "Private request log i
 
 const badJson = JSON.parse(context.doPost({ postData: { contents: "{" } }).getContent());
 assert.equal(badJson.ok, false, "Malformed request JSON returns explicit failure");
+
+// Direct Debit Card row-breakdown tests (add_transaction & update_transaction with spill formulas)
+const spillSheet = new MockSheet("Debit Card", [
+  ["Transaction Date", "Description", "Debit", "Credit", "Balance", "Category", "Unique ID", "Category Override"],
+  ["12/24/2026", "Pathao", 82.4, "", 5631.84, "Transportation", "TXN-0001", "Transportation"],
+  ["12/24/2026", "1710017504682", 1675, "", 3956.84, "Split", "TXN-0002", ""],
+  ["12/25/2026", "Future Coffee", 156.84, "", 3800.0, "Food & Dining", "TXN-0003", "Food & Dining"],
+]);
+spillSheet.formulas.set("2:6", "=MAP(A2:A, B2:B, LAMBDA(a, b, a))");
+const splitTab = new MockSheet("Split Items", [
+  ["Unique ID", "Date", "Orig Desc", "Orig Debit", "Item", "Amount", "Category", "Total", "Status"],
+  ["TXN-0002", "", "", "", "Old Item", 1675, "Other", "", ""],
+  ["TXN-0003", "", "", "", "Later Historical Split", 156.84, "Food & Dining", "", ""],
+]);
+sheets.set("Debit Card", spillSheet);
+sheets.set("Split Items", splitTab);
+
+const expandedUpdate = post({
+  action: "update_transaction",
+  sheetName: "Debit Card",
+  dateIso: "2026-12-24",
+  debit: 1675,
+  credit: 0,
+  balance: 3956.84,
+  newDescription: "1710017504682",
+  newCategory: "Other",
+  expandRows: true,
+  splits: [
+    { label: "Khukuri Rum", amount: 1145, category: "Alcohol" },
+    { label: "Chicken Soup", amount: 100, category: "Food & Dining" },
+    { label: "Cigarette", amount: 140, category: "Cigarette" },
+    { label: "Mustang", amount: 290, category: "Alcohol" },
+  ],
+});
+assert.equal(expandedUpdate.ok, true, "update_transaction expands bulk debit directly into Debit Card rows");
+assert.equal(expandedUpdate.expandedRows, 4);
+assert.equal(spillSheet.getLastRow(), 7, "Inserted 3 additional rows directly below row 3");
+assert.equal(spillSheet.read(3, 2), "Khukuri Rum");
+assert.equal(spillSheet.read(3, 5), 4486.84);
+assert.equal(spillSheet.read(3, 8), "Alcohol");
+assert.equal(spillSheet.read(4, 2), "Chicken Soup");
+assert.equal(spillSheet.read(4, 5), 4386.84);
+assert.equal(spillSheet.read(4, 8), "Food & Dining");
+assert.equal(spillSheet.read(5, 2), "Cigarette");
+assert.equal(spillSheet.read(5, 5), 4246.84);
+assert.equal(spillSheet.read(5, 8), "Cigarette");
+assert.equal(spillSheet.read(6, 2), "Mustang");
+assert.equal(spillSheet.read(6, 5), 3956.84);
+assert.equal(spillSheet.read(6, 8), "Alcohol");
+assert.equal(spillSheet.read(7, 2), "Future Coffee", "Subsequent row stays intact");
+assert.equal(spillSheet.read(7, 5), 3800.0, "Subsequent running balance stays untouched");
+assert.equal(splitTab.read(2, 1), "TXN-0006", "Later Split Items TXN ID shifted by +3 after row insert");
+
+const expandedAdd = addTransaction({
+  date: "12/26/2026",
+  description: "Mart Run",
+  debit: 500,
+  credit: null,
+  balance: 3300,
+  category: "Groceries",
+  clientRequestId: "split-add-1",
+  expandRows: true,
+  splits: [
+    { label: "Eggs", amount: 300, category: "Groceries" },
+    { label: "Tea", amount: 120, category: "Food & Dining" },
+  ],
+});
+assert.equal(expandedAdd.ok, true, "add_transaction expands bulk splits plus remainder into Debit Card rows");
+assert.equal(expandedAdd.expandedRows, 3);
+assert.equal(expandedAdd.balance, 3300);
+assert.equal(spillSheet.read(8, 2), "Eggs");
+assert.equal(spillSheet.read(8, 5), 3500);
+assert.equal(spillSheet.read(9, 2), "Tea");
+assert.equal(spillSheet.read(9, 5), 3380);
+assert.equal(spillSheet.read(10, 2), "Mart Run (remainder)");
+assert.equal(spillSheet.read(10, 3), 80);
+assert.equal(spillSheet.read(10, 5), 3300);
+assert.equal(spillSheet.read(10, 8), "Groceries");
+
+const overAllocated = addTransaction({
+  date: "12/26/2026",
+  description: "Invalid Over Split",
+  debit: 100,
+  credit: null,
+  balance: 3200,
+  clientRequestId: "split-over-1",
+  expandRows: true,
+  splits: [{ label: "Too Much", amount: 150, category: "Other" }],
+});
+assert.equal(overAllocated.ok, false, "Over-allocated splits are rejected");
+
 assert.equal(lockAcquisitions, lockReleases, "Every acquired lock is released");
 assert.equal(lockHeld, false);
 
-console.log("Apps Script bridge Node tests passed: formatted and optional numbers, duplicate/idempotency, private log, and lock lifecycle.");
+console.log("Apps Script bridge Node tests passed: formatted and optional numbers, duplicate/idempotency, direct split row breakdown, private log, and lock lifecycle.");
