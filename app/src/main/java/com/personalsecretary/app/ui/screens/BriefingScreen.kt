@@ -126,6 +126,8 @@ fun BriefingScreen(
     onAlertBadgeClick: (() -> Unit)? = null,
     onOpenBalanceGaps: (() -> Unit)? = null,
     onOneShotFinished: () -> Unit = {},
+    resolvedVideoPathOverride: String? = null,
+    activeWardrobeBadge: String = "",
     useFloatingOverlay: Boolean = false
 ) {
     val cur = profile.currencySymbol
@@ -140,7 +142,9 @@ fun BriefingScreen(
         LocalDate.now().format(DateTimeFormatter.ofPattern("EEE, MMM d", Locale.US))
     }
 
-    val resolvedVideoPath = videoSlots[activeVideoSlot.slotKey] ?: videoSlots[SecretaryVideoSlot.IDLE.slotKey]
+    val resolvedVideoPath = resolvedVideoPathOverride
+        ?: videoSlots[activeVideoSlot.slotKey]
+        ?: videoSlots[SecretaryVideoSlot.IDLE.slotKey]
     val stepProgress = if (profile.dailyStepGoal > 0) {
         (snapshot.todaySteps.toFloat() / profile.dailyStepGoal.toFloat()).coerceIn(0f, 1f)
     } else 0f
@@ -292,9 +296,16 @@ fun BriefingScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = engineStatusLabel
-                                            .replace(" (Cloud · Assistant)", " · Cloud AI")
-                                            .replace(" (GPU · Tools)", " · On-Device"),
+                                        text = buildString {
+                                            append(
+                                                engineStatusLabel
+                                                    .replace(" (Cloud · Assistant)", " · Cloud AI")
+                                                    .replace(" (GPU · Tools)", " · On-Device")
+                                            )
+                                            if (activeWardrobeBadge.isNotBlank() && !activeWardrobeBadge.equals("Evening", ignoreCase = true)) {
+                                                append(" · $activeWardrobeBadge")
+                                            }
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextMuted,
                                         maxLines = 1,

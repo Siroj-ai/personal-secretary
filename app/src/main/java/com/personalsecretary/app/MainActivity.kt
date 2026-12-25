@@ -316,6 +316,16 @@ private fun PersonalSecretaryAppRoot(
         }
     }
 
+    val bulkVideoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.bulkImportCompanionVideos(uris)
+        }
+    }
+
+    val resolvedCompanion = uiState.resolvedCompanionVideo
+
     Scaffold(
         containerColor = ObsidianBg
     ) { innerPadding ->
@@ -379,6 +389,11 @@ private fun PersonalSecretaryAppRoot(
                     },
                     onRemoveFlowVideo = { viewModel.removeGoogleFlowVideo(it) },
                     onPreviewFlowVideo = { viewModel.previewCompanionSlot(it) },
+                    onBulkImportCompanionVideos = {
+                        bulkVideoPickerLauncher.launch(arrayOf("video/mp4", "video/*"))
+                    },
+                    onScanCompanionVideosFolder = { viewModel.scanCompanionVideosFolder() },
+                    onSelectWardrobeMode = { viewModel.setCompanionWardrobeMode(it) },
                     onDownloadKokoroVoice = { viewModel.downloadKokoroVoiceModel() },
                     onScanKokoroVoice = { viewModel.scanForKokoroVoiceModel() },
                     onTestClaraVoice = { viewModel.testClaraVoice() },
@@ -440,6 +455,8 @@ private fun PersonalSecretaryAppRoot(
                     onAlertBadgeClick = handleActiveAlertClick,
                     onOpenBalanceGaps = { showBalanceGapsDialog = true },
                     onOneShotFinished = { viewModel.clearCompanionReaction() },
+                    resolvedVideoPathOverride = resolvedCompanion.filePath,
+                    activeWardrobeBadge = resolvedCompanion.wardrobeBadge,
                     useFloatingOverlay = false
                 )
 
@@ -548,6 +565,7 @@ private fun PersonalSecretaryAppRoot(
                     onOpenSearch = { showOmniSearch = true },
                     onOpenBrainSetup = { openSettings(SettingsSubTab.AI_VOICE) },
                     onAlertBadgeClick = handleActiveAlertClick,
+                    resolvedVideoPathOverride = resolvedCompanion.filePath,
                     useFloatingOverlay = false
                 )
 
@@ -657,7 +675,8 @@ private fun PersonalSecretaryAppRoot(
 
             // Floating Obsidian Aurora Companion Overlay on Work, Money, and Life tabs
             // (Home and Companion host dedicated unobstructed Hero stages so ExoPlayers never collide)
-            val resolvedOverlayVideoPath = uiState.videoSlots[uiState.activeVideoSlot.slotKey]
+            val resolvedOverlayVideoPath = resolvedCompanion.filePath
+                ?: uiState.videoSlots[uiState.activeVideoSlot.slotKey]
                 ?: uiState.videoSlots[SecretaryVideoSlot.IDLE.slotKey]
             val showFloatingCompanion = !showSettings &&
                 currentTab != DockTab.HOME &&

@@ -96,6 +96,7 @@ fun AdvisorScreen(
     onOpenSearch: () -> Unit = {},
     onOpenBrainSetup: () -> Unit,
     onAlertBadgeClick: (() -> Unit)? = null,
+    resolvedVideoPathOverride: String? = null,
     useFloatingOverlay: Boolean = false
 ) {
     var draft by remember { mutableStateOf("") }
@@ -136,7 +137,9 @@ fun AdvisorScreen(
         }
     }
 
-    val resolvedVideoPath = videoSlots[activeVideoSlot.slotKey] ?: videoSlots[SecretaryVideoSlot.IDLE.slotKey]
+    val resolvedVideoPath = resolvedVideoPathOverride
+        ?: videoSlots[activeVideoSlot.slotKey]
+        ?: videoSlots[SecretaryVideoSlot.IDLE.slotKey]
 
     Column(
         modifier = Modifier

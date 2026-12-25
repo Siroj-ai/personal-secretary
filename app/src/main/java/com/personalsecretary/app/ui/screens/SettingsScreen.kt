@@ -68,6 +68,8 @@ import com.personalsecretary.app.ai.OpenAiCompatibleAdvisorClient
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.media.ChromaKeyConfig
+import com.personalsecretary.app.media.CompanionWardrobe
+import com.personalsecretary.app.media.CompanionWardrobeEngine
 import com.personalsecretary.app.ui.FileUiMetadata
 import com.personalsecretary.app.ui.VoiceSpeedEdit
 import com.personalsecretary.app.ui.components.AuroraPillSegmentBar
@@ -138,6 +140,9 @@ fun SettingsScreen(
     onPickFlowVideo: (SecretaryVideoSlot) -> Unit,
     onRemoveFlowVideo: (SecretaryVideoSlot) -> Unit,
     onPreviewFlowVideo: (SecretaryVideoSlot) -> Unit = {},
+    onBulkImportCompanionVideos: () -> Unit = {},
+    onScanCompanionVideosFolder: () -> Unit = {},
+    onSelectWardrobeMode: (String) -> Unit = {},
     onDownloadKokoroVoice: () -> Unit,
     onScanKokoroVoice: () -> Unit,
     onTestClaraVoice: () -> Unit,
@@ -931,8 +936,100 @@ fun SettingsScreen(
                                 )
                             }
 
+                            Spacer(Modifier.height(12.dp))
+                            HorizontalDivider(color = CardBorder.copy(alpha = 0.65f))
                             Spacer(Modifier.height(10.dp))
-                            Text("Google Flow Video Slots (9:16 Green-Screen MP4)", style = MaterialTheme.typography.labelMedium, color = AccentGold)
+
+                            // Living Wardrobe & 50-Scenario Auto-Import Studio
+                            val loadedScenarioCount = remember(videoSlots) {
+                                CompanionWardrobeEngine.countLoadedScenarios(videoSlots)
+                            }
+                            val wardrobeCounts = remember(videoSlots) {
+                                CompanionWardrobeEngine.wardrobeClipCounts(videoSlots)
+                            }
+                            val activeWardrobePref = remember(profile.companionWardrobeMode) {
+                                CompanionWardrobe.fromKey(profile.companionWardrobeMode)
+                            }
+                            val todayFestival = remember {
+                                CompanionWardrobeEngine.detectFestival(java.time.LocalDate.now())
+                            }
+                            Text(
+                                text = "Living Wardrobe & 50-Scenario Studio ($loadedScenarioCount/50 loaded)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AccentGold
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = buildString {
+                                    append("Auto switches outfits by time of day (Morning/Work/Evening/Night), OnePlus Music mood, Saturday Trends & Nepal festivals")
+                                    if (todayFestival != null) append(" · Today: ${todayFestival.label}!")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                CompanionWardrobe.entries.forEach { w ->
+                                    val count = wardrobeCounts[w] ?: 0
+                                    val isSelected = activeWardrobePref == w
+                                    FilterChip(
+                                        selected = isSelected,
+                                        onClick = { onSelectWardrobeMode(w.key) },
+                                        label = {
+                                            Text(
+                                                text = if (w == CompanionWardrobe.AUTO) {
+                                                    "Auto ($count)"
+                                                } else if (count > 0) {
+                                                    "${w.shortBadge} ($count)"
+                                                } else {
+                                                    w.shortBadge
+                                                },
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = AccentGold.copy(alpha = 0.24f),
+                                            selectedLabelColor = AccentGold
+                                        )
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onBulkImportCompanionVideos,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Bulk Import (Multi)", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                }
+                                OutlinedButton(
+                                    onClick = onScanCompanionVideosFolder,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Scan Folder", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+
+                            Spacer(Modifier.height(12.dp))
+                            Text("Core Google Flow Video Slots (9:16 Green-Screen MP4)", style = MaterialTheme.typography.labelMedium, color = AccentGold)
                             Spacer(Modifier.height(8.dp))
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 SecretaryVideoSlot.entries.forEach { slot ->

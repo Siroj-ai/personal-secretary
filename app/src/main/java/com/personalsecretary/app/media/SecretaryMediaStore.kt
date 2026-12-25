@@ -29,16 +29,19 @@ class SecretaryMediaStore(private val context: Context) {
      * so playback remains reliable even if the gallery/download copy is moved.
      */
     suspend fun importGoogleFlowVideo(slot: SecretaryVideoSlot, sourceUri: Uri): Result<String> =
+        importVideoByKey(slot.slotKey, sourceUri).map { it.second }
+
+    suspend fun importVideoByKey(slotKey: String, sourceUri: Uri): Result<Pair<String, String>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val maxBytes = 250L * 1024L * 1024L // 250 MB safety cap for executive loops
-                val displayName = queryDisplayName(sourceUri) ?: "${slot.slotKey}.mp4"
+                val displayName = queryDisplayName(sourceUri) ?: "$slotKey.mp4"
                 val declaredSize = queryFileSize(sourceUri)
                 if (declaredSize != null && declaredSize > maxBytes) {
                     throw IllegalArgumentException("Video exceeds 250 MB limit ($displayName). Please trim your Google Flow clip.")
                 }
 
-                val targetFile = File(videoDir, uniqueVideoFileName(slot.slotKey))
+                val targetFile = File(videoDir, uniqueVideoFileName(slotKey))
                 val tmpFile = File(videoDir, "${targetFile.name}.tmp")
                 val input = context.contentResolver.openInputStream(sourceUri)
                     ?: throw IllegalStateException("Could not open selected video file.")
@@ -52,9 +55,65 @@ class SecretaryMediaStore(private val context: Context) {
                     tooLargeMessage = { "Video exceeds 250 MB safety limit." },
                     tooSmallMessage = { "Selected video appears empty or unreadable." }
                 )
+                displayName to targetFile.absolutePath
+            }
+        }
+
+    suspend fun importLocalVideoFileByKey(slotKey: String, sourceFile: File): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val maxBytes = 250L * 1024L * 1024L
+                require(sourceFile.exists() && sourceFile.isFile && sourceFile.canRead()) {
+                    "Cannot read ${sourceFile.name}"
+                }
+                if (sourceFile.length() > maxBytes) {
+                    throw IllegalArgumentException("${sourceFile.name} exceeds 250 MB limit.")
+                }
+                val targetFile = File(videoDir, uniqueVideoFileName(slotKey))
+                val tmpFile = File(videoDir, "${targetFile.name}.tmp")
+                sourceFile.inputStream().use { input ->
+                    copyStreamAtomically(
+                        input = input,
+                        tempFile = tmpFile,
+                        targetFile = targetFile,
+                        maxBytes = maxBytes,
+                        minimumBytes = 1024L,
+                        tooLargeMessage = { "${sourceFile.name} exceeds 250 MB limit." },
+                        tooSmallMessage = { "${sourceFile.name} appears empty or unreadable." }
+                    )
+                }
                 targetFile.absolutePath
             }
         }
+
+    fun queryVideoDisplayName(uri: Uri): String? = queryDisplayName(uri)
+
+    fun scanCompanionVideoDirectories(): List<File> {
+        val dirs = listOf(
+            File("/sdcard/Download/DigitalCompanionVideos"),
+            File("/sdcard/Downloads/DigitalCompanionVideos"),
+            File("/sdcard/Movies/DigitalCompanion"),
+            File("/sdcard/DCIM/DigitalCompanion"),
+            File("/sdcard/Download")
+        )
+        val found = mutableListOf<File>()
+        for (dir in dirs) {
+            if (!dir.exists() || !dir.isDirectory || !dir.canRead()) continue
+            runCatching {
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.canRead() && f.name.endsWith(".mp4", ignoreCase = true) && f.length() > 1024L) {
+                        if (dir.name.equals("Download", ignoreCase = true)) {
+                            val low = f.name.lowercase(java.util.Locale.US)
+                            if (low.startsWith("dc_") || low.startsWith("companion_")) found += f
+                        } else {
+                            found += f
+                        }
+                    }
+                }
+            }
+        }
+        return found.distinctBy { it.name.lowercase(java.util.Locale.US) }.sortedBy { it.name }
+    }
 
     suspend fun deleteSlotVideo(path: String?) = withMediaIo {
         deleteOwnedVideoFile(path, videoDir)

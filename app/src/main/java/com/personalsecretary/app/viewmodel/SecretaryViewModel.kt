@@ -67,6 +67,9 @@ import com.personalsecretary.app.mail.ImapEmailSyncClient
 import com.personalsecretary.app.mail.WhatsAppMessageParser
 import com.personalsecretary.app.mail.WhatsAppNotificationEvents
 import com.personalsecretary.app.market.NepalMarketClient
+import com.personalsecretary.app.media.CompanionWardrobe
+import com.personalsecretary.app.media.CompanionWardrobeEngine
+import com.personalsecretary.app.media.ResolvedCompanionVideo
 import com.personalsecretary.app.media.SecretaryMediaStore
 import com.personalsecretary.app.music.MusicListeningEvents
 import com.personalsecretary.app.music.NowPlayingMusicState
@@ -101,6 +104,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.text.SimpleDateFormat
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Date
@@ -141,6 +145,8 @@ data class SecretaryUiState(
     val voiceState: VoiceEngineState = VoiceEngineState(),
     val videoSlots: Map<String, String> = emptyMap(),
     val transientVideoSlot: SecretaryVideoSlot? = null,
+    val transientContextTag: String? = null,
+    val idleRotationTick: Int = 0,
     val detectedModels: List<File> = emptyList(),
     val modelImportProgress: String? = null,
     val otaState: OtaUpdateState = OtaUpdateState(),
@@ -173,11 +179,36 @@ data class SecretaryUiState(
             voiceState.isSpeaking -> SecretaryVideoSlot.SPEAKING
             isThinkingChat || isGeneratingBriefing -> SecretaryVideoSlot.THINKING
             isGeneratingChat && streamingReply.isNotEmpty() -> SecretaryVideoSlot.SPEAKING
-            transientVideoSlot != null &&
-                videoSlots.containsKey(transientVideoSlot.slotKey) -> transientVideoSlot
-            activeAlertReason != null &&
-                videoSlots.containsKey(SecretaryVideoSlot.ALERT.slotKey) -> SecretaryVideoSlot.ALERT
+            transientVideoSlot != null && hasVideoForSlot(transientVideoSlot, transientContextTag) -> transientVideoSlot
+            activeAlertReason != null && hasVideoForSlot(SecretaryVideoSlot.ALERT, null) -> SecretaryVideoSlot.ALERT
             else -> SecretaryVideoSlot.IDLE
+        }
+
+    private fun hasVideoForSlot(slot: SecretaryVideoSlot, contextTag: String?): Boolean {
+        if (videoSlots.containsKey(slot.slotKey)) return true
+        return CompanionWardrobeEngine.SCENARIOS.any { spec ->
+            (spec.baseSlot == slot || (contextTag != null && contextTag in spec.contextTags)) &&
+                videoSlots.containsKey(spec.key)
+        }
+    }
+
+    val resolvedCompanionVideo: ResolvedCompanionVideo
+        get() {
+            val now = LocalDateTime.now()
+            val ctxTag = CompanionWardrobeEngine.inferLiveContextTag(
+                snapshot = snapshot,
+                now = now,
+                transientContextTag = transientContextTag
+            )
+            return CompanionWardrobeEngine.selectBestVideoClip(
+                videoSlots = videoSlots,
+                activeSlot = activeVideoSlot,
+                wardrobeMode = profile.companionWardrobeMode,
+                contextTag = ctxTag,
+                now = now,
+                rotationTick = idleRotationTick,
+                validateExists = true
+            )
         }
 
     val activeAdvisorStatusLabel: String
@@ -284,6 +315,19 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             MusicListeningEvents.nowPlaying.collect { np ->
                 nowPlayingMusicCache = np
                 recomputeSnapshot()
+            }
+        }
+        // Gentle 35s idle-variation rotation ticker so multi-clip idle wardrobes feel natural
+        viewModelScope.launch {
+            while (true) {
+                delay(35_000L)
+                _uiState.update { cur ->
+                    if (cur.videoSlots.size > 5 && cur.activeVideoSlot == SecretaryVideoSlot.IDLE) {
+                        cur.copy(idleRotationTick = cur.idleRotationTick + 1)
+                    } else {
+                        cur
+                    }
+                }
             }
         }
         // Auto-clear transient status banner after 4s so it doesn't stay stuck across tabs
@@ -1168,7 +1212,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             val expandedCount: Int
-            if (shouldExpandDebitRows && existing != null) {
+            if (shouldExpandDebitRows) {
                 val abbrev = database.loadAbbreviations().ifEmpty { DayBookParserAndHygiene.defaultAbbreviations() }
                 val baseForExpansion = existing.copy(
                     description = cleanDesc,
@@ -1734,14 +1778,21 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun triggerCompanionReaction(slot: SecretaryVideoSlot, durationMillis: Long = 7_500L) {
-        if (!_uiState.value.videoSlots.containsKey(slot.slotKey)) return
+    fun triggerCompanionReaction(
+        slot: SecretaryVideoSlot,
+        durationMillis: Long = 7_500L,
+        contextTag: String? = null
+    ) {
+        val currentSlots = _uiState.value.videoSlots
+        if (currentSlots.isEmpty()) return
         companionReactionJob?.cancel()
-        _uiState.update { it.copy(transientVideoSlot = slot) }
+        _uiState.update { it.copy(transientVideoSlot = slot, transientContextTag = contextTag) }
         companionReactionJob = viewModelScope.launch {
             delay(durationMillis)
             _uiState.update { cur ->
-                if (cur.transientVideoSlot == slot) cur.copy(transientVideoSlot = null) else cur
+                if (cur.transientVideoSlot == slot && cur.transientContextTag == contextTag) {
+                    cur.copy(transientVideoSlot = null, transientContextTag = null)
+                } else cur
             }
         }
     }
@@ -1749,7 +1800,112 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearCompanionReaction() {
         companionReactionJob?.cancel()
         companionReactionJob = null
-        _uiState.update { it.copy(transientVideoSlot = null) }
+        _uiState.update { it.copy(transientVideoSlot = null, transientContextTag = null) }
+    }
+
+    fun bulkImportCompanionVideos(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(statusToast = "Importing ${uris.size} companion video(s)...") }
+            val currentSlots = _uiState.value.videoSlots.toMutableMap()
+            val newEntries = LinkedHashMap<String, String>()
+            var skipped = 0
+            for (uri in uris) {
+                val displayName = mediaStore.queryVideoDisplayName(uri) ?: ""
+                val matchedKey = CompanionWardrobeEngine.matchFilenameToScenarioKey(displayName)
+                if (matchedKey == null) {
+                    skipped++
+                    continue
+                }
+                val previous = currentSlots[matchedKey]
+                val imported = mediaStore.importVideoByKey(matchedKey, uri).getOrNull()
+                if (imported != null) {
+                    newEntries[matchedKey] = imported.second
+                    if (previous != null && previous != imported.second) {
+                        mediaStore.deleteSlotVideo(previous)
+                    }
+                    // Also populate core celebrating slot if importing dc_evening_celebrate
+                    if (matchedKey == "dc_evening_celebrate" && !currentSlots.containsKey(SecretaryVideoSlot.CELEBRATING.slotKey)) {
+                        newEntries[SecretaryVideoSlot.CELEBRATING.slotKey] = imported.second
+                    }
+                } else {
+                    skipped++
+                }
+            }
+            if (newEntries.isNotEmpty()) {
+                database.saveVideoSlotsMap(newEntries)
+                val merged = database.loadVideoSlots()
+                val totalLoaded = CompanionWardrobeEngine.countLoadedScenarios(merged)
+                _uiState.update {
+                    it.copy(
+                        videoSlots = merged,
+                        statusToast = "Auto-mapped ${newEntries.size} clip(s) ($totalLoaded/50 scenarios active)." +
+                            if (skipped > 0) " $skipped unmatched." else ""
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(statusToast = "No filenames matched scenario names (e.g. dc_fest_xmas_greeting.mp4, dc_night_idle.mp4).")
+                }
+            }
+        }
+    }
+
+    fun scanCompanionVideosFolder() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(statusToast = "Scanning DigitalCompanionVideos folder...") }
+            val files = withContext(Dispatchers.IO) { mediaStore.scanCompanionVideoDirectories() }
+            if (files.isEmpty()) {
+                _uiState.update {
+                    it.copy(statusToast = "No dc_*.mp4 files readable in /Download/DigitalCompanionVideos. Use Bulk Import (Multi) instead.")
+                }
+                return@launch
+            }
+            val currentSlots = _uiState.value.videoSlots.toMutableMap()
+            val newEntries = LinkedHashMap<String, String>()
+            for (file in files) {
+                val matchedKey = CompanionWardrobeEngine.matchFilenameToScenarioKey(file.name) ?: continue
+                val previous = currentSlots[matchedKey]
+                val savedPath = mediaStore.importLocalVideoFileByKey(matchedKey, file).getOrNull() ?: continue
+                newEntries[matchedKey] = savedPath
+                if (previous != null && previous != savedPath) {
+                    mediaStore.deleteSlotVideo(previous)
+                }
+                if (matchedKey == "dc_evening_celebrate" && !currentSlots.containsKey(SecretaryVideoSlot.CELEBRATING.slotKey)) {
+                    newEntries[SecretaryVideoSlot.CELEBRATING.slotKey] = savedPath
+                }
+            }
+            if (newEntries.isNotEmpty()) {
+                database.saveVideoSlotsMap(newEntries)
+                val merged = database.loadVideoSlots()
+                val totalLoaded = CompanionWardrobeEngine.countLoadedScenarios(merged)
+                _uiState.update {
+                    it.copy(
+                        videoSlots = merged,
+                        statusToast = "Auto-imported ${newEntries.size} clip(s) from folder ($totalLoaded/50 scenarios active)!"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(statusToast = "Found ${files.size} MP4(s) but none matched dc_* or companion_* scenario names.")
+                }
+            }
+        }
+    }
+
+    fun setCompanionWardrobeMode(mode: String) {
+        val normalized = CompanionWardrobe.fromKey(mode)
+        updateProfile(_uiState.value.profile.copy(companionWardrobeMode = normalized.key))
+        _uiState.update {
+            it.copy(
+                idleRotationTick = it.idleRotationTick + 1,
+                statusToast = if (normalized == CompanionWardrobe.AUTO) {
+                    "Wardrobe set to Auto (festivals, time of day, music & trends)."
+                } else {
+                    "Switched companion wardrobe to ${normalized.label}."
+                }
+            )
+        }
     }
 
     fun setCompanionOverlaySide(anchorRight: Boolean) {
@@ -1830,6 +1986,12 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
             )
             res.onSuccess { msg ->
                 _uiState.update { it.copy(statusToast = msg) }
+                when (action.trim().lowercase(Locale.US)) {
+                    "toggle_favorite", "favorite", "like" ->
+                        triggerCompanionReaction(SecretaryVideoSlot.CELEBRATING, contextTag = "music_favorite")
+                    "set_sleep_timer", "sleep_timer" ->
+                        triggerCompanionReaction(SecretaryVideoSlot.GREETING, contextTag = "goodnight")
+                }
                 delay(650L)
                 syncOnePlusMusic(silent = true)
             }.onFailure { err ->

@@ -371,6 +371,7 @@ data class SecretaryProfile(
     val chromaKeySensitivity: Float = 0.28f,
     val chromaKeySmoothness: Float = 0.14f,
     val chromaKeyDespill: Float = 0.85f,
+    val companionWardrobeMode: String = "auto",
     val githubRepo: String = "Siroj-ai/personal-secretary",
     val githubToken: String = "",
     val autoCheckUpdates: Boolean = true,

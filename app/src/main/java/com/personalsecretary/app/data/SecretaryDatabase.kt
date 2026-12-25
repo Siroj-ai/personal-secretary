@@ -315,6 +315,15 @@ class SecretaryDatabase(context: Context) : SQLiteOpenHelper(
         putKv(KEY_VIDEO_SLOTS, json.encodeToString(current))
     }
 
+    suspend fun saveVideoSlotsMap(updates: Map<String, String>) = withContext(Dispatchers.IO) {
+        if (updates.isEmpty()) return@withContext
+        val current = loadVideoSlots().toMutableMap()
+        updates.forEach { (k, v) ->
+            if (v.isBlank()) current.remove(k) else current[k] = v
+        }
+        putKv(KEY_VIDEO_SLOTS, json.encodeToString(current))
+    }
+
     suspend fun loadVideoSlots(): Map<String, String> = withContext(Dispatchers.IO) {
         val raw = getKv(KEY_VIDEO_SLOTS) ?: return@withContext emptyMap()
         runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
