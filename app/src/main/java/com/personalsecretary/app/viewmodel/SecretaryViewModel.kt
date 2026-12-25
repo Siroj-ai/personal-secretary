@@ -1743,6 +1743,26 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun controlOnePlusMusicUi(action: String, query: String? = null, sleepMinutes: Int? = null) {
+        viewModelScope.launch {
+            val res = OnePlusMusicBridge.controlOnePlusMusic(
+                context = getApplication(),
+                action = action,
+                query = query,
+                sleepMinutes = sleepMinutes
+            )
+            res.onSuccess { msg ->
+                _uiState.update { it.copy(statusToast = msg) }
+                delay(650L)
+                syncOnePlusMusic(silent = true)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(statusToast = err.localizedMessage ?: "Could not reach OnePlus Music beta.")
+                }
+            }
+        }
+    }
+
     fun testGeminiCloudConnection(apiKeyOverride: String? = null, modelOverride: String? = null) {
         if (_uiState.value.isTestingGeminiKey) return
         val st = _uiState.value

@@ -16,15 +16,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
 import androidx.compose.material.icons.automirrored.filled.EventNote
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -49,6 +52,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -61,14 +66,19 @@ import com.personalsecretary.app.data.ProactiveSuggestionType
 import com.personalsecretary.app.data.SecretaryProfile
 import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.media.ChromaKeyConfig
+import com.personalsecretary.app.media.ChromaKeyExoVideoPlayer
 import com.personalsecretary.app.media.SecretaryPresenceBanner
+import com.personalsecretary.app.ui.components.AuroraHubTopBar
+import com.personalsecretary.app.ui.components.BentoMetricTile
 import com.personalsecretary.app.ui.components.ExecutiveCard
 import com.personalsecretary.app.ui.components.InsightCard
 import com.personalsecretary.app.ui.components.ProgressRing
 import com.personalsecretary.app.ui.components.SectionHeader
 import com.personalsecretary.app.ui.components.formatExecutiveMarkdown
 import com.personalsecretary.app.ui.theme.AccentGold
+import com.personalsecretary.app.ui.theme.AuroraSapphire
 import com.personalsecretary.app.ui.theme.CardBorder
+import com.personalsecretary.app.ui.theme.CardSurface
 import com.personalsecretary.app.ui.theme.CardSurfaceElevated
 import com.personalsecretary.app.ui.theme.CoralAccent
 import com.personalsecretary.app.ui.theme.EmeraldAccent
@@ -78,7 +88,10 @@ import com.personalsecretary.app.ui.theme.TextMuted
 import com.personalsecretary.app.ui.theme.TextPrimary
 import com.personalsecretary.app.ui.theme.TextSecondary
 import com.personalsecretary.app.ui.theme.VioletAccent
+import java.io.File
+import java.time.LocalDate
 import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Composable
@@ -96,6 +109,7 @@ fun BriefingScreen(
     availableOtaVersion: String?,
     onOpenOtaSetup: () -> Unit,
     onOpenSettings: () -> Unit = onOpenOtaSetup,
+    onOpenSearch: () -> Unit = {},
     onGenerateBriefing: () -> Unit,
     onSpeakBriefing: (String) -> Unit,
     onStopSpeaking: () -> Unit,
@@ -105,11 +119,13 @@ fun BriefingScreen(
     onOpenSchedule: () -> Unit,
     onOpenFinances: () -> Unit,
     onOpenPhysical: () -> Unit,
+    onOpenMusic: () -> Unit = onOpenPhysical,
     onAcceptSuggestion: (ProactiveSuggestion) -> Unit = {},
     onDismissSuggestion: (String) -> Unit = {},
     onSaveWeeklyProfileToMemory: () -> Unit = {},
     onAlertBadgeClick: (() -> Unit)? = null,
     onOpenBalanceGaps: (() -> Unit)? = null,
+    onOneShotFinished: () -> Unit = {},
     useFloatingOverlay: Boolean = false
 ) {
     val cur = profile.currencySymbol
@@ -120,6 +136,9 @@ fun BriefingScreen(
         hour < 17 -> "Good afternoon"
         else -> "Good evening"
     }
+    val dateLabel = remember {
+        LocalDate.now().format(DateTimeFormatter.ofPattern("EEE, MMM d", Locale.US))
+    }
 
     val resolvedVideoPath = videoSlots[activeVideoSlot.slotKey] ?: videoSlots[SecretaryVideoSlot.IDLE.slotKey]
     val stepProgress = if (profile.dailyStepGoal > 0) {
@@ -129,79 +148,46 @@ fun BriefingScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Header row
+        // 1. Clean Obsidian Aurora Top Bar (Untruncated Greeting + Sync + Search + Settings)
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                    Text(
-                        text = "$greeting, ${profile.userName}",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Finances · Work · Health & Habits",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onRefreshAll,
-                        enabled = !isSyncingAll,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+            AuroraHubTopBar(
+                title = "Hi, ${profile.userName.ifBlank { "there" }}",
+                subtitle = "$greeting · $dateLabel",
+                hasUpdateBadge = !availableOtaVersion.isNullOrBlank(),
+                onOpenSearch = onOpenSearch,
+                onOpenSettings = onOpenSettings,
+                extraAction = {
+                    Surface(
+                        onClick = { if (!isSyncingAll) onRefreshAll() },
+                        shape = CircleShape,
+                        color = CardSurface,
+                        border = BorderStroke(0.75.dp, CardBorder.copy(alpha = 0.7f)),
+                        modifier = Modifier.size(38.dp)
                     ) {
-                        if (isSyncingAll) {
-                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = AccentGold)
-                        } else {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        }
-                        Spacer(Modifier.width(5.dp))
-                        Text("Sync", maxLines = 1, softWrap = false)
-                    }
-                    Box {
-                        IconButton(onClick = onOpenSettings) {
-                            Icon(
-                                imageVector = Icons.Default.Settings,
-                                contentDescription = "Open Settings",
-                                tint = if (!availableOtaVersion.isNullOrBlank()) AccentGold else TextSecondary
-                            )
-                        }
-                        if (!availableOtaVersion.isNullOrBlank()) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(top = 8.dp, end = 8.dp)
-                                    .size(8.dp)
-                                    .background(AccentGold, CircleShape)
-                            )
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isSyncingAll) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = AccentGold)
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = "Sync all", tint = AccentGold, modifier = Modifier.size(19.dp))
+                            }
                         }
                     }
+                    Spacer(Modifier.width(6.dp))
                 }
-            }
+            )
         }
 
-        // OTA Update Available Banner
+        // 2. OTA Update Available Banner
         if (!availableOtaVersion.isNullOrBlank()) {
             item {
                 Surface(
                     onClick = onOpenOtaSetup,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(16.dp),
                     color = CardSurfaceElevated,
-                    border = BorderStroke(1.dp, AccentGold),
+                    border = BorderStroke(0.85.dp, AccentGold.copy(alpha = 0.7f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -227,149 +213,349 @@ fun BriefingScreen(
             }
         }
 
-        // Inline Companion Presence Banner (shown when floating overlay is off or no clip is assigned yet)
-        if (profile.showVideoPresence && (!useFloatingOverlay || resolvedVideoPath == null)) {
+        // 3. Dedicated Unobstructed Hero Digital Companion Stage (Zero Card Overlap!)
+        if (profile.showVideoPresence) {
             item {
-                SecretaryPresenceBanner(
-                    secretaryName = profile.secretaryName,
-                    activeSlot = activeVideoSlot,
-                    videoPath = resolvedVideoPath,
-                    statusBadge = when {
-                        isSpeakingVoice -> "Speaking Live"
-                        activeVideoSlot == SecretaryVideoSlot.THINKING -> "Thinking..."
-                        activeVideoSlot == SecretaryVideoSlot.GREETING -> "Welcome!"
-                        activeVideoSlot == SecretaryVideoSlot.CELEBRATING -> "Nice Win!"
-                        activeVideoSlot == SecretaryVideoSlot.ALERT -> activeAlertReason ?: "Companion Alert"
-                        else -> engineStatusLabel
-                    },
-                    isMuted = profile.videoMuted,
-                    onToggleMute = onToggleMute,
-                    onStatusBadgeClick = if (activeVideoSlot == SecretaryVideoSlot.ALERT) onAlertBadgeClick else null,
-                    chromaKeyConfig = ChromaKeyConfig.fromProfile(profile),
-                    height = 196.dp
-                )
+                val videoFile = remember(resolvedVideoPath) {
+                    resolvedVideoPath?.let(::File)?.takeIf { it.exists() && it.length() > 1024L }
+                }
+                val chromaConfig = remember(
+                    profile.companionGreenScreenEnabled,
+                    profile.chromaKeyHex,
+                    profile.chromaKeySensitivity,
+                    profile.chromaKeySmoothness,
+                    profile.chromaKeyDespill
+                ) { ChromaKeyConfig.fromProfile(profile) }
+
+                val moodColor = when (activeVideoSlot) {
+                    SecretaryVideoSlot.SPEAKING, SecretaryVideoSlot.CELEBRATING -> EmeraldAccent
+                    SecretaryVideoSlot.ALERT -> CoralAccent
+                    SecretaryVideoSlot.GREETING -> SkyAccent
+                    else -> AccentGold
+                }
+                val isOneShot = activeVideoSlot == SecretaryVideoSlot.GREETING || activeVideoSlot == SecretaryVideoSlot.CELEBRATING
+                val statusText = when {
+                    isSpeakingVoice -> "Speaking Live"
+                    activeVideoSlot == SecretaryVideoSlot.THINKING -> "Analyzing..."
+                    activeVideoSlot == SecretaryVideoSlot.GREETING -> "Welcome Back!"
+                    activeVideoSlot == SecretaryVideoSlot.CELEBRATING -> "Great Win!"
+                    activeVideoSlot == SecretaryVideoSlot.ALERT -> activeAlertReason ?: "Attention Needed"
+                    else -> "All Systems Ready"
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = CardSurface,
+                    border = BorderStroke(
+                        width = 0.85.dp,
+                        brush = Brush.linearGradient(
+                            listOf(
+                                AccentGold.copy(alpha = 0.45f),
+                                AuroraSapphire.copy(alpha = 0.35f),
+                                CardBorder.copy(alpha = 0.6f)
+                            )
+                        )
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(238.dp)
+                            .background(
+                                Brush.radialGradient(
+                                    colors = listOf(
+                                        moodColor.copy(alpha = 0.16f),
+                                        AuroraSapphire.copy(alpha = 0.10f),
+                                        Color.Transparent
+                                    )
+                                )
+                            )
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.Bottom
+                        ) {
+                            // Left Column: Companion Identity, Live Status Pill, Now Playing, Quick Actions
+                            Column(
+                                modifier = Modifier
+                                    .weight(1.18f)
+                                    .padding(start = 16.dp, top = 16.dp, bottom = 16.dp, end = 6.dp),
+                                verticalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = profile.secretaryName,
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        color = TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = engineStatusLabel
+                                            .replace(" (Cloud · Assistant)", " · Cloud AI")
+                                            .replace(" (GPU · Tools)", " · On-Device"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+
+                                    // Live clickable status / alert pill
+                                    Surface(
+                                        onClick = {
+                                            if (activeVideoSlot == SecretaryVideoSlot.ALERT && onAlertBadgeClick != null) {
+                                                onAlertBadgeClick()
+                                            } else {
+                                                onOpenAdvisor(null)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(50),
+                                        color = ObsidianBg.copy(alpha = 0.72f),
+                                        border = BorderStroke(0.75.dp, moodColor.copy(alpha = 0.65f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(moodColor)
+                                            )
+                                            Text(
+                                                text = statusText,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextPrimary,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+
+                                    // Compact live OnePlus Music pill if playing
+                                    if (snapshot.musicTaste.nowPlayingTitle.isNotBlank()) {
+                                        Surface(
+                                            onClick = onOpenMusic,
+                                            shape = RoundedCornerShape(50),
+                                            color = VioletAccent.copy(alpha = 0.14f),
+                                            border = BorderStroke(0.75.dp, VioletAccent.copy(alpha = 0.4f))
+                                        ) {
+                                            Text(
+                                                text = "♪ ${snapshot.musicTaste.nowPlayingTitle}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = VioletAccent,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.height(10.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = { onOpenAdvisor(null) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Ask", maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (isSpeakingVoice) {
+                                                onStopSpeaking()
+                                            } else {
+                                                val txt = briefingText.ifBlank { snapshot.weeklyExecutiveProfile.headline }
+                                                if (txt.isNotBlank()) onSpeakBriefing(txt) else onGenerateBriefing()
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isSpeakingVoice) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                                            contentDescription = null,
+                                            tint = if (isSpeakingVoice) CoralAccent else AccentGold,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(if (isSpeakingVoice) "Stop" else "Brief", maxLines = 1)
+                                    }
+                                }
+                            }
+
+                            // Right Column: Unobstructed Real-Time GPU Green-Screen Cutout standing cleanly on the stage floor
+                            Box(
+                                modifier = Modifier
+                                    .weight(0.92f)
+                                    .fillMaxSize(),
+                                contentAlignment = Alignment.BottomCenter
+                            ) {
+                                if (videoFile != null) {
+                                    ChromaKeyExoVideoPlayer(
+                                        file = videoFile,
+                                        chromaConfig = chromaConfig,
+                                        isMuted = profile.videoMuted,
+                                        repeatLoop = !isOneShot,
+                                        onPlaybackEnded = { if (isOneShot) onOneShotFinished() },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    IconButton(
+                                        onClick = onToggleMute,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .background(ObsidianBg.copy(alpha = 0.6f))
+                                    ) {
+                                        Icon(
+                                            imageVector = if (profile.videoMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                                            contentDescription = "Toggle companion audio",
+                                            tint = TextSecondary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(bottom = 28.dp)
+                                            .size(84.dp)
+                                            .clip(CircleShape)
+                                            .background(AccentGold.copy(alpha = 0.14f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = AccentGold, modifier = Modifier.size(36.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Three-Pillar Pulse Cards
+        // 4. Compact 2x2 Bento Executive Pulse Grid
         item {
-            SectionHeader(
-                title = "Today's Executive Pulse",
-                subtitle = "Tap any pillar to inspect or update"
-            )
-            Spacer(Modifier.height(10.dp))
+            val wp = snapshot.workPortfolio
+            val workAlertsCount = snapshot.overdueTasksCount + snapshot.urgentEmailsCount + wp.overdueProjectsCount
+            val music = snapshot.musicTaste
+
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                PillarPulseRow(
-                    icon = Icons.Default.Wallet,
-                    iconTint = EmeraldAccent,
-                    title = "Financial Health",
-                    headline = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance),
-                    subtitle = if (snapshot.hygieneReport.uniqueDebitRows > 0) {
-                        "${snapshot.currentMonthKey}: ${ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.currentMonthExpense)} spent (${snapshot.budgetUsedPercent.toInt()}% of budget)"
-                    } else {
-                        "Connect Day Book in Setup to sync balances & spending"
-                    },
-                    ringProgress = budgetProgress,
-                    ringColor = if (snapshot.budgetUsedPercent >= 85.0) CoralAccent else EmeraldAccent,
-                    ringLabel = "${snapshot.budgetUsedPercent.toInt()}%",
-                    onClick = onOpenFinances
-                )
-
-                val wp = snapshot.workPortfolio
-                val workHeadline = when {
-                    wp.totalProjects > 0 -> {
-                        val profitTxt = ExecutiveAnalyticsEngine.formatSignedMoney(cur, wp.totalProfit)
-                        "${wp.activeCount} active · ${wp.upcomingCount} next · $profitTxt"
-                    }
-                    else -> {
-                        val emailPill = if (snapshot.unreadEmailsCount > 0) {
-                            " · ${snapshot.unreadEmailsCount} email${if (snapshot.unreadEmailsCount == 1) "" else "s"}"
-                        } else ""
-                        "${snapshot.todayEvents.size} event${if (snapshot.todayEvents.size == 1) "" else "s"} · ${snapshot.pendingTasks.size} open$emailPill"
-                    }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BentoMetricTile(
+                        icon = Icons.Default.Wallet,
+                        accent = if (snapshot.budgetUsedPercent >= 85.0) CoralAccent else EmeraldAccent,
+                        label = "Money · Liquid",
+                        value = ExecutiveAnalyticsEngine.formatMoney(cur, snapshot.debitBalance),
+                        subtext = "Budget ${snapshot.budgetUsedPercent.toInt()}% used",
+                        progress = budgetProgress,
+                        badgeText = "${snapshot.budgetUsedPercent.toInt()}%",
+                        onClick = onOpenFinances,
+                        modifier = Modifier.weight(1f)
+                    )
+                    BentoMetricTile(
+                        icon = Icons.AutoMirrored.Filled.EventNote,
+                        accent = if (workAlertsCount > 0) CoralAccent else SkyAccent,
+                        label = "Work · Projects",
+                        value = if (wp.totalProjects > 0) "${wp.activeCount} active" else "${snapshot.pendingTasks.size} open tasks",
+                        subtext = when {
+                            workAlertsCount > 0 -> "$workAlertsCount alert${if (workAlertsCount == 1) "" else "s"} waiting"
+                            snapshot.unreadEmailsCount > 0 -> "${snapshot.unreadEmailsCount} unread email${if (snapshot.unreadEmailsCount == 1) "" else "s"}"
+                            else -> "Schedule & inbox clear"
+                        },
+                        badgeText = if (workAlertsCount > 0) "$workAlertsCount!" else null,
+                        onClick = onOpenSchedule,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
-                val workAlertsCount = snapshot.overdueTasksCount + snapshot.urgentEmailsCount + wp.overdueProjectsCount
-                PillarPulseRow(
-                    icon = Icons.AutoMirrored.Filled.EventNote,
-                    iconTint = AccentGold,
-                    title = "Work, Projects & Schedule",
-                    headline = workHeadline,
-                    subtitle = when {
-                        wp.overdueProjectsCount > 0 -> "${wp.overdueProjectsCount} overdue project${if (wp.overdueProjectsCount == 1) "" else "s"} · ${wp.totalPendingItems} pending deliverables"
-                        snapshot.urgentEmailsCount > 0 -> "${snapshot.urgentEmailsCount} urgent email alert${if (snapshot.urgentEmailsCount == 1) "" else "s"} in Inbox"
-                        snapshot.overdueTasksCount > 0 -> "${snapshot.overdueTasksCount} overdue item${if (snapshot.overdueTasksCount == 1) "" else "s"} awaiting review"
-                        wp.totalProjects > 0 -> "${String.format(Locale.US, "%.1f%%", wp.overallMarginPct)} margin · ${wp.totalPendingItems} pending · ${snapshot.todayEvents.size} event${if (snapshot.todayEvents.size == 1) "" else "s"}"
-                        snapshot.todayEvents.isNotEmpty() -> "Next: ${snapshot.todayEvents.first().title} (${ExecutiveAnalyticsEngine.formatEventTimeRange(snapshot.todayEvents.first())})"
-                        snapshot.pendingTasks.isNotEmpty() -> "Top task: ${snapshot.pendingTasks.first().title}"
-                        else -> "Track projects, profits, Google Docs/Sheets & schedule"
-                    },
-                    ringProgress = when {
-                        workAlertsCount > 0 -> 1f
-                        wp.activeCount > 0 -> (wp.avgActiveCompletionPct / 100f).coerceIn(0.05f, 1f)
-                        snapshot.pendingTasks.isEmpty() && snapshot.todayEvents.isEmpty() && snapshot.unreadEmailsCount == 0 -> 0f
-                        else -> 0.65f
-                    },
-                    ringColor = if (workAlertsCount > 0) CoralAccent else AccentGold,
-                    ringLabel = when {
-                        workAlertsCount > 0 -> "$workAlertsCount!"
-                        wp.activeCount > 0 -> "${wp.avgActiveCompletionPct}%"
-                        else -> "${snapshot.todayEvents.size + snapshot.dueTodayTasksCount + snapshot.unreadEmailsCount}"
-                    },
-                    onClick = onOpenSchedule
-                )
-
-                val stepRingLabel = when {
-                    snapshot.todaySteps > 0L && (stepProgress * 100).toInt() == 0 -> "<1%"
-                    else -> "${(stepProgress * 100).toInt()}%"
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BentoMetricTile(
+                        icon = Icons.AutoMirrored.Filled.DirectionsWalk,
+                        accent = if (stepProgress >= 1f) EmeraldAccent else SkyAccent,
+                        label = "Steps & Focus",
+                        value = "${String.format(Locale.US, "%,d", snapshot.todaySteps)} steps",
+                        subtext = if (snapshot.digitalHabits.hasAnyUsageData) {
+                            "Focus ${snapshot.digitalHabits.focusScorePct}% · Goal ${profile.dailyStepGoal / 1000}k"
+                        } else {
+                            "Goal ${String.format(Locale.US, "%,d", profile.dailyStepGoal)}"
+                        },
+                        progress = if (snapshot.todaySteps > 0L) stepProgress.coerceAtLeast(0.03f) else 0f,
+                        badgeText = if (snapshot.digitalHabits.hasAnyUsageData) "${snapshot.digitalHabits.focusScorePct}%" else null,
+                        onClick = onOpenPhysical,
+                        modifier = Modifier.weight(1f)
+                    )
+                    BentoMetricTile(
+                        icon = Icons.Default.MusicNote,
+                        accent = VioletAccent,
+                        label = "OnePlus Music",
+                        value = when {
+                            music.nowPlayingTitle.isNotBlank() -> music.nowPlayingTitle
+                            music.topArtists.isNotEmpty() -> music.topArtists.first().label
+                            else -> "Tap to Sync"
+                        },
+                        subtext = when {
+                            music.nowPlayingArtist.isNotBlank() -> music.nowPlayingArtist
+                            music.topGenres.isNotEmpty() -> "${music.topGenres.first().label} · ${music.favoritesCount} favs"
+                            else -> "Taste & live controls"
+                        },
+                        badgeText = if (music.favoritesCount > 0) "${music.favoritesCount} ♥" else null,
+                        onClick = onOpenMusic,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
-                val watchExtra = buildString {
-                    if (snapshot.healthVitals.lastNightSleepMinutes > 0) {
-                        append(" · Sleep ${ExecutiveAnalyticsEngine.formatDurationHoursMins(snapshot.healthVitals.lastNightSleepMinutes)}")
-                    }
-                    if (snapshot.digitalHabits.hasAnyUsageData) {
-                        append(" · Focus ${snapshot.digitalHabits.focusScorePct}%")
-                    }
-                }
-                PillarPulseRow(
-                    icon = Icons.AutoMirrored.Filled.DirectionsWalk,
-                    iconTint = EmeraldAccent,
-                    title = "Health, Watch & Habits",
-                    headline = "${String.format(Locale.US, "%,d", snapshot.todaySteps)} steps",
-                    subtitle = "${String.format(Locale.US, "%.2f", snapshot.todayMetrics.distanceKm)} km · ${snapshot.todayMetrics.caloriesKcal} kcal · Goal ${String.format(Locale.US, "%,d", profile.dailyStepGoal)}$watchExtra",
-                    ringProgress = if (snapshot.todaySteps > 0L) stepProgress.coerceAtLeast(0.02f) else 0f,
-                    ringColor = if (stepProgress >= 1f) EmeraldAccent else SkyAccent,
-                    ringLabel = stepRingLabel,
-                    onClick = onOpenPhysical
-                )
             }
         }
 
-        // Chief-of-Staff Autopilot: Proactive 1-Tap Suggestions
+        // 5. Horizontal Swipeable Chief-of-Staff Autopilot Carousel
         if (snapshot.proactiveSuggestions.isNotEmpty()) {
             item {
                 SectionHeader(
-                    title = "Chief-of-Staff Autopilot",
-                    subtitle = "Proactive detections across Google Drive, Email, WhatsApp & Habits"
+                    title = "Autopilot Actions",
+                    subtitle = if (snapshot.proactiveSuggestions.size > 1) {
+                        "Swipe cards → 1-tap detections across Drive, Email & Money"
+                    } else {
+                        "Proactive detection across your connected data"
+                    }
                 )
             }
-            items(snapshot.proactiveSuggestions.take(4), key = { it.id }) { suggestion ->
-                ProactiveSuggestionCard(
-                    suggestion = suggestion,
-                    onPrimaryAction = {
-                        when (suggestion.type) {
-                            ProactiveSuggestionType.TRACK_WORK_PROJECT,
-                            ProactiveSuggestionType.FOLLOW_UP_REMINDER -> onAcceptSuggestion(suggestion)
-                            ProactiveSuggestionType.HABIT_RESET,
-                            ProactiveSuggestionType.FINANCIAL_ACTION -> {
-                                onOpenAdvisor(suggestion.advisorPrompt.ifBlank { suggestion.title })
-                            }
+            item {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp)
+                ) {
+                    items(snapshot.proactiveSuggestions.take(5), key = { it.id }) { suggestion ->
+                        Box(modifier = Modifier.width(310.dp)) {
+                            ProactiveSuggestionCard(
+                                suggestion = suggestion,
+                                onPrimaryAction = {
+                                    when (suggestion.type) {
+                                        ProactiveSuggestionType.TRACK_WORK_PROJECT,
+                                        ProactiveSuggestionType.FOLLOW_UP_REMINDER -> onAcceptSuggestion(suggestion)
+                                        ProactiveSuggestionType.HABIT_RESET,
+                                        ProactiveSuggestionType.FINANCIAL_ACTION -> {
+                                            onOpenAdvisor(suggestion.advisorPrompt.ifBlank { suggestion.title })
+                                        }
+                                    }
+                                },
+                                onAskAdvisor = {
+                                    onOpenAdvisor(suggestion.advisorPrompt.ifBlank { "Help me with: ${suggestion.title}" })
+                                },
+                                onDismiss = { onDismissSuggestion(suggestion.id) }
+                            )
                         }
-                    },
-                    onAskAdvisor = {
-                        onOpenAdvisor(suggestion.advisorPrompt.ifBlank { "Help me with: ${suggestion.title}" })
-                    },
-                    onDismiss = { onDismissSuggestion(suggestion.id) }
-                )
+                    }
+                }
             }
         }
 

@@ -148,26 +148,61 @@ object OnePlusMusicBridge {
                         }
                     }
 
-                    // 4. Current live Now Playing track from MediaBrowser
-                    val nowPlaying = withContext(Dispatchers.Main) {
+                    // 4. Current live Now Playing track + active playback queue from MediaBrowser
+                    val (nowPlaying, queueItems, currentIdx) = withContext(Dispatchers.Main) {
                         val cur = browser.currentMediaItem
                         val playing = browser.isPlaying
-                        NowPlayingMusicState(
-                            packageName = pkg,
-                            title = cur?.mediaMetadata?.title?.toString().orEmpty(),
-                            artist = cur?.mediaMetadata?.artist?.toString().orEmpty(),
-                            album = cur?.mediaMetadata?.albumTitle?.toString().orEmpty(),
-                            isPlaying = playing
+                        val curIndex = browser.currentMediaItemIndex
+                        val count = browser.mediaItemCount.coerceAtMost(300)
+                        val queue = buildList(count) {
+                            for (i in 0 until count) {
+                                runCatching { browser.getMediaItemAt(i) }.getOrNull()?.let { add(it) }
+                            }
+                        }
+                        Triple(
+                            NowPlayingMusicState(
+                                packageName = pkg,
+                                title = cur?.mediaMetadata?.title?.toString().orEmpty(),
+                                artist = cur?.mediaMetadata?.artist?.toString().orEmpty(),
+                                album = cur?.mediaMetadata?.albumTitle?.toString().orEmpty(),
+                                isPlaying = playing
+                            ),
+                            queue,
+                            curIndex
                         )
                     }
                     if (nowPlaying.title.isNotBlank()) {
                         MusicListeningEvents.updateNowPlaying(nowPlaying)
                     }
 
+                    // 5. Fallback / supplement from active OnePlus Music playback queue
+                    // (guarantees full artist/genre taste profiling even if MediaLibraryService getChildren is restricted)
+                    val existingMediaIds = out.mapTo(mutableSetOf()) { it.mediaId }
+                    queueItems.forEachIndexed { idx, item ->
+                        if (item.mediaId.isBlank() || item.mediaId !in existingMediaIds) {
+                            val isCurrentOrNear = currentIdx >= 0 && kotlin.math.abs(idx - currentIdx) <= 15
+                            item.toMusicPlayEvent(
+                                pkg = pkg,
+                                id = stableSyncId("que", pkg, item.mediaId, item.mediaMetadata.title?.toString().orEmpty()),
+                                outcome = if (isCurrentOrNear) "RECENT_SYNC" else "LIBRARY_SYNC",
+                                isFavorite = item.mediaId in favIds,
+                                playedAtMillis = if (isCurrentOrNear) {
+                                    now - (kotlin.math.abs(idx - currentIdx) * 180_000L)
+                                } else {
+                                    now - 14L * 24L * 3600L * 1000L - (idx * 1_000L)
+                                }
+                            )?.let {
+                                out += it
+                                if (item.mediaId.isNotBlank()) existingMediaIds += item.mediaId
+                            }
+                        }
+                    }
+
                     val syncLabel = SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date(now))
+                    val effectiveLibrarySize = maxOf(allSongs.size, queueItems.size)
                     val meta = MusicSyncMeta(
                         connectedPackage = pkg,
-                        librarySize = allSongs.size,
+                        librarySize = effectiveLibrarySize,
                         favoritesCount = favorites.size,
                         lastSyncLabel = syncLabel,
                         lastSyncMillis = now
@@ -255,28 +290,53 @@ object OnePlusMusicBridge {
                             }
                             "Started playback in OnePlus Music."
                         } else {
-                            val pool = buildList {
-                                addAll(fetchChildrenSafe(browser, FAVORITES_ROOT, 150))
-                                addAll(fetchChildrenSafe(browser, RECENT_ROOT, 100))
-                                addAll(fetchChildrenSafe(browser, SONGS_ROOT, 400))
-                            }.distinctBy { it.mediaId }
-
-                            val matched = pool.filter { item ->
+                            val queueWithIndex = withContext(Dispatchers.Main) {
+                                val count = browser.mediaItemCount.coerceAtMost(400)
+                                buildList(count) {
+                                    for (i in 0 until count) {
+                                        runCatching { browser.getMediaItemAt(i) }.getOrNull()?.let { add(i to it) }
+                                    }
+                                }
+                            }
+                            val qLower = q.lowercase(Locale.US)
+                            val directQueueHit = queueWithIndex.firstOrNull { (_, item) ->
                                 val m = item.mediaMetadata
                                 val blob = "${m.title} ${m.artist} ${m.albumTitle} ${m.genre}".lowercase(Locale.US)
-                                blob.contains(q.lowercase(Locale.US))
+                                blob.contains(qLower)
                             }
-                            if (matched.isEmpty()) {
-                                throw IllegalStateException("No song, artist, or genre matching '$q' was found in OnePlus Music.")
+                            if (directQueueHit != null) {
+                                val (idx, hitItem) = directQueueHit
+                                withContext(Dispatchers.Main) {
+                                    browser.seekToDefaultPosition(idx)
+                                    browser.prepare()
+                                    browser.play()
+                                }
+                                val meta = hitItem.mediaMetadata
+                                "Playing '${meta.title}' by ${meta.artist ?: "Unknown"} in OnePlus Music."
+                            } else {
+                                val pool = buildList {
+                                    addAll(fetchChildrenSafe(browser, FAVORITES_ROOT, 150))
+                                    addAll(fetchChildrenSafe(browser, RECENT_ROOT, 100))
+                                    addAll(fetchChildrenSafe(browser, SONGS_ROOT, 400))
+                                }.distinctBy { it.mediaId }
+
+                                val matched = pool.filter { item ->
+                                    val m = item.mediaMetadata
+                                    val blob = "${m.title} ${m.artist} ${m.albumTitle} ${m.genre}".lowercase(Locale.US)
+                                    blob.contains(qLower)
+                                }
+                                if (matched.isEmpty()) {
+                                    throw IllegalStateException("No song, artist, or genre matching '$q' was found in OnePlus Music.")
+                                }
+                                val queue = matched.take(25)
+                                withContext(Dispatchers.Main) {
+                                    browser.setMediaItems(queue, 0, 0L)
+                                    browser.prepare()
+                                    browser.play()
+                                }
+                                val first = queue.first().mediaMetadata
+                                "Playing '${first.title}' by ${first.artist ?: "Unknown"} in OnePlus Music (${queue.size} matching track${if (queue.size == 1) "" else "s"} queued)."
                             }
-                            val queue = matched.take(25)
-                            withContext(Dispatchers.Main) {
-                                browser.setMediaItems(queue, 0, 0L)
-                                browser.prepare()
-                                browser.play()
-                            }
-                            val first = queue.first().mediaMetadata
-                            "Playing '${first.title}' by ${first.artist ?: "Unknown"} in OnePlus Music (${queue.size} matching track${if (queue.size == 1) "" else "s"} queued)."
                         }
                     }
                     else -> throw IllegalArgumentException("Unsupported OnePlus Music action: $action")

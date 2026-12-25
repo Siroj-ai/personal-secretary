@@ -9,19 +9,23 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-val ObsidianBg = Color(0xFF0B0F17)
-val CardSurface = Color(0xFF131A26)
-val CardSurfaceElevated = Color(0xFF192233)
-val CardBorder = Color(0xFF233046)
-val AccentGold = Color(0xFFD4AF6A)
-val AccentGoldSoft = Color(0xFF2E2618)
+// Obsidian Aurora Glass — 2026 Digital Companion palette
+val ObsidianBg = Color(0xFF070A10)
+val CardSurface = Color(0xFF101521)
+val CardSurfaceElevated = Color(0xFF171F30)
+val CardBorder = Color(0xFF222D44)
+val GlassHighlight = Color(0x22FFFFFF)
+val GlassDockSurface = Color(0xEB0D1320)
+val AccentGold = Color(0xFFE5BF68)
+val AccentGoldSoft = Color(0xFF292112)
+val AuroraSapphire = Color(0xFF3B82F6)
 val EmeraldAccent = Color(0xFF34D399)
 val SkyAccent = Color(0xFF38BDF8)
 val CoralAccent = Color(0xFFF87171)
 val VioletAccent = Color(0xFFA78BFA)
-val TextPrimary = Color(0xFFF3F6FC)
-val TextSecondary = Color(0xFFB5C0D4)
-val TextMuted = Color(0xFF7B8AA3)
+val TextPrimary = Color(0xFFF4F7FC)
+val TextSecondary = Color(0xFFB5C1D6)
+val TextMuted = Color(0xFF7B8BA6)
 
 private val ExecutiveColorScheme = darkColorScheme(
     primary = AccentGold,
@@ -44,25 +48,30 @@ private val ExecutiveColorScheme = darkColorScheme(
 
 private val ExecutiveTypography = Typography(
     headlineMedium = TextStyle(
-        fontSize = 24.sp,
-        lineHeight = 30.sp,
+        fontSize = 23.sp,
+        lineHeight = 29.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = (-0.3).sp
+        letterSpacing = (-0.4).sp,
+        fontFeatureSettings = "tnum"
     ),
     titleLarge = TextStyle(
-        fontSize = 20.sp,
-        lineHeight = 26.sp,
-        fontWeight = FontWeight.SemiBold
+        fontSize = 19.sp,
+        lineHeight = 25.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.2).sp,
+        fontFeatureSettings = "tnum"
     ),
     titleMedium = TextStyle(
         fontSize = 16.sp,
         lineHeight = 22.sp,
-        fontWeight = FontWeight.SemiBold
+        fontWeight = FontWeight.SemiBold,
+        fontFeatureSettings = "tnum"
     ),
     titleSmall = TextStyle(
         fontSize = 14.sp,
-        lineHeight = 20.sp,
-        fontWeight = FontWeight.SemiBold
+        lineHeight = 19.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontFeatureSettings = "tnum"
     ),
     bodyLarge = TextStyle(
         fontSize = 15.sp,
@@ -76,20 +85,22 @@ private val ExecutiveTypography = Typography(
     ),
     bodySmall = TextStyle(
         fontSize = 12.sp,
-        lineHeight = 16.sp,
+        lineHeight = 17.sp,
         fontWeight = FontWeight.Normal
     ),
     labelMedium = TextStyle(
         fontSize = 12.sp,
         lineHeight = 16.sp,
         fontWeight = FontWeight.Medium,
-        letterSpacing = 0.2.sp
+        letterSpacing = 0.2.sp,
+        fontFeatureSettings = "tnum"
     ),
     labelSmall = TextStyle(
         fontSize = 11.sp,
         lineHeight = 14.sp,
         fontWeight = FontWeight.Medium,
-        letterSpacing = 0.3.sp
+        letterSpacing = 0.25.sp,
+        fontFeatureSettings = "tnum"
     )
 )
 

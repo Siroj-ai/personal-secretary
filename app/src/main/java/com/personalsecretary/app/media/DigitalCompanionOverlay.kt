@@ -111,7 +111,9 @@ fun BoxScope.DigitalCompanionOverlay(
     onToggleMute: () -> Unit,
     onAnchorSideChanged: (anchorRight: Boolean) -> Unit,
     onAlertBadgeClick: (() -> Unit)? = null,
-    onOneShotFinished: () -> Unit = {}
+    onOneShotFinished: () -> Unit = {},
+    defaultCompactMode: Boolean = true,
+    bottomDockClearanceDp: Int = 86
 ) {
     val candidateFile = remember(videoPath) { videoPath?.let(::File) }
     val fileIdentity = remember(videoPath) { videoFileIdentity(candidateFile) }
@@ -120,14 +122,26 @@ fun BoxScope.DigitalCompanionOverlay(
     }
     if (validFile == null) return
 
-    var isMinimized by rememberSaveable { mutableStateOf(false) }
+    var userExpandedOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var showQuickActions by remember { mutableStateOf(false) }
     var playbackFailed by remember(fileIdentity) { mutableStateOf(false) }
     var dragDeltaX by remember { mutableFloatStateOf(0f) }
 
+    val isActiveReaction = isSpeakingVoice ||
+        activeSlot == SecretaryVideoSlot.SPEAKING ||
+        activeSlot == SecretaryVideoSlot.THINKING ||
+        activeSlot == SecretaryVideoSlot.GREETING ||
+        activeSlot == SecretaryVideoSlot.CELEBRATING
+
     val density = LocalDensity.current
     val isKeyboardOpen = WindowInsets.ime.getBottom(density) > 0
-    val effectivelyMinimized = isMinimized || isKeyboardOpen || playbackFailed
+    val isMinimized = when {
+        isKeyboardOpen || playbackFailed -> true
+        isActiveReaction -> false
+        userExpandedOverride != null -> !userExpandedOverride!!
+        else -> defaultCompactMode
+    }
+    val effectivelyMinimized = isMinimized
 
     // Auto-hide quick action pill after 5s so the UI stays clean
     LaunchedEffect(showQuickActions) {
@@ -177,7 +191,7 @@ fun BoxScope.DigitalCompanionOverlay(
         Surface(
             onClick = {
                 if (playbackFailed) playbackFailed = false
-                isMinimized = false
+                userExpandedOverride = true
             },
             color = ObsidianBg.copy(alpha = 0.90f),
             shape = CircleShape,
@@ -185,7 +199,7 @@ fun BoxScope.DigitalCompanionOverlay(
             shadowElevation = 6.dp,
             modifier = Modifier
                 .align(alignment)
-                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .padding(start = 14.dp, end = 14.dp, bottom = (bottomDockClearanceDp + 10).dp)
                 .size(46.dp)
         ) {
             Box(
@@ -216,7 +230,7 @@ fun BoxScope.DigitalCompanionOverlay(
         modifier = Modifier
             .align(alignment)
             .offset { IntOffset(dragDeltaX.roundToInt(), 0) }
-            .padding(horizontal = 6.dp)
+            .padding(start = 6.dp, end = 6.dp, bottom = bottomDockClearanceDp.dp)
     ) {
         Column(
             horizontalAlignment = if (profile.companionOverlayAnchorRight) Alignment.End else Alignment.Start
@@ -281,7 +295,7 @@ fun BoxScope.DigitalCompanionOverlay(
                         IconButton(
                             onClick = {
                                 showQuickActions = false
-                                isMinimized = true
+                                userExpandedOverride = false
                             },
                             modifier = Modifier.size(34.dp)
                         ) {

@@ -43,12 +43,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -72,6 +70,7 @@ import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.media.ChromaKeyConfig
 import com.personalsecretary.app.ui.FileUiMetadata
 import com.personalsecretary.app.ui.VoiceSpeedEdit
+import com.personalsecretary.app.ui.components.AuroraPillSegmentBar
 import com.personalsecretary.app.ui.components.ExecutiveCard
 import com.personalsecretary.app.ui.components.SectionHeader
 import com.personalsecretary.app.ui.inspectFilesForUi
@@ -218,25 +217,17 @@ fun SettingsScreen(
             }
         }
 
-        // Clean 3-Category Settings Tabs
-        PrimaryTabRow(
-            selectedTabIndex = selectedTab.ordinal,
-            containerColor = CardSurface,
-            contentColor = AccentGold
-        ) {
-            SettingsSubTab.entries.forEach { tab ->
-                val label = if (tab == SettingsSubTab.PROFILE_APP && otaState.availableRelease != null) {
-                    "${tab.label} •"
-                } else {
-                    tab.label
-                }
-                Tab(
-                    selected = selectedTab == tab,
-                    onClick = { onSelectTab(tab) },
-                    text = { Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1) }
-                )
-            }
-        }
+        // Clean 3-Category Settings Pill Bar
+        AuroraPillSegmentBar(
+            items = SettingsSubTab.entries,
+            selectedItem = selectedTab,
+            labelOf = { it.label },
+            badgeCountOf = { tab ->
+                if (tab == SettingsSubTab.PROFILE_APP && otaState.availableRelease != null) 1 else 0
+            },
+            onSelect = onSelectTab,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+        )
 
         if (!statusToast.isNullOrBlank()) {
             Surface(
@@ -258,7 +249,7 @@ fun SettingsScreen(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             when (selectedTab) {

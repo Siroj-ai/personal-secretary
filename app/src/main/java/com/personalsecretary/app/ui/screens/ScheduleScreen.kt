@@ -41,10 +41,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,6 +71,8 @@ import com.personalsecretary.app.data.WorkDocumentSummary
 import com.personalsecretary.app.data.WorkProject
 import com.personalsecretary.app.schedule.TaskDueDateInput
 import com.personalsecretary.app.schedule.parseTaskDueDateInput
+import com.personalsecretary.app.ui.components.AuroraHubTopBar
+import com.personalsecretary.app.ui.components.AuroraPillSegmentBar
 import com.personalsecretary.app.ui.components.ExecutiveCard
 import com.personalsecretary.app.ui.components.SectionHeader
 import com.personalsecretary.app.ui.theme.AccentGold
@@ -119,6 +119,7 @@ fun ScheduleScreen(
     onRefreshSchedule: () -> Unit,
     onSyncImapNow: () -> Unit = {},
     onSyncWorkWorkspace: () -> Unit = {},
+    onOpenSearch: () -> Unit = {},
     onOpenWorkWorkspaceSetup: () -> Unit = {},
     onImportWhatsAppExport: () -> Unit = {},
     onMarkWhatsAppRead: (String) -> Unit = {},
@@ -188,46 +189,35 @@ fun ScheduleScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CardSurface),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            PrimaryTabRow(
-                selectedTabIndex = activeSubTab.ordinal,
-                containerColor = CardSurface,
-                contentColor = AccentGold,
-                modifier = Modifier.weight(1f)
-            ) {
-                val activeProjCount = snapshot.workPortfolio.activeCount + snapshot.workPortfolio.upcomingCount
-                val projBadge = if (activeProjCount > 0) " ($activeProjCount)" else ""
-                Tab(
-                    selected = activeSubTab == WorkHubSubTab.PROJECTS,
-                    onClick = { onSelectSubTab(WorkHubSubTab.PROJECTS) },
-                    text = { Text("Projects$projBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
-                )
-                Tab(
-                    selected = activeSubTab == WorkHubSubTab.SCHEDULE,
-                    onClick = { onSelectSubTab(WorkHubSubTab.SCHEDULE) },
-                    text = { Text("Schedule", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
-                )
-                val totalUnreadComms = snapshot.unreadEmailsCount + snapshot.unreadWhatsAppCount
-                val unreadBadge = if (totalUnreadComms > 0) " ($totalUnreadComms)" else ""
-                Tab(
-                    selected = activeSubTab == WorkHubSubTab.INBOX,
-                    onClick = { onSelectSubTab(WorkHubSubTab.INBOX) },
-                    text = { Text("Inbox$unreadBadge", style = MaterialTheme.typography.labelMedium, maxLines = 1) }
-                )
-            }
-            IconButton(onClick = onOpenWorkWorkspaceSetup) {
-                Icon(
-                    imageVector = Icons.Default.Settings,
-                    contentDescription = "Work & Inbox Settings",
-                    tint = TextSecondary
-                )
-            }
-        }
+        AuroraHubTopBar(
+            title = "Work Hub",
+            subtitle = "Projects & Margins · Schedule · Email & WhatsApp",
+            onOpenSearch = onOpenSearch,
+            onOpenSettings = onOpenWorkWorkspaceSetup
+        )
+
+        val activeProjCount = snapshot.workPortfolio.activeCount + snapshot.workPortfolio.upcomingCount
+        val totalUnreadComms = snapshot.unreadEmailsCount + snapshot.unreadWhatsAppCount
+        AuroraPillSegmentBar(
+            items = listOf(WorkHubSubTab.PROJECTS, WorkHubSubTab.SCHEDULE, WorkHubSubTab.INBOX),
+            selectedItem = activeSubTab,
+            labelOf = { tab ->
+                when (tab) {
+                    WorkHubSubTab.PROJECTS -> "Projects"
+                    WorkHubSubTab.SCHEDULE -> "Schedule"
+                    WorkHubSubTab.INBOX -> "Inbox"
+                }
+            },
+            badgeCountOf = { tab ->
+                when (tab) {
+                    WorkHubSubTab.PROJECTS -> activeProjCount
+                    WorkHubSubTab.SCHEDULE -> snapshot.overdueTasksCount
+                    WorkHubSubTab.INBOX -> totalUnreadComms
+                }
+            },
+            onSelect = onSelectSubTab,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+        )
 
         if (activeSubTab == WorkHubSubTab.PROJECTS) {
             WorkProjectsContent(
@@ -324,7 +314,7 @@ fun ScheduleScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Header Row
@@ -959,7 +949,7 @@ private fun EmailInboxContent(
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {

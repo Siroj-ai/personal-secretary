@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
@@ -92,6 +93,7 @@ fun AdvisorScreen(
     onSpeakMessage: (String, String) -> Unit,
     onStopSpeaking: () -> Unit,
     onToggleVideoMute: () -> Unit,
+    onOpenSearch: () -> Unit = {},
     onOpenBrainSetup: () -> Unit,
     onAlertBadgeClick: (() -> Unit)? = null,
     useFloatingOverlay: Boolean = false
@@ -139,7 +141,7 @@ fun AdvisorScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = if (isKeyboardOpen) 8.dp else 92.dp)
     ) {
         // Top Bar
         Row(
@@ -160,6 +162,13 @@ fun AdvisorScreen(
                 )
             }
             Row {
+                IconButton(onClick = onOpenSearch) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = "Omni-Search",
+                        tint = AccentGold
+                    )
+                }
                 IconButton(onClick = onToggleVoiceBriefing) {
                     Icon(
                         imageVector = if (profile.voiceBriefingEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
@@ -184,7 +193,7 @@ fun AdvisorScreen(
             }
         }
 
-        if (profile.showVideoPresence && !useFloatingOverlay && resolvedVideoPath != null && !isKeyboardOpen) {
+        if (profile.showVideoPresence && resolvedVideoPath != null && !isKeyboardOpen) {
             Spacer(Modifier.height(8.dp))
             SecretaryPresenceBanner(
                 secretaryName = profile.secretaryName,
@@ -203,7 +212,7 @@ fun AdvisorScreen(
                 onToggleMute = onToggleVideoMute,
                 onStatusBadgeClick = if (activeVideoSlot == SecretaryVideoSlot.ALERT) onAlertBadgeClick else null,
                 chromaKeyConfig = ChromaKeyConfig.fromProfile(profile),
-                height = 132.dp
+                height = 148.dp
             )
         }
 

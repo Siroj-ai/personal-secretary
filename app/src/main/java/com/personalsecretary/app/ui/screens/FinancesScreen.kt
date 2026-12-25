@@ -82,6 +82,7 @@ import com.personalsecretary.app.data.SsfLoanPayoffPlanner
 import com.personalsecretary.app.data.SsfSummary
 import com.personalsecretary.app.data.TransactionRecord
 import com.personalsecretary.app.data.TransactionSplitItem
+import com.personalsecretary.app.ui.components.AuroraHubTopBar
 import com.personalsecretary.app.ui.components.BalanceGapListSection
 import com.personalsecretary.app.ui.components.ExecutiveCard
 import com.personalsecretary.app.ui.components.MonthlyCashFlowChart
@@ -117,6 +118,7 @@ fun FinancesScreen(
     onAskClaraAboutDailyExpenses: () -> Unit,
     onAskClaraAboutInvesting: () -> Unit,
     onAskClaraAboutSsfLoan: () -> Unit,
+    onOpenSearch: () -> Unit = {},
     onNavigateToSetup: () -> Unit
 ) {
     val cur = profile.currencySymbol
@@ -182,77 +184,40 @@ fun FinancesScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 10.dp)
-                ) {
-                    Text(
-                        text = "Finances",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = snapshot.hygieneReport.lastSyncedLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = onSyncNow,
-                        enabled = !isSyncing,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.size(4.dp))
-                        Text(
-                            text = if (isSyncing) "Syncing" else "Sync",
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
+            AuroraHubTopBar(
+                title = "Money & Wealth",
+                subtitle = snapshot.hygieneReport.lastSyncedLabel,
+                onOpenSearch = onOpenSearch,
+                onOpenSettings = onNavigateToSetup,
+                extraAction = {
                     Button(
                         onClick = { showAddDialog = true },
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = ObsidianBg),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.size(4.dp))
-                        Text(
-                            text = "Log",
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        Spacer(Modifier.size(3.dp))
+                        Text("Log", maxLines = 1, softWrap = false)
                     }
-                    IconButton(
-                        onClick = onNavigateToSetup,
-                        modifier = Modifier.size(38.dp)
+                    Spacer(Modifier.size(6.dp))
+                    OutlinedButton(
+                        onClick = onSyncNow,
+                        enabled = !isSyncing,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Finances & Day Book Settings",
-                            tint = TextSecondary
-                        )
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.size(3.dp))
+                        Text(if (isSyncing) "..." else "Sync", maxLines = 1, softWrap = false)
                     }
+                    Spacer(Modifier.size(6.dp))
                 }
-            }
+            )
         }
 
         if (!syncMessage.isNullOrBlank()) {

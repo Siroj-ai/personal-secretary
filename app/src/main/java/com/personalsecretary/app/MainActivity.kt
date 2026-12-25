@@ -16,32 +16,23 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
-import androidx.compose.material.icons.filled.AccountBalanceWallet
-import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.SupportAgent
-import androidx.compose.material.icons.filled.WorkOutline
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.health.connect.client.PermissionController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,7 +41,11 @@ import com.personalsecretary.app.data.SecretaryVideoSlot
 import com.personalsecretary.app.habits.DigitalHabitsManager
 import com.personalsecretary.app.mail.EmailNotificationAccessHelper
 import com.personalsecretary.app.media.DigitalCompanionOverlay
+import com.personalsecretary.app.ui.components.AuroraFloatingDock
 import com.personalsecretary.app.ui.components.BalanceGapDetailsDialog
+import com.personalsecretary.app.ui.components.DockTab
+import com.personalsecretary.app.ui.components.OmniSearchDialog
+import com.personalsecretary.app.ui.components.OmniSearchTarget
 import com.personalsecretary.app.ui.screens.AdvisorScreen
 import com.personalsecretary.app.ui.screens.BriefingScreen
 import com.personalsecretary.app.ui.screens.FinancesScreen
@@ -62,21 +57,9 @@ import com.personalsecretary.app.ui.screens.SettingsSubTab
 import com.personalsecretary.app.ui.screens.WorkHubSubTab
 import com.personalsecretary.app.ui.enumStateSaver
 import com.personalsecretary.app.ui.enumValueOrNull
-import com.personalsecretary.app.ui.theme.AccentGold
-import com.personalsecretary.app.ui.theme.AccentGoldSoft
-import com.personalsecretary.app.ui.theme.CardSurface
 import com.personalsecretary.app.ui.theme.ObsidianBg
 import com.personalsecretary.app.ui.theme.PersonalSecretaryTheme
-import com.personalsecretary.app.ui.theme.TextMuted
 import com.personalsecretary.app.viewmodel.SecretaryViewModel
-
-private enum class TopDestination(val label: String, val icon: ImageVector) {
-    BRIEFING("Briefing", Icons.Default.Dashboard),
-    ADVISOR("Advisor", Icons.Default.SupportAgent),
-    WORK("Work", Icons.Default.WorkOutline),
-    FINANCES("Finances", Icons.Default.AccountBalanceWallet),
-    HEALTH("Health", Icons.AutoMirrored.Filled.DirectionsWalk)
-}
 
 class MainActivity : ComponentActivity() {
 
@@ -89,7 +72,7 @@ class MainActivity : ComponentActivity() {
         handleNotificationNavigationIntent(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(AndroidColor.parseColor("#0B0F17"))
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.parseColor("#070A10"))
         )
 
         setContent {
@@ -198,8 +181,8 @@ private fun PersonalSecretaryAppRoot(
     val uiState by viewModel.uiState.collectAsState()
     val pendingTab by requestedTabFlow.collectAsState()
     var currentTab by rememberSaveable(
-        stateSaver = enumStateSaver(TopDestination.entries.toTypedArray(), TopDestination.BRIEFING)
-    ) { mutableStateOf(TopDestination.BRIEFING) }
+        stateSaver = enumStateSaver(DockTab.entries.toTypedArray(), DockTab.HOME)
+    ) { mutableStateOf(DockTab.HOME) }
     var healthSubTab by rememberSaveable(
         stateSaver = enumStateSaver(HubSubTab.entries.toTypedArray(), HubSubTab.STEPS)
     ) { mutableStateOf(HubSubTab.STEPS) }
@@ -207,11 +190,13 @@ private fun PersonalSecretaryAppRoot(
         stateSaver = enumStateSaver(WorkHubSubTab.entries.toTypedArray(), WorkHubSubTab.PROJECTS)
     ) { mutableStateOf(WorkHubSubTab.PROJECTS) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showOmniSearch by rememberSaveable { mutableStateOf(false) }
     var settingsSubTab by rememberSaveable(
         stateSaver = enumStateSaver(SettingsSubTab.entries.toTypedArray(), SettingsSubTab.AI_VOICE)
     ) { mutableStateOf(SettingsSubTab.AI_VOICE) }
     var pendingVideoSlotName by rememberSaveable { mutableStateOf("") }
     var showBalanceGapsDialog by rememberSaveable { mutableStateOf(false) }
+    val isKeyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     fun openSettings(tab: SettingsSubTab) {
         settingsSubTab = tab
@@ -229,17 +214,17 @@ private fun PersonalSecretaryAppRoot(
                     showBalanceGapsDialog = true
                 reason.contains("Project", ignoreCase = true) -> {
                     workSubTab = WorkHubSubTab.PROJECTS
-                    currentTab = TopDestination.WORK
+                    currentTab = DockTab.WORK
                 }
                 reason.contains("Email", ignoreCase = true) -> {
                     workSubTab = WorkHubSubTab.INBOX
-                    currentTab = TopDestination.WORK
+                    currentTab = DockTab.WORK
                 }
                 reason.contains("Task", ignoreCase = true) -> {
                     workSubTab = WorkHubSubTab.SCHEDULE
-                    currentTab = TopDestination.WORK
+                    currentTab = DockTab.WORK
                 }
-                else -> currentTab = TopDestination.FINANCES
+                else -> currentTab = DockTab.MONEY
             }
         }
     }
@@ -248,31 +233,31 @@ private fun PersonalSecretaryAppRoot(
         when (pendingTab) {
             MainActivity.TAB_BRIEFING -> {
                 showSettings = false
-                currentTab = TopDestination.BRIEFING
+                currentTab = DockTab.HOME
             }
             MainActivity.TAB_SCHEDULE -> {
                 showSettings = false
                 workSubTab = WorkHubSubTab.SCHEDULE
-                currentTab = TopDestination.WORK
+                currentTab = DockTab.WORK
             }
             MainActivity.TAB_INBOX -> {
                 showSettings = false
                 workSubTab = WorkHubSubTab.INBOX
-                currentTab = TopDestination.WORK
+                currentTab = DockTab.WORK
             }
             MainActivity.TAB_FINANCES -> {
                 showSettings = false
-                currentTab = TopDestination.FINANCES
+                currentTab = DockTab.MONEY
             }
             MainActivity.TAB_HEALTH -> {
                 showSettings = false
                 healthSubTab = HubSubTab.STEPS
-                currentTab = TopDestination.HEALTH
+                currentTab = DockTab.LIFE
             }
             MainActivity.TAB_HABITS -> {
                 showSettings = false
                 healthSubTab = HubSubTab.HABITS
-                currentTab = TopDestination.HEALTH
+                currentTab = DockTab.LIFE
             }
             else -> return@LaunchedEffect
         }
@@ -332,29 +317,7 @@ private fun PersonalSecretaryAppRoot(
     }
 
     Scaffold(
-        containerColor = ObsidianBg,
-        bottomBar = {
-            NavigationBar(containerColor = CardSurface) {
-                TopDestination.entries.forEach { dest ->
-                    NavigationBarItem(
-                        selected = !showSettings && currentTab == dest,
-                        onClick = {
-                            showSettings = false
-                            currentTab = dest
-                        },
-                        icon = { Icon(dest.icon, contentDescription = dest.label) },
-                        label = { Text(dest.label) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = AccentGold,
-                            selectedTextColor = AccentGold,
-                            indicatorColor = AccentGoldSoft,
-                            unselectedIconColor = TextMuted,
-                            unselectedTextColor = TextMuted
-                        )
-                    )
-                }
-            }
-        }
+        containerColor = ObsidianBg
     ) { innerPadding ->
         Box(
             modifier = Modifier
@@ -430,7 +393,7 @@ private fun PersonalSecretaryAppRoot(
                     onRunAutopilotNow = { viewModel.runAutopilotCheckNow() }
                 )
             } else when (currentTab) {
-                TopDestination.BRIEFING -> BriefingScreen(
+                DockTab.HOME -> BriefingScreen(
                     snapshot = uiState.snapshot,
                     profile = uiState.profile,
                     activeVideoSlot = uiState.activeVideoSlot,
@@ -448,33 +411,39 @@ private fun PersonalSecretaryAppRoot(
                             if (uiState.otaState.availableRelease != null) SettingsSubTab.PROFILE_APP else SettingsSubTab.CONNECTIONS
                         )
                     },
+                    onOpenSearch = { showOmniSearch = true },
                     onGenerateBriefing = { viewModel.generateExecutiveBriefing() },
                     onSpeakBriefing = { viewModel.speakMessage(it) },
                     onStopSpeaking = { viewModel.stopSpeaking() },
                     onRefreshAll = { viewModel.syncAllSources() },
                     onToggleMute = { viewModel.toggleVideoMute() },
                     onOpenAdvisor = { preset ->
-                        currentTab = TopDestination.ADVISOR
+                        currentTab = DockTab.COMPANION
                         if (!preset.isNullOrBlank()) viewModel.sendConsultationMessage(preset)
                     },
                     onOpenSchedule = {
                         workSubTab = if (uiState.workProjects.isNotEmpty()) WorkHubSubTab.PROJECTS else WorkHubSubTab.SCHEDULE
-                        currentTab = TopDestination.WORK
+                        currentTab = DockTab.WORK
                     },
-                    onOpenFinances = { currentTab = TopDestination.FINANCES },
+                    onOpenFinances = { currentTab = DockTab.MONEY },
                     onOpenPhysical = {
                         healthSubTab = HubSubTab.STEPS
-                        currentTab = TopDestination.HEALTH
+                        currentTab = DockTab.LIFE
+                    },
+                    onOpenMusic = {
+                        healthSubTab = HubSubTab.MUSIC
+                        currentTab = DockTab.LIFE
                     },
                     onAcceptSuggestion = { viewModel.acceptProactiveSuggestion(it) },
                     onDismissSuggestion = { viewModel.dismissProactiveSuggestion(it) },
                     onSaveWeeklyProfileToMemory = { viewModel.saveWeeklyProfileToMemory() },
                     onAlertBadgeClick = handleActiveAlertClick,
                     onOpenBalanceGaps = { showBalanceGapsDialog = true },
-                    useFloatingOverlay = uiState.profile.companionOverlayEnabled
+                    onOneShotFinished = { viewModel.clearCompanionReaction() },
+                    useFloatingOverlay = false
                 )
 
-                TopDestination.WORK -> ScheduleScreen(
+                DockTab.WORK -> ScheduleScreen(
                     snapshot = uiState.snapshot,
                     tasks = uiState.tasks,
                     emailAlerts = uiState.emailAlerts,
@@ -512,6 +481,7 @@ private fun PersonalSecretaryAppRoot(
                     },
                     onSyncImapNow = { viewModel.syncImapEmails(silent = false) },
                     onSyncWorkWorkspace = { viewModel.syncWorkWorkspace(silent = false) },
+                    onOpenSearch = { showOmniSearch = true },
                     onOpenWorkWorkspaceSetup = { openSettings(SettingsSubTab.CONNECTIONS) },
                     onImportWhatsAppExport = {
                         whatsappExportPickerLauncher.launch(arrayOf("text/plain", "application/zip", "*/*"))
@@ -524,7 +494,7 @@ private fun PersonalSecretaryAppRoot(
                     onUpsertWorkProject = { viewModel.upsertWorkProject(it) },
                     onDeleteWorkProject = { viewModel.deleteWorkProject(it) },
                     onAskClaraAboutWork = { prompt ->
-                        currentTab = TopDestination.ADVISOR
+                        currentTab = DockTab.COMPANION
                         viewModel.sendConsultationMessage(prompt)
                     },
                     onAddTask = { title, notes, dueMillis, priority, category, recurrence, reminder ->
@@ -546,16 +516,16 @@ private fun PersonalSecretaryAppRoot(
                     onDeleteEmailAlert = { viewModel.deleteEmailAlert(it) },
                     onClearEmailAlerts = { viewModel.clearEmailAlerts() },
                     onAskClaraAboutSchedule = {
-                        currentTab = TopDestination.ADVISOR
+                        currentTab = DockTab.COMPANION
                         viewModel.sendConsultationMessage("Prioritize my schedule, meetings, open work tasks, and urgent emails for today alongside my budget and energy.")
                     },
                     onAskClaraAboutInbox = {
-                        currentTab = TopDestination.ADVISOR
+                        currentTab = DockTab.COMPANION
                         viewModel.sendConsultationMessage("Summarize my recent captured emails, highlight any urgent bills or work deadlines, and list what needs action first.")
                     }
                 )
 
-                TopDestination.ADVISOR -> AdvisorScreen(
+                DockTab.COMPANION -> AdvisorScreen(
                     profile = uiState.profile,
                     messages = uiState.chatMessages,
                     streamingReply = uiState.streamingReply,
@@ -575,12 +545,13 @@ private fun PersonalSecretaryAppRoot(
                     onSpeakMessage = { text, messageId -> viewModel.speakMessage(text, messageId) },
                     onStopSpeaking = { viewModel.stopSpeaking() },
                     onToggleVideoMute = { viewModel.toggleVideoMute() },
+                    onOpenSearch = { showOmniSearch = true },
                     onOpenBrainSetup = { openSettings(SettingsSubTab.AI_VOICE) },
                     onAlertBadgeClick = handleActiveAlertClick,
-                    useFloatingOverlay = uiState.profile.companionOverlayEnabled
+                    useFloatingOverlay = false
                 )
 
-                TopDestination.FINANCES -> FinancesScreen(
+                DockTab.MONEY -> FinancesScreen(
                     snapshot = uiState.snapshot,
                     profile = uiState.profile,
                     transactions = uiState.transactions,
@@ -606,27 +577,28 @@ private fun PersonalSecretaryAppRoot(
                         )
                     },
                     onAskClaraAboutDailyExpenses = {
-                        currentTab = TopDestination.ADVISOR
+                        currentTab = DockTab.COMPANION
                         viewModel.sendConsultationMessage(
                             "Analyze my daily expenses over the last 7 days against my daily budget cap and give me specific suggestions to optimize today's spending."
                         )
                     },
                     onAskClaraAboutInvesting = {
-                        currentTab = TopDestination.ADVISOR
+                        currentTab = DockTab.COMPANION
                         viewModel.sendConsultationMessage(
                             "Based on my investable cash surplus, open/upcoming Nepal IPOs, and liquid NEPSE secondary share candidates in my dossier, suggest a disciplined investment allocation and also flag any spending leaks or uncategorized items I should fix first."
                         )
                     },
                     onAskClaraAboutSsfLoan = {
-                        currentTab = TopDestination.ADVISOR
+                        currentTab = DockTab.COMPANION
                         viewModel.sendConsultationMessage(
                             "Build a realistic SSF Special Loan payoff plan for me using my current SSF loan balance, FY 2083/84 interest rate, Ashad-end interest deadline, and available cash surplus. Tell me how much to pay monthly and whether I should put a lump sum now."
                         )
                     },
+                    onOpenSearch = { showOmniSearch = true },
                     onNavigateToSetup = { openSettings(SettingsSubTab.CONNECTIONS) }
                 )
 
-                TopDestination.HEALTH -> HealthHubScreen(
+                DockTab.LIFE -> HealthHubScreen(
                     selectedSubTab = healthSubTab,
                     onSelectSubTab = { healthSubTab = it },
                     snapshot = uiState.snapshot,
@@ -635,6 +607,7 @@ private fun PersonalSecretaryAppRoot(
                     statusToast = uiState.statusToast,
                     isImportingHabits = uiState.isImportingHabits,
                     isSyncingMusic = uiState.isSyncingMusic,
+                    onOpenSearch = { showOmniSearch = true },
                     onOpenSettings = { openSettings(SettingsSubTab.PROFILE_APP) },
                     onRequestHealthConnectPermissions = {
                         if (uiState.stepPermissions.healthConnectAvailable) {
@@ -665,13 +638,16 @@ private fun PersonalSecretaryAppRoot(
                     onOpenUsageAccessSettings = onOpenUsageAccessSettings,
                     onRefreshDigitalHabits = { viewModel.refreshDigitalHabits(silent = false) },
                     onSyncOnePlusMusic = { viewModel.syncOnePlusMusic(silent = false) },
+                    onControlOnePlusMusic = { action, query, sleepMinutes ->
+                        viewModel.controlOnePlusMusicUi(action, query, sleepMinutes)
+                    },
                     onImportTakeoutHistory = {
                         takeoutHistoryPickerLauncher.launch(arrayOf("application/json", "application/zip", "*/*"))
                     },
                     onDeleteDigitalActivityItem = { viewModel.deleteDigitalActivityItem(it) },
                     onClearDigitalActivityItems = { viewModel.clearDigitalActivityItems() },
                     onAskClaraAboutHabits = { prompt ->
-                        currentTab = TopDestination.ADVISOR
+                        currentTab = DockTab.COMPANION
                         viewModel.sendConsultationMessage(prompt)
                     },
                     onSyncSteps = { viewModel.refreshPermissionsAndSteps() },
@@ -679,14 +655,17 @@ private fun PersonalSecretaryAppRoot(
                 )
             }
 
-            // Persistent global floating green-screen Digital Companion overlay across all 5 tabs
+            // Floating Obsidian Aurora Companion Overlay on Work, Money, and Life tabs
+            // (Home and Companion host dedicated unobstructed Hero stages so ExoPlayers never collide)
             val resolvedOverlayVideoPath = uiState.videoSlots[uiState.activeVideoSlot.slotKey]
                 ?: uiState.videoSlots[SecretaryVideoSlot.IDLE.slotKey]
-            if (!showSettings &&
+            val showFloatingCompanion = !showSettings &&
+                currentTab != DockTab.HOME &&
+                currentTab != DockTab.COMPANION &&
                 uiState.profile.showVideoPresence &&
                 uiState.profile.companionOverlayEnabled &&
                 resolvedOverlayVideoPath != null
-            ) {
+            if (showFloatingCompanion) {
                 DigitalCompanionOverlay(
                     profile = uiState.profile,
                     activeSlot = uiState.activeVideoSlot,
@@ -700,7 +679,7 @@ private fun PersonalSecretaryAppRoot(
                         else -> uiState.profile.secretaryName
                     },
                     isSpeakingVoice = uiState.voiceState.isSpeaking,
-                    onAskCompanion = { currentTab = TopDestination.ADVISOR },
+                    onAskCompanion = { currentTab = DockTab.COMPANION },
                     onSpeakOrStopBriefing = {
                         if (uiState.voiceState.isSpeaking) {
                             viewModel.stopSpeaking()
@@ -718,10 +697,96 @@ private fun PersonalSecretaryAppRoot(
                     onToggleMute = { viewModel.toggleVideoMute() },
                     onAnchorSideChanged = { right -> viewModel.setCompanionOverlaySide(right) },
                     onAlertBadgeClick = handleActiveAlertClick,
-                    onOneShotFinished = { viewModel.clearCompanionReaction() }
+                    onOneShotFinished = { viewModel.clearCompanionReaction() },
+                    defaultCompactMode = true,
+                    bottomDockClearanceDp = 88
+                )
+            }
+
+            // Material 3 Expressive Floating Glass Pill Bottom Dock (hidden in Settings or when keyboard is open)
+            if (!showSettings && !isKeyboardOpen) {
+                AuroraFloatingDock(
+                    selectedTab = currentTab,
+                    isSettingsOpen = showSettings,
+                    companionName = uiState.profile.secretaryName,
+                    isCompanionSpeaking = uiState.voiceState.isSpeaking,
+                    hasActiveAlert = !uiState.activeAlertReason.isNullOrBlank(),
+                    onSelectTab = { dest ->
+                        showSettings = false
+                        currentTab = dest
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter)
                 )
             }
         }
+    }
+
+    if (showOmniSearch) {
+        OmniSearchDialog(
+            snapshot = uiState.snapshot,
+            transactions = uiState.transactions,
+            tasks = uiState.tasks,
+            projects = uiState.workProjects,
+            documents = uiState.workDocuments,
+            emails = uiState.emailAlerts,
+            whatsapp = uiState.whatsappMessages,
+            currencySymbol = uiState.profile.currencySymbol,
+            onSelectResult = { res ->
+                when (res.target) {
+                    OmniSearchTarget.WORK_PROJECTS -> {
+                        showSettings = false
+                        workSubTab = WorkHubSubTab.PROJECTS
+                        currentTab = DockTab.WORK
+                    }
+                    OmniSearchTarget.WORK_TASKS -> {
+                        showSettings = false
+                        workSubTab = WorkHubSubTab.SCHEDULE
+                        currentTab = DockTab.WORK
+                    }
+                    OmniSearchTarget.WORK_INBOX -> {
+                        showSettings = false
+                        workSubTab = WorkHubSubTab.INBOX
+                        currentTab = DockTab.WORK
+                    }
+                    OmniSearchTarget.MONEY -> {
+                        showSettings = false
+                        currentTab = DockTab.MONEY
+                    }
+                    OmniSearchTarget.LIFE_STEPS -> {
+                        showSettings = false
+                        healthSubTab = HubSubTab.STEPS
+                        currentTab = DockTab.LIFE
+                    }
+                    OmniSearchTarget.LIFE_HABITS -> {
+                        showSettings = false
+                        healthSubTab = HubSubTab.HABITS
+                        currentTab = DockTab.LIFE
+                    }
+                    OmniSearchTarget.LIFE_MUSIC -> {
+                        showSettings = false
+                        healthSubTab = HubSubTab.MUSIC
+                        currentTab = DockTab.LIFE
+                    }
+                    OmniSearchTarget.SETTINGS_AI_VOICE -> openSettings(SettingsSubTab.AI_VOICE)
+                    OmniSearchTarget.SETTINGS_CONNECTIONS -> openSettings(SettingsSubTab.CONNECTIONS)
+                    OmniSearchTarget.SETTINGS_PROFILE -> openSettings(SettingsSubTab.PROFILE_APP)
+                    OmniSearchTarget.PLAY_MUSIC_MATCH -> {
+                        showSettings = false
+                        healthSubTab = HubSubTab.MUSIC
+                        currentTab = DockTab.LIFE
+                        viewModel.controlOnePlusMusicUi("play_match", res.payload, null)
+                    }
+                    OmniSearchTarget.ASK_CLARA -> {
+                        showSettings = false
+                        currentTab = DockTab.COMPANION
+                        if (res.payload.isNotBlank()) {
+                            viewModel.sendConsultationMessage(res.payload)
+                        }
+                    }
+                }
+            },
+            onDismiss = { showOmniSearch = false }
+        )
     }
 
     if (showBalanceGapsDialog && uiState.snapshot.hygieneReport.balanceAnomalies.isNotEmpty()) {
@@ -729,9 +794,9 @@ private fun PersonalSecretaryAppRoot(
             anomalies = uiState.snapshot.hygieneReport.balanceAnomalies,
             currencySymbol = uiState.profile.currencySymbol,
             onDismiss = { showBalanceGapsDialog = false },
-            onOpenFinances = { currentTab = TopDestination.FINANCES },
+            onOpenFinances = { currentTab = DockTab.MONEY },
             onAskAdvisor = {
-                currentTab = TopDestination.ADVISOR
+                currentTab = DockTab.COMPANION
                 viewModel.sendConsultationMessage(
                     "List all my running-balance gaps with dates, expected vs recorded balances, and tell me which transactions to verify on my bank statement."
                 )
