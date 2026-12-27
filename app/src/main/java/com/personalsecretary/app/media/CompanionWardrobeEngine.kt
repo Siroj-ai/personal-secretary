@@ -228,7 +228,8 @@ object CompanionWardrobeEngine {
         now: LocalDateTime = LocalDateTime.now(),
         rotationTick: Int = 0,
         validateExists: Boolean = false,
-        pinnedScenarioKey: String? = null
+        pinnedScenarioKey: String? = null,
+        pinnedBadgePrefix: String = "Preview"
     ): ResolvedCompanionVideo {
         fun usable(key: String): String? {
             val path = videoSlots[key] ?: return null
@@ -237,18 +238,19 @@ object CompanionWardrobeEngine {
             return if (f.exists() && f.length() > 1024L) path else null
         }
 
-        // 0. Exact 1-tap user preview override from Overlay Studio Clip Browser
+        // 0. Exact 1-tap user preview or session-only "Use Now" override (resets on restart)
         if (!pinnedScenarioKey.isNullOrBlank()) {
             val pinnedSpec = scenarioByKey[pinnedScenarioKey]
             val pinnedPath = usable(pinnedScenarioKey)
                 ?: pinnedSpec?.legacyCoreSlot?.let { usable(it.slotKey) }
             if (pinnedPath != null) {
                 val w = pinnedSpec?.wardrobe ?: CompanionWardrobe.EVENING
+                val prefix = pinnedBadgePrefix.trim().ifBlank { "Preview" }
                 return ResolvedCompanionVideo(
                     filePath = pinnedPath,
                     scenarioKey = pinnedScenarioKey,
                     wardrobe = w,
-                    wardrobeBadge = "Preview · ${w.shortBadge}",
+                    wardrobeBadge = "$prefix · ${w.shortBadge}",
                     isContextualMood = true
                 )
             }

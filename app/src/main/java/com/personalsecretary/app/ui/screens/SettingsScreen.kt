@@ -142,7 +142,9 @@ fun SettingsScreen(
     onPickFlowVideo: (SecretaryVideoSlot) -> Unit,
     onRemoveFlowVideo: (SecretaryVideoSlot) -> Unit,
     onPreviewFlowVideo: (SecretaryVideoSlot) -> Unit = {},
+    sessionPinnedScenarioKey: String? = null,
     onPreviewScenarioVideo: (String) -> Unit = {},
+    onPinScenarioForSession: (String?) -> Unit = {},
     onRemoveScenarioVideo: (String) -> Unit = {},
     onBulkImportCompanionVideos: () -> Unit = {},
     onScanCompanionVideosFolder: () -> Unit = {},
@@ -1042,6 +1044,44 @@ fun SettingsScreen(
                             var showAllWardrobeClips by remember(activeWardrobePref) {
                                 mutableStateOf(activeWardrobePref != CompanionWardrobe.AUTO)
                             }
+                            if (sessionPinnedScenarioKey != null) {
+                                val pinnedSpec = remember(sessionPinnedScenarioKey) {
+                                    CompanionWardrobeEngine.scenarioForKey(sessionPinnedScenarioKey)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = EmeraldAccent.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Assigned for now: ${pinnedSpec?.title ?: sessionPinnedScenarioKey}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = EmeraldAccent
+                                            )
+                                            Text(
+                                                text = "Active this session · resets automatically on app restart",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = TextMuted
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { onPinScenarioForSession(null) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("Reset", color = AccentGold)
+                                        }
+                                    }
+                                }
+                            }
+
                             if (loadedWardrobeSpecs.isNotEmpty()) {
                                 Spacer(Modifier.height(10.dp))
                                 Surface(
@@ -1059,7 +1099,7 @@ fun SettingsScreen(
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = if (activeWardrobePref == CompanionWardrobe.AUTO) {
-                                                    "Preview Any Imported Clip (${loadedWardrobeSpecs.size})"
+                                                    "Preview / Assign Any Imported Clip (${loadedWardrobeSpecs.size})"
                                                 } else {
                                                     "${activeWardrobePref.label} Clips (${loadedWardrobeSpecs.size})"
                                                 },
@@ -1067,7 +1107,7 @@ fun SettingsScreen(
                                                 color = AccentGold
                                             )
                                             Text(
-                                                text = "Tap ▶ on any clip to preview it immediately on Home",
+                                                text = "Tap Now to assign for this session (resets on restart) or ▶ for 12s preview",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = TextMuted
                                             )
@@ -1085,10 +1125,14 @@ fun SettingsScreen(
                                         loadedWardrobeSpecs.forEach { (spec, path) ->
                                             val meta = fileMetadata[path]
                                             val sizeLabel = meta?.takeIf { it.exists }?.let { "${it.lengthBytes / 1024} KB" } ?: "Saved"
+                                            val isPinned = sessionPinnedScenarioKey == spec.key
                                             Surface(
                                                 shape = RoundedCornerShape(10.dp),
-                                                color = ObsidianBg.copy(alpha = 0.55f),
-                                                border = BorderStroke(1.dp, CardBorder.copy(alpha = 0.7f)),
+                                                color = if (isPinned) EmeraldAccent.copy(alpha = 0.12f) else ObsidianBg.copy(alpha = 0.55f),
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (isPinned) EmeraldAccent.copy(alpha = 0.6f) else CardBorder.copy(alpha = 0.7f)
+                                                ),
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 Row(
@@ -1108,7 +1152,34 @@ fun SettingsScreen(
                                                             color = TextMuted
                                                         )
                                                     }
-                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                                    ) {
+                                                        if (isPinned) {
+                                                            Button(
+                                                                onClick = { onPinScenarioForSession(null) },
+                                                                colors = ButtonDefaults.buttonColors(
+                                                                    containerColor = EmeraldAccent,
+                                                                    contentColor = ObsidianBg
+                                                                ),
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                            ) {
+                                                                Text("Active", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall)
+                                                            }
+                                                        } else {
+                                                            OutlinedButton(
+                                                                onClick = {
+                                                                    onPinScenarioForSession(spec.key)
+                                                                    onBack()
+                                                                },
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                            ) {
+                                                                Text("Now", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall, color = AccentGold)
+                                                            }
+                                                        }
                                                         IconButton(
                                                             onClick = {
                                                                 onPreviewScenarioVideo(spec.key)

@@ -148,6 +148,7 @@ data class SecretaryUiState(
     val transientVideoSlot: SecretaryVideoSlot? = null,
     val transientContextTag: String? = null,
     val transientScenarioKey: String? = null,
+    val sessionPinnedScenarioKey: String? = null,
     val idleRotationTick: Int = 0,
     val detectedModels: List<File> = emptyList(),
     val modelImportProgress: String? = null,
@@ -202,6 +203,8 @@ data class SecretaryUiState(
                 now = now,
                 transientContextTag = transientContextTag
             )
+            val effectivePinnedKey = transientScenarioKey ?: sessionPinnedScenarioKey
+            val pinnedPrefix = if (transientScenarioKey != null) "Preview" else "Now"
             return CompanionWardrobeEngine.selectBestVideoClip(
                 videoSlots = videoSlots,
                 activeSlot = activeVideoSlot,
@@ -210,7 +213,8 @@ data class SecretaryUiState(
                 now = now,
                 rotationTick = idleRotationTick,
                 validateExists = true,
-                pinnedScenarioKey = transientScenarioKey
+                pinnedScenarioKey = effectivePinnedKey,
+                pinnedBadgePrefix = pinnedPrefix
             )
         }
 
@@ -1926,6 +1930,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update {
             it.copy(
                 transientScenarioKey = null,
+                sessionPinnedScenarioKey = null,
                 idleRotationTick = it.idleRotationTick + 1,
                 statusToast = if (normalized == CompanionWardrobe.AUTO) {
                     "Wardrobe set to Auto (festivals, time of day, music & trends)."
@@ -1984,6 +1989,38 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun pinCompanionScenarioForSession(scenarioKey: String?) {
+        if (scenarioKey.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    sessionPinnedScenarioKey = null,
+                    statusToast = "Cleared temporary clip assignment."
+                )
+            }
+            return
+        }
+        val spec = CompanionWardrobeEngine.scenarioForKey(scenarioKey)
+        val slots = _uiState.value.videoSlots
+        val hasClip = slots.containsKey(scenarioKey) ||
+            (spec?.legacyCoreSlot != null && slots.containsKey(spec.legacyCoreSlot.slotKey))
+        if (!hasClip) {
+            _uiState.update { it.copy(statusToast = "No video clip imported for ${spec?.title ?: scenarioKey}.") }
+            return
+        }
+        companionReactionJob?.cancel()
+        companionReactionJob = null
+        val label = spec?.title ?: scenarioKey
+        _uiState.update {
+            it.copy(
+                transientVideoSlot = null,
+                transientContextTag = null,
+                transientScenarioKey = null,
+                sessionPinnedScenarioKey = scenarioKey,
+                statusToast = "Assigned $label for now (resets when you restart app)."
+            )
+        }
+    }
+
     fun removeCompanionScenario(scenarioKey: String) {
         val spec = CompanionWardrobeEngine.scenarioForKey(scenarioKey)
         viewModelScope.launch {
@@ -2009,6 +2046,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     videoSlots = remaining,
                     transientScenarioKey = if (it.transientScenarioKey == scenarioKey) null else it.transientScenarioKey,
+                    sessionPinnedScenarioKey = if (it.sessionPinnedScenarioKey == scenarioKey) null else it.sessionPinnedScenarioKey,
                     statusToast = "Removed ${spec?.title ?: scenarioKey}."
                 )
             }

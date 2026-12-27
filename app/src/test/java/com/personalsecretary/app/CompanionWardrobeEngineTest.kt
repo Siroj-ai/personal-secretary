@@ -149,5 +149,19 @@ class CompanionWardrobeEngineTest {
         assertEquals("dc_night_idle", resolved.scenarioKey)
         assertEquals(CompanionWardrobe.NIGHT, resolved.wardrobe)
         assertEquals("Preview · Night", resolved.wardrobeBadge)
+
+        val sessionPinned = CompanionWardrobeEngine.selectBestVideoClip(
+            videoSlots = mapOf(
+                "idle" to "/data/evening_idle.mp4",
+                "dc_night_idle" to "/data/companion_night_mode.mp4"
+            ),
+            activeSlot = SecretaryVideoSlot.IDLE,
+            wardrobeMode = CompanionWardrobe.AUTO.key,
+            now = afternoon,
+            pinnedScenarioKey = "dc_night_idle",
+            pinnedBadgePrefix = "Now"
+        )
+        assertEquals("/data/companion_night_mode.mp4", sessionPinned.filePath)
+        assertEquals("Now · Night", sessionPinned.wardrobeBadge)
     }
 }

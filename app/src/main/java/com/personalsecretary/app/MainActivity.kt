@@ -392,9 +392,14 @@ private fun PersonalSecretaryAppRoot(
                         currentTab = DockTab.HOME
                         viewModel.previewCompanionSlot(it)
                     },
+                    sessionPinnedScenarioKey = uiState.sessionPinnedScenarioKey,
                     onPreviewScenarioVideo = { key ->
                         currentTab = DockTab.HOME
                         viewModel.previewCompanionScenario(key)
+                    },
+                    onPinScenarioForSession = { key ->
+                        if (key != null) currentTab = DockTab.HOME
+                        viewModel.pinCompanionScenarioForSession(key)
                     },
                     onRemoveScenarioVideo = { viewModel.removeCompanionScenario(it) },
                     onBulkImportCompanionVideos = {
