@@ -227,13 +227,31 @@ object CompanionWardrobeEngine {
         contextTag: String? = null,
         now: LocalDateTime = LocalDateTime.now(),
         rotationTick: Int = 0,
-        validateExists: Boolean = false
+        validateExists: Boolean = false,
+        pinnedScenarioKey: String? = null
     ): ResolvedCompanionVideo {
         fun usable(key: String): String? {
             val path = videoSlots[key] ?: return null
             if (!validateExists) return path
             val f = File(path)
             return if (f.exists() && f.length() > 1024L) path else null
+        }
+
+        // 0. Exact 1-tap user preview override from Overlay Studio Clip Browser
+        if (!pinnedScenarioKey.isNullOrBlank()) {
+            val pinnedSpec = scenarioByKey[pinnedScenarioKey]
+            val pinnedPath = usable(pinnedScenarioKey)
+                ?: pinnedSpec?.legacyCoreSlot?.let { usable(it.slotKey) }
+            if (pinnedPath != null) {
+                val w = pinnedSpec?.wardrobe ?: CompanionWardrobe.EVENING
+                return ResolvedCompanionVideo(
+                    filePath = pinnedPath,
+                    scenarioKey = pinnedScenarioKey,
+                    wardrobe = w,
+                    wardrobeBadge = "Preview · ${w.shortBadge}",
+                    isContextualMood = true
+                )
+            }
         }
 
         // Gather all available scenario clips currently mapped
@@ -467,4 +485,7 @@ object CompanionWardrobeEngine {
     }
 
     fun scenarioForKey(key: String): CompanionScenarioSpec? = scenarioByKey[key]
+
+    fun scenariosForWardrobe(wardrobe: CompanionWardrobe): List<CompanionScenarioSpec> =
+        if (wardrobe == CompanionWardrobe.AUTO) SCENARIOS else SCENARIOS.filter { it.wardrobe == wardrobe }
 }

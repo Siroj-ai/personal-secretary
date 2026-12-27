@@ -125,6 +125,29 @@ class CompanionWardrobeEngineTest {
         assertEquals("dc_evening_celebrate", CompanionWardrobeEngine.matchFilenameToScenarioKey("companion_celebrating.mp4"))
         assertEquals("idle", CompanionWardrobeEngine.matchFilenameToScenarioKey("companion_idle.mp4"))
         assertEquals("dc_work_idle_tablet", CompanionWardrobeEngine.matchFilenameToScenarioKey("work_blazer_tablet.mp4"))
+        assertEquals("dc_night_idle", CompanionWardrobeEngine.matchFilenameToScenarioKey("companion_night_mode.mp4"))
         assertNull(CompanionWardrobeEngine.matchFilenameToScenarioKey("random_vacation_clip_99.mp4"))
+    }
+
+    @Test
+    fun pinnedScenarioPreviewOverridesTimeOfDayAndAlertsImmediately() {
+        val afternoon = LocalDateTime.of(2026, 12, 27, 14, 0)
+        val resolved = CompanionWardrobeEngine.selectBestVideoClip(
+            videoSlots = mapOf(
+                "idle" to "/data/evening_idle.mp4",
+                "alert" to "/data/evening_alert.mp4",
+                "dc_work_idle" to "/data/work_idle.mp4",
+                "dc_night_idle" to "/data/companion_night_mode.mp4",
+                "dc_night_scroll_stop" to "/data/night_scroll.mp4"
+            ),
+            activeSlot = SecretaryVideoSlot.ALERT,
+            wardrobeMode = CompanionWardrobe.AUTO.key,
+            now = afternoon,
+            pinnedScenarioKey = "dc_night_idle"
+        )
+        assertEquals("/data/companion_night_mode.mp4", resolved.filePath)
+        assertEquals("dc_night_idle", resolved.scenarioKey)
+        assertEquals(CompanionWardrobe.NIGHT, resolved.wardrobe)
+        assertEquals("Preview · Night", resolved.wardrobeBadge)
     }
 }

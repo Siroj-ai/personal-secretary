@@ -388,7 +388,15 @@ private fun PersonalSecretaryAppRoot(
                         videoPickerLauncher.launch(arrayOf("video/mp4", "video/*"))
                     },
                     onRemoveFlowVideo = { viewModel.removeGoogleFlowVideo(it) },
-                    onPreviewFlowVideo = { viewModel.previewCompanionSlot(it) },
+                    onPreviewFlowVideo = {
+                        currentTab = DockTab.HOME
+                        viewModel.previewCompanionSlot(it)
+                    },
+                    onPreviewScenarioVideo = { key ->
+                        currentTab = DockTab.HOME
+                        viewModel.previewCompanionScenario(key)
+                    },
+                    onRemoveScenarioVideo = { viewModel.removeCompanionScenario(it) },
                     onBulkImportCompanionVideos = {
                         bulkVideoPickerLauncher.launch(arrayOf("video/mp4", "video/*"))
                     },

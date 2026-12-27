@@ -147,6 +147,7 @@ data class SecretaryUiState(
     val videoSlots: Map<String, String> = emptyMap(),
     val transientVideoSlot: SecretaryVideoSlot? = null,
     val transientContextTag: String? = null,
+    val transientScenarioKey: String? = null,
     val idleRotationTick: Int = 0,
     val detectedModels: List<File> = emptyList(),
     val modelImportProgress: String? = null,
@@ -208,7 +209,8 @@ data class SecretaryUiState(
                 contextTag = ctxTag,
                 now = now,
                 rotationTick = idleRotationTick,
-                validateExists = true
+                validateExists = true,
+                pinnedScenarioKey = transientScenarioKey
             )
         }
 
@@ -1799,11 +1801,17 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         val currentSlots = _uiState.value.videoSlots
         if (currentSlots.isEmpty()) return
         companionReactionJob?.cancel()
-        _uiState.update { it.copy(transientVideoSlot = slot, transientContextTag = contextTag) }
+        _uiState.update {
+            it.copy(
+                transientVideoSlot = slot,
+                transientContextTag = contextTag,
+                transientScenarioKey = null
+            )
+        }
         companionReactionJob = viewModelScope.launch {
             delay(durationMillis)
             _uiState.update { cur ->
-                if (cur.transientVideoSlot == slot && cur.transientContextTag == contextTag) {
+                if (cur.transientVideoSlot == slot && cur.transientContextTag == contextTag && cur.transientScenarioKey == null) {
                     cur.copy(transientVideoSlot = null, transientContextTag = null)
                 } else cur
             }
@@ -1813,7 +1821,13 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearCompanionReaction() {
         companionReactionJob?.cancel()
         companionReactionJob = null
-        _uiState.update { it.copy(transientVideoSlot = null, transientContextTag = null) }
+        _uiState.update {
+            it.copy(
+                transientVideoSlot = null,
+                transientContextTag = null,
+                transientScenarioKey = null
+            )
+        }
     }
 
     fun bulkImportCompanionVideos(uris: List<Uri>) {
@@ -1911,6 +1925,7 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         updateProfile(_uiState.value.profile.copy(companionWardrobeMode = normalized.key))
         _uiState.update {
             it.copy(
+                transientScenarioKey = null,
                 idleRotationTick = it.idleRotationTick + 1,
                 statusToast = if (normalized == CompanionWardrobe.AUTO) {
                     "Wardrobe set to Auto (festivals, time of day, music & trends)."
@@ -1934,6 +1949,70 @@ class SecretaryViewModel(application: Application) : AndroidViewModel(applicatio
         }
         triggerCompanionReaction(slot, durationMillis = 8_000L)
         _uiState.update { it.copy(statusToast = "Previewing ${slot.title} in Digital Companion overlay.") }
+    }
+
+    fun previewCompanionScenario(scenarioKey: String) {
+        val spec = CompanionWardrobeEngine.scenarioForKey(scenarioKey)
+        val slots = _uiState.value.videoSlots
+        val hasClip = slots.containsKey(scenarioKey) ||
+            (spec?.legacyCoreSlot != null && slots.containsKey(spec.legacyCoreSlot.slotKey))
+        if (!hasClip) {
+            _uiState.update { it.copy(statusToast = "No video clip imported for ${spec?.title ?: scenarioKey}.") }
+            return
+        }
+        companionReactionJob?.cancel()
+        val label = spec?.title ?: scenarioKey
+        _uiState.update {
+            it.copy(
+                transientScenarioKey = scenarioKey,
+                transientVideoSlot = spec?.baseSlot ?: SecretaryVideoSlot.IDLE,
+                transientContextTag = null,
+                statusToast = "Previewing $label (${spec?.wardrobe?.shortBadge ?: "Clip"})."
+            )
+        }
+        companionReactionJob = viewModelScope.launch {
+            delay(12_000L)
+            _uiState.update { cur ->
+                if (cur.transientScenarioKey == scenarioKey) {
+                    cur.copy(
+                        transientScenarioKey = null,
+                        transientVideoSlot = null,
+                        transientContextTag = null
+                    )
+                } else cur
+            }
+        }
+    }
+
+    fun removeCompanionScenario(scenarioKey: String) {
+        val spec = CompanionWardrobeEngine.scenarioForKey(scenarioKey)
+        viewModelScope.launch {
+            val currentSlots = _uiState.value.videoSlots
+            val keysToRemove = buildList {
+                if (currentSlots.containsKey(scenarioKey)) add(scenarioKey)
+                val legacyKey = spec?.legacyCoreSlot?.slotKey
+                if (legacyKey != null && currentSlots.containsKey(legacyKey) && !currentSlots.containsKey(scenarioKey)) {
+                    add(legacyKey)
+                }
+            }
+            if (keysToRemove.isEmpty()) return@launch
+            val updates = keysToRemove.associateWith { "" }
+            database.saveVideoSlotsMap(updates)
+            val remaining = currentSlots - keysToRemove.toSet()
+            for (k in keysToRemove) {
+                val path = currentSlots[k]
+                if (path != null && path !in remaining.values) {
+                    mediaStore.deleteSlotVideo(path)
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    videoSlots = remaining,
+                    transientScenarioKey = if (it.transientScenarioKey == scenarioKey) null else it.transientScenarioKey,
+                    statusToast = "Removed ${spec?.title ?: scenarioKey}."
+                )
+            }
+        }
     }
 
     fun syncOnePlusMusic(silent: Boolean = false) {

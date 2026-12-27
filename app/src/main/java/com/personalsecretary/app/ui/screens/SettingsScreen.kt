@@ -21,6 +21,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
@@ -140,6 +142,8 @@ fun SettingsScreen(
     onPickFlowVideo: (SecretaryVideoSlot) -> Unit,
     onRemoveFlowVideo: (SecretaryVideoSlot) -> Unit,
     onPreviewFlowVideo: (SecretaryVideoSlot) -> Unit = {},
+    onPreviewScenarioVideo: (String) -> Unit = {},
+    onRemoveScenarioVideo: (String) -> Unit = {},
     onBulkImportCompanionVideos: () -> Unit = {},
     onScanCompanionVideosFolder: () -> Unit = {},
     onSelectWardrobeMode: (String) -> Unit = {},
@@ -1025,6 +1029,112 @@ fun SettingsScreen(
                                     Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(5.dp))
                                     Text("Scan Folder", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+
+                            // Per-Clip Wardrobe Browser with 1-tap exact preview
+                            val loadedWardrobeSpecs = remember(activeWardrobePref, videoSlots) {
+                                CompanionWardrobeEngine.scenariosForWardrobe(activeWardrobePref).mapNotNull { spec ->
+                                    val path = videoSlots[spec.key] ?: spec.legacyCoreSlot?.let { videoSlots[it.slotKey] }
+                                    if (path != null) spec to path else null
+                                }
+                            }
+                            var showAllWardrobeClips by remember(activeWardrobePref) {
+                                mutableStateOf(activeWardrobePref != CompanionWardrobe.AUTO)
+                            }
+                            if (loadedWardrobeSpecs.isNotEmpty()) {
+                                Spacer(Modifier.height(10.dp))
+                                Surface(
+                                    onClick = { showAllWardrobeClips = !showAllWardrobeClips },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = CardSurfaceElevated,
+                                    border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.35f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (activeWardrobePref == CompanionWardrobe.AUTO) {
+                                                    "Preview Any Imported Clip (${loadedWardrobeSpecs.size})"
+                                                } else {
+                                                    "${activeWardrobePref.label} Clips (${loadedWardrobeSpecs.size})"
+                                                },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = AccentGold
+                                            )
+                                            Text(
+                                                text = "Tap ▶ on any clip to preview it immediately on Home",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = TextMuted
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = if (showAllWardrobeClips) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                            contentDescription = if (showAllWardrobeClips) "Collapse" else "Expand",
+                                            tint = AccentGold
+                                        )
+                                    }
+                                }
+                                if (showAllWardrobeClips) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        loadedWardrobeSpecs.forEach { (spec, path) ->
+                                            val meta = fileMetadata[path]
+                                            val sizeLabel = meta?.takeIf { it.exists }?.let { "${it.lengthBytes / 1024} KB" } ?: "Saved"
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = ObsidianBg.copy(alpha = 0.55f),
+                                                border = BorderStroke(1.dp, CardBorder.copy(alpha = 0.7f)),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = spec.title,
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            color = TextPrimary
+                                                        )
+                                                        Text(
+                                                            text = "${spec.wardrobe.shortBadge} · ${spec.key} · $sizeLabel",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = TextMuted
+                                                        )
+                                                    }
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        IconButton(
+                                                            onClick = {
+                                                                onPreviewScenarioVideo(spec.key)
+                                                                onBack()
+                                                            }
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.PlayArrow,
+                                                                contentDescription = "Preview ${spec.title}",
+                                                                tint = AccentGold,
+                                                                modifier = Modifier.size(20.dp)
+                                                            )
+                                                        }
+                                                        IconButton(onClick = { onRemoveScenarioVideo(spec.key) }) {
+                                                            Icon(
+                                                                Icons.Default.Delete,
+                                                                contentDescription = "Remove ${spec.title}",
+                                                                tint = TextMuted,
+                                                                modifier = Modifier.size(17.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
